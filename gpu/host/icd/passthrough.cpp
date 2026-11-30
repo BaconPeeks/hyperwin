@@ -1,4 +1,4 @@
-// No fixes: the phone's driver as it is, behind the wrapper core. For testing the core.
+// No layers: the phone's driver as it is, behind the wrapper core. For checking the core.
 #include "wrap.h"
 
 namespace wrap {

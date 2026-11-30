@@ -27,7 +27,7 @@ object UsbBridge {
     private const val ACTION_DUMP = "dev.hyperwin.app.USB_DUMP"   // debug: log 48 bytes of the region at --ei offset
     init { System.loadLibrary("hyperwin") }
 
-    private class Open(val device: UsbDevice, val connection: UsbDeviceConnection, val slot: Int, val usbip: Boolean)
+    private class Open(val device: UsbDevice, val connection: UsbDeviceConnection, val slot: Int, val usbip: Boolean, val busId: String)
 
     private var ctx: Context? = null
     private var manager: UsbManager? = null
@@ -104,15 +104,20 @@ object UsbBridge {
         for (n in 0 until d.interfaceCount) c.claimInterface(d.getInterface(n), true)   // takes it from Android's drivers
         val raw = c.rawDescriptors
         val usbip = usbipMode()
+        // /dev/bus/usb/BBB/DDD; "B-D" is the name Windows asks for it by (usbipd.c)
+        val parts = d.deviceName.split('/')
+        val busId = "${parts[parts.size - 2].toInt()}-${parts.last().toInt()}"
         val slot = if (usbip) {
-            // /dev/bus/usb/BBB/DDD
-            val parts = d.deviceName.split('/')
             nativeUsbipAdd(c.fileDescriptor, parts[parts.size - 2].toInt(), parts.last().toInt(), d.vendorId, d.productId, raw)
         } else nativeAttach(c.fileDescriptor, d.deviceId, d.vendorId, d.productId, 3, raw)   // native reads the real speed
         if (slot < 0) { Log.w(TAG, "no slot for ${d.deviceName}: $slot"); c.close(); return }
-        open[d.deviceName] = Open(d, c, slot, usbip)
+        open[d.deviceName] = Open(d, c, slot, usbip, busId)
+        if (usbip) GuestAgent.attachUsb(busId)
         Log.i(TAG, "${d.deviceName} ${"%04x:%04x".format(d.vendorId, d.productId)} in slot $slot")
     }
+
+    /** Windows is up: it takes the devices that were plugged in before it started. */
+    fun agentUp() = runCatching { open.values.toList().filter { it.usbip }.forEach { GuestAgent.attachUsb(it.busId) } }
 
     private fun release(d: UsbDevice) {
         val o = open.remove(d.deviceName) ?: return

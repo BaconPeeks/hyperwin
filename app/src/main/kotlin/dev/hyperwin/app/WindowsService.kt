@@ -27,7 +27,7 @@ class WindowsService : Service() {
             PendingIntent.FLAG_IMMUTABLE,
         )
         val note = Notification.Builder(this, CHANNEL)
-            .setSmallIcon(R.drawable.ic_launcher)
+            .setSmallIcon(R.drawable.ic_launcher_monochrome)
             .setContentTitle("Windows is running")
             .setContentIntent(open)
             .setOngoing(true)

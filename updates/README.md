@@ -85,7 +85,7 @@ A Material dialog:
 - **Same signing key.** Every release is signed with the `CN=HyperWin` release key
   (`keystore.properties`, see `app/build.gradle.kts`). v0.1 is signed with it. A different key
   means users must uninstall, which loses their Windows disk.
-- **Raise `versionCode` every release.** It is still `1`. v0.1.1 needs `2`, and so on.
+- **Raise `versionCode` every release.** v0.1.2 uses `3`; keep incrementing it for each release.
   `versionName` must match the tag without the `v`.
 - **One APK per release,** named `hyperwin-<version>.apk`, as v0.1 already does.
 - Tags are `v` plus dotted numbers.
@@ -93,7 +93,7 @@ A Material dialog:
 ## Who gets it
 
 Only builds that include this code check for updates. Anyone on v0.1 has to update by hand once.
-The sooner it ships, the more users it reaches, so v0.1.1 is a good place for it.
+The sooner it ships, the more users it reaches, so v0.1.2 is a good place for it.
 
 ## Not in this plan
 

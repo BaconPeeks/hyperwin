@@ -3,7 +3,12 @@
 
 #include <vulkan/vk_layer.h>
 
+extern "C" {
+#include "../../../core/sha256.h"
+}
+
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -96,7 +101,7 @@ struct HwVulkanDevice {  // hwvulkan_device_t
     PFN_vkGetInstanceProcAddr GetInstanceProcAddr;
 };
 
-bool load_layer(const std::string& entry);
+bool load_layer(const std::string& entry, bool own);
 
 bool load() {
     static std::once_flag once;
@@ -118,11 +123,21 @@ bool load() {
                 links.push_back(all.substr(at, end - at));
                 at = end + 1;
             }
-            for (size_t i = 0; i + 1 < links.size(); i++)
-                if (links[i] == me) next = links[i + 1];
+            for (size_t i = 0; i + 1 < links.size(); i++) {
+                const size_t slash = links[i].find_last_of('/');
+                if (links[i].substr(slash == std::string::npos ? 0 : slash + 1) == me) next = links[i + 1];
+            }
         }
         g_bottom = next.empty();
         const char* path = !next.empty() ? next.c_str() : getenv("HWGPU_VK_DRIVER");
+        // A next link or driver under this wrapper's own name would be this wrapper again, calling itself without end.
+        if (path && !me.empty()) {
+            const char* slash = strrchr(path, '/');
+            if (me == (slash ? slash + 1 : path)) {
+                LOG("REFUSED: %s is this wrapper itself; check the Vulkan layer and driver stack (HWGPU_VK_CHAIN / HWGPU_VK_DRIVER)", path);
+                return;
+            }
+        }
         void* lib = dlopen(path && *path ? path : "libvulkan.so", RTLD_NOW | RTLD_LOCAL);
         if (!lib) {
             LOG("cannot open %s: %s", path ? path : "libvulkan.so", dlerror());
@@ -156,7 +171,18 @@ bool load() {
             for (size_t at = 0; at <= all.size();) {
                 size_t end = all.find(':', at);
                 if (end == std::string::npos) end = all.size();
-                if (end > at) load_layer(all.substr(at, end - at));
+                if (end > at) load_layer(all.substr(at, end - at), !env_layers);
+                at = end + 1;
+            }
+        }
+        // Standard Vulkan layers added from files (their manifests, ':' between). Only the bottom wrapper loads them,
+        // so each runs once, next to the driver.
+        if (const char* added = g_bottom ? getenv("HWGPU_VK_APP_LAYERS") : nullptr) {
+            std::string all = added;
+            for (size_t at = 0; at <= all.size();) {
+                size_t end = all.find(':', at);
+                if (end == std::string::npos) end = all.size();
+                if (end > at) load_layer(all.substr(at, end - at), false);
                 at = end + 1;
             }
         }
@@ -174,11 +200,10 @@ std::string json_value(const std::string& text, const char* key, size_t from = 0
 }
 
 // One entry of HWGPU_VK_LAYERS: a layer manifest (.json) or the layer library itself.
-bool load_layer(const std::string& entry) {
+bool load_layer(const std::string& entry, bool own) {
     // A bare library uses the standard names unless HWGPU_VK_LAYER_GIPA/GDPA name others.
     const char* g_env = getenv("HWGPU_VK_LAYER_GIPA");
     const char* d_env = getenv("HWGPU_VK_LAYER_GDPA");
-    const bool own = !getenv("HWGPU_VK_LAYERS");  // the module's default layer, with its own names
     std::string lib = entry,
                 gipa_name = own && *g_default_gipa ? g_default_gipa : g_env ? g_env : "vkGetInstanceProcAddr",
                 gdpa_name = own && *g_default_gdpa ? g_default_gdpa : d_env ? d_env : "vkGetDeviceProcAddr";
@@ -280,9 +305,9 @@ VKAPI_ATTR VkResult VKAPI_CALL enumerate_physical_device_groups(VkInstance inst,
 // Every pipeline the program creates goes through one VkPipelineCache per device, which starts from
 // a file and is saved back: then a shader compiled once loads from disk the next time the renderer
 // runs. Only in the bottom wrapper, the one that opens the real driver, so a stack caches once. The
-// file is $HWGPU_VK_CACHE_DIR/<pipelineCacheUUID>-<driverVersion>.bin, one a driver.
+// file is $HWGPU_VK_CACHE_DIR/[games/<game-id>/]<pipelineCacheUUID>-<driverVersion>.bin.
 
-constexpr size_t kCacheCap = 256u << 20;   // past this the file starts over
+constexpr size_t kCacheCap = 256u << 20;   // never read or write a cache file larger than this
 constexpr auto kSaveEvery = std::chrono::seconds(30);
 
 struct PipeCache {
@@ -304,11 +329,21 @@ const char* cache_dir() {
 
 std::vector<char> read_file(const std::string& path) {
     std::vector<char> data;
-    if (FILE* f = fopen(path.c_str(), "rb")) {
-        char buf[1 << 16];
-        for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) data.insert(data.end(), buf, buf + n);
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return data;
+    struct stat st{};
+    if (fstat(fileno(f), &st)) {
         fclose(f);
+        return data;
     }
+    if (st.st_size < 0 || uint64_t(st.st_size) > kCacheCap) {
+        if (st.st_size > 0) LOG("shader cache ignored (over %zu MiB): %s", kCacheCap >> 20, path.c_str());
+        fclose(f);
+        return data;
+    }
+    data.resize(static_cast<size_t>(st.st_size));
+    if (!data.empty() && fread(data.data(), 1, data.size(), f) != data.size()) data.clear();
+    fclose(f);
     return data;
 }
 
@@ -329,6 +364,70 @@ bool write_file(const std::string& path, const void* data, size_t size) {
     return rename(tmp.c_str(), path.c_str()) == 0;
 }
 
+bool make_directories(const std::string& path) {
+    if (path.empty()) return false;
+    std::string part;
+    part.reserve(path.size());
+    for (size_t i = 0; i <= path.size(); i++) {
+        const char ch = i == path.size() ? '/' : path[i];
+        part.push_back(ch);
+        if (ch != '/') continue;
+        if (part.size() == 1) continue;  // root slash
+        part.pop_back();
+        if (mkdir(part.c_str(), 0700) && errno != EEXIST) return false;
+        part.push_back('/');
+    }
+    return true;
+}
+
+struct GameIdentity {
+    std::string id;
+    std::string path;
+    std::string name;
+};
+
+bool game_identity(GameIdentity* out) {
+    using GetProgram = const char* (*)();
+    // Java loads libhwgpu.so without RTLD_GLOBAL, so RTLD_DEFAULT does not see it: ask the loaded library itself.
+    static GetProgram get_program = [] {
+        void* host = dlopen("libhwgpu.so", RTLD_NOW | RTLD_NOLOAD);
+        return reinterpret_cast<GetProgram>(host ? dlsym(host, "hwgpu_host_current_program") : nullptr);
+    }();
+    if (!out || !get_program) return false;
+    const char* raw = get_program();
+    if (!raw || !*raw) return false;
+    size_t length = strnlen(raw, 4097);
+    if (!length || length > 4096) return false;
+
+    out->path.assign(raw, length);
+    std::string key = out->path;
+    for (char& ch : key) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        if (c < 0x20 || c == 0x7f) return false;
+        if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
+    }
+    uint8_t digest[32];
+    hw_sha256(reinterpret_cast<const uint8_t*>(key.data()), key.size(), digest);
+    static constexpr char hex[] = "0123456789abcdef";
+    out->id.resize(sizeof digest * 2);
+    for (size_t i = 0; i < sizeof digest; i++) {
+        out->id[i * 2] = hex[digest[i] >> 4];
+        out->id[i * 2 + 1] = hex[digest[i] & 15];
+    }
+    size_t slash = out->path.find_last_of("\\/");
+    out->name = slash == std::string::npos ? out->path : out->path.substr(slash + 1);
+    return !out->name.empty();
+}
+
+void save_game_metadata(const GameIdentity& game) {
+    const char* root = getenv("HWGPU_GAME_INFO_DIR");
+    if (!root || !*root) return;
+    const std::string dir = std::string(root) + "/" + game.id;
+    if (!make_directories(dir)) return;
+    write_file(dir + "/name", game.name.data(), game.name.size());
+    write_file(dir + "/path", game.path.data(), game.path.size());
+}
+
 VkPipelineCache make_cache(VkDevice dev, const std::vector<char>& data) {
     VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, nullptr, 0, data.size(), data.data()};
     VkPipelineCache c = VK_NULL_HANDLE;
@@ -336,20 +435,33 @@ VkPipelineCache make_cache(VkDevice dev, const std::vector<char>& data) {
     return VK_NULL_HANDLE;
 }
 
-// Saves a device's cache: merged into what the file has now (other devices, other programs), so one
-// program's save never drops another's pipelines. Called with g_save_lock held.
+// Saves a device's cache: merged into the file's current contents for this game identity (or Shared
+// when no identity is known), so a save normally keeps other devices' pipelines. Called under lock.
 void save_cache(VkDevice dev, PipeCache* c) {
     if (!c->dirty.exchange(false)) return;
     VkPipelineCache merged = make_cache(dev, read_file(c->path));
     if (!merged) merged = make_cache(dev, {});
     if (!merged) return;
-    NEXT_D(dev, vkMergePipelineCaches)(dev, merged, 1, &c->cache);
+    auto destroy = NEXT_D(dev, vkDestroyPipelineCache);
+    if (NEXT_D(dev, vkMergePipelineCaches)(dev, merged, 1, &c->cache) != VK_SUCCESS) {
+        destroy(dev, merged, nullptr);
+        return;
+    }
     size_t size = 0;
     auto get = NEXT_D(dev, vkGetPipelineCacheData);
     VkPipelineCache from = merged;
-    if (get(dev, merged, &size, nullptr) == VK_SUCCESS && size > kCacheCap) {
+    if (get(dev, merged, &size, nullptr) != VK_SUCCESS) {
+        destroy(dev, merged, nullptr);
+        return;
+    }
+    if (size > kCacheCap) {
         from = c->cache;                    // too big: start over with this device's own pipelines
-        get(dev, from, &size, nullptr);
+        size = 0;
+        if (get(dev, from, &size, nullptr) != VK_SUCCESS || size > kCacheCap) {
+            LOG("shader cache not saved (over %zu MiB): %s", kCacheCap >> 20, c->path.c_str());
+            destroy(dev, merged, nullptr);
+            return;                         // keep the last on-disk cache intact
+        }
     }
     std::vector<char> data(size);
     if (size && get(dev, from, &size, data.data()) == VK_SUCCESS && write_file(c->path, data.data(), size)) {
@@ -360,7 +472,7 @@ void save_cache(VkDevice dev, PipeCache* c) {
         write_file(stats, line, n);
         LOG("shader cache saved: %zu KiB, %s", size >> 10, c->path.c_str());
     }
-    NEXT_D(dev, vkDestroyPipelineCache)(dev, merged, nullptr);
+    destroy(dev, merged, nullptr);
 }
 
 // Every 30 s: save what changed; and a line a minute while pipelines are being made.
@@ -405,9 +517,20 @@ void open_cache(VkPhysicalDevice pd, VkDevice dev, bool feedback) {
     char* o = name;
     for (uint32_t i = 0; i < VK_UUID_SIZE; i++) o += snprintf(o, 3, "%02x", props.pipelineCacheUUID[i]);
     snprintf(o, name + sizeof name - o, "-%08x.bin", props.driverVersion);
-    mkdir(dir, 0700);
+    if (!make_directories(dir)) {
+        LOG("shader cache: cannot create %s", dir);
+        return;
+    }
     auto* c = new PipeCache;
-    c->path = std::string(dir) + "/" + name;
+    GameIdentity game;
+    if (game_identity(&game)) {
+        const std::string game_dir = std::string(dir) + "/games/" + game.id;
+        if (make_directories(game_dir)) {
+            c->path = game_dir + "/" + name;
+            save_game_metadata(game);
+        }
+    }
+    if (c->path.empty()) c->path = std::string(dir) + "/" + name;  // unknown program: Shared
     c->feedback = feedback;
     std::vector<char> data = read_file(c->path);
     c->cache = make_cache(dev, data);
@@ -478,7 +601,7 @@ VkResult cached_pipelines(VkDevice dev, VkPipelineCache cache, uint32_t n, const
     return r;
 }
 
-PFN_vkCreateGraphicsPipelines g_module_graphics;  // a fix module's own hook, which ours calls
+PFN_vkCreateGraphicsPipelines g_module_graphics;  // a layer module's own hook, which ours calls
 PFN_vkCreateComputePipelines g_module_compute;
 
 VKAPI_ATTR VkResult VKAPI_CALL create_graphics_pipelines(VkDevice dev, VkPipelineCache cache, uint32_t n,

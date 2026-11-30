@@ -3,9 +3,9 @@
 // gfxstream loads one of these instead of the phone's Vulkan (ANDROID_EMU_VK_LOADER_PATH). The
 // wrapper loads the real driver itself: HWGPU_VK_DRIVER names a driver .so (Turnip and other
 // custom drivers), otherwise the system loader, libvulkan.so. Handles pass through untouched; the
-// wrapper only replaces the calls its fixes need and forwards everything else.
+// wrapper only replaces the calls its layers need and forwards everything else.
 //
-// A fix module fills in wrap_hooks(): name -> replacement. Replacements call the real driver
+// A layer module fills in hooks(): name -> replacement. Replacements call the real driver
 // through next_i() / next_d().
 #ifndef HWGPU_WRAP_H
 #define HWGPU_WRAP_H
@@ -22,7 +22,7 @@ struct Hook {
     PFN_vkVoidFunction fn;
 };
 
-// Supplied by the fix module. Ends with {nullptr, nullptr}.
+// Supplied by the layer module. Ends with {nullptr, nullptr}.
 const Hook* hooks();
 
 // The real driver's entry points.

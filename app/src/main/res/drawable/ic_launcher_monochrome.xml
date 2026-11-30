@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Left Pillar (62% alpha for Material You tonal depth) -->
+    <path
+        android:fillColor="#FF000000"
+        android:fillAlpha="0.62"
+        android:pathData="M30,33L42,28L42,75L30,80Z" />
+    <!-- Right Pillar (62% alpha for Material You tonal depth) -->
+    <path
+        android:fillColor="#FF000000"
+        android:fillAlpha="0.62"
+        android:pathData="M66,33L78,28L78,75L66,80Z" />
+    <!-- Hyper-Stream Crossbar (100% alpha primary accent) -->
+    <path
+        android:fillColor="#FF000000"
+        android:fillAlpha="1.0"
+        android:pathData="M36,53.5L72,44.5L72,54.5L36,63.5Z" />
+</vector>

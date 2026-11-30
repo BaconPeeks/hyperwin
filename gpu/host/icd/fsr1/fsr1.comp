@@ -1,0 +1,58 @@
+#version 450
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_ARB_shading_language_420pack : enable
+#extension GL_GOOGLE_include_directive : require
+
+#define A_GPU 1
+#define A_GLSL 1
+#include "ffx_a.h"
+
+layout(set=0, binding=0) uniform texture2D InputTexture;
+layout(set=0, binding=1, rgba16f) uniform image2D OutputTexture;
+layout(set=0, binding=2) uniform sampler InputSampler;
+
+layout(push_constant) uniform FsrConstants {
+    uvec4 Const0;
+    uvec4 Const1;
+    uvec4 Const2;
+    uvec4 Const3;
+    uvec4 Sample;
+};
+
+#if FSR_STAGE_EASU
+#define FSR_EASU_F 1
+AF4 FsrEasuRF(AF2 p) { return textureGather(sampler2D(InputTexture, InputSampler), p, 0); }
+AF4 FsrEasuGF(AF2 p) { return textureGather(sampler2D(InputTexture, InputSampler), p, 1); }
+AF4 FsrEasuBF(AF2 p) { return textureGather(sampler2D(InputTexture, InputSampler), p, 2); }
+#else
+#define FSR_RCAS_F
+AF4 FsrRcasLoadF(ASU2 p) {
+    ivec2 hi = imageSize(OutputTexture) - ivec2(1);
+    return texelFetch(sampler2D(InputTexture, InputSampler), clamp(ivec2(p), ivec2(0), hi), 0);
+}
+void FsrRcasInputF(inout AF1 r, inout AF1 g, inout AF1 b) {}
+#endif
+
+#include "ffx_fsr1.h"
+
+void CurrFilter(AU2 pos) {
+    if (any(greaterThanEqual(pos, AU2(imageSize(OutputTexture))))) return;
+#if FSR_STAGE_EASU
+    AF3 color;
+    FsrEasuF(color, pos, Const0, Const1, Const2, Const3);
+    imageStore(OutputTexture, ASU2(pos), AF4(color, 1.0));
+#else
+    AF3 color;
+    FsrRcasF(color.r, color.g, color.b, pos, Const0);
+    imageStore(OutputTexture, ASU2(pos), AF4(color, 1.0));
+#endif
+}
+
+layout(local_size_x=64) in;
+void main() {
+    AU2 p = ARmp8x8(gl_LocalInvocationID.x) + AU2(gl_WorkGroupID.x << 4u, gl_WorkGroupID.y << 4u);
+    CurrFilter(p);
+    CurrFilter(p + AU2(8u, 0u));
+    CurrFilter(p + AU2(8u, 8u));
+    CurrFilter(p + AU2(0u, 8u));
+}

@@ -28,7 +28,8 @@
     <application
         android:name=".HyperWinApp"
         android:label="HyperWin"
-        android:icon="@drawable/ic_launcher"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@style/Theme.HyperWin"
         android:appCategory="game">
         <!-- game-mode/README.md: the Game Dashboard's Performance and Battery modes. -->
@@ -44,6 +45,9 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- Covers the app for a moment from another process, so Windows' processors lose their core pins. -->
+        <activity android:name=".CorePinReleaseActivity" android:process=":nudge" android:exported="false"
+            android:excludeFromRecents="true" android:theme="@android:style/Theme.Translucent.NoTitleBar.Fullscreen" />
         <!-- The GPU renderer and its Vulkan driver, apart from the VM's owner (HwGpu.kt). -->
         <service android:name=".GpuService" android:process=":gpu" android:exported="false" />
         <!-- Direct3D programs other than the desktop's, so one that crashes leaves the desktop up. -->

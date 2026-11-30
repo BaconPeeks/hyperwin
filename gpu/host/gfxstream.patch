@@ -285,3 +285,32 @@ index 551671d3..5b732ab7 100644
  
      // Materializes the VkMemoryAllocateInfo and its pNext chain on the stack for the duration
      // of `fn(const VkMemoryAllocateInfo&)`.
+diff --git a/host/render_thread.cpp b/host/render_thread.cpp
+index 4bddefb..f749b2a 100644
+--- a/host/render_thread.cpp
++++ b/host/render_thread.cpp
+@@ -25,6 +25,9 @@
+ 
+ #include "channel_stream.h"
+ #include "frame_buffer.h"
++#ifdef ANDROID
++#include <dlfcn.h>
++#endif
+ #include "read_buffer.h"
+ #include "render_channel_impl.h"
+ #if GFXSTREAM_ENABLE_HOST_GLES
+@@ -354,6 +357,14 @@ intptr_t RenderThread::main() {
+ 
+     std::shared_ptr<const ProcessResources> processResources;
+     if (mContextId && mContextId != INVALID_CONTEXT_ID) {
++#ifdef ANDROID
++        // HyperWin: tell the app which program this thread works for, so its pipeline cache is per game.
++        static const auto adopt = [] {
++            void* host = dlopen("libhwgpu.so", RTLD_NOW | RTLD_NOLOAD);
++            return reinterpret_cast<void (*)(uint32_t)>(host ? dlsym(host, "hwgpu_host_adopt_context") : nullptr);
++        }();
++        if (adopt) adopt(mContextId);
++#endif
+         tInfo->setPuid(mContextId);
+         processResources = FrameBuffer::getFB()->getProcessResources(mContextId);
+         tInfo->setProcessResources(processResources);

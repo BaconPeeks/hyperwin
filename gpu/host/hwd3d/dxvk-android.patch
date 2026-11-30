@@ -239,7 +239,8 @@ index f9d1e98..d20b30b 100644
 +#ifdef __ANDROID__
 +    // HyperWin: the driver wrapper the renderer uses (HWGPU_VK_LOADER, e.g.
 +    // libvulkan_passthrough.so), an ICD with vk_icdGetInstanceProcAddr.
-+    if (const char* wrapper = getenv("HWGPU_VK_LOADER")) {
++    const char* wrapper = getenv("HWGPU_VK_LOADER");
++    if (wrapper) {
 +      if (HMODULE library = LoadLibraryA(wrapper)) {
 +        auto proc = GetProcAddress(library, "vk_icdGetInstanceProcAddr");
 +        if (proc) {
@@ -248,6 +249,11 @@ index f9d1e98..d20b30b 100644
 +        }
 +        FreeLibrary(library);
 +      }
++    }
++    if (getenv("HWGPU_VK_STRICT")) {
++      Logger::warn(str::format("Vulkan: required wrapper unavailable: ", wrapper ? wrapper : "<unset>",
++        "; refusing the system Vulkan fallback"));
++      return std::make_pair(HMODULE{}, static_cast<PFN_vkGetInstanceProcAddr>(nullptr));
 +    }
 +#endif
      static const std::array<const char*, 2> dllNames = {{

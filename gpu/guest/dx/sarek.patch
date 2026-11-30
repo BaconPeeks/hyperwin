@@ -1,9 +1,0 @@
-diff --git a/src/util/config/config.cpp b/src/util/config/config.cpp
-index efa2695..410ca76 100644
---- a/src/util/config/config.cpp
-+++ b/src/util/config/config.cpp
-@@ -1,3 +1,4 @@
-+#include <algorithm>
- #include <array>
- #include <fstream>
- #include <sstream>

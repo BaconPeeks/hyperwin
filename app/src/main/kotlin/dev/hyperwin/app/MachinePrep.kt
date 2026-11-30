@@ -64,9 +64,17 @@ object MachinePrep {
         val assets = stageAssets(activity)
         machine.prepared = false
         machine.save()
-        val report = activity.contentResolver.openFileDescriptor(uri, "r").use { pfd ->
+        fun build() = activity.contentResolver.openFileDescriptor(uri, "r").use { pfd ->
             requireNotNull(pfd) { "Could not open ${machine.sourceName}" }
             nativePrepare(machine.json.absolutePath, pfd.fd, assets.absolutePath, progress)
+        }
+        var report = build()
+        // The ISO is opened again by its path (wimlib reads windows of it), which for a file another app owns needs
+        // "All files access": the picker's grant is not enough.
+        if (report.startsWith("Could not open the ISO") && !FileShare.permitted()) {
+            progress.step(0, "Waiting for \"All files access\"…")
+            if (!waitForAllFiles(activity)) return "HyperWin needs \"All files access\" to read this ISO."
+            report = build()
         }
         if (report == "ok") {
             GuestBoot.requireAligned(machine.disk)
@@ -77,6 +85,32 @@ object MachinePrep {
             return "${machine.name} is ready. Boot Windows to start it."
         }
         return report
+    }
+
+    /**
+     * Holds the build until the user allows "All files access": asks, and asks again each time the app comes back
+     * to the front without it. False when the user says no or the screen is gone. Not for the main thread.
+     */
+    private fun waitForAllFiles(activity: Activity): Boolean {
+        val lifecycle = (activity as androidx.lifecycle.LifecycleOwner).lifecycle
+        var wasFront = false
+        var refused = false
+        while (!FileShare.permitted()) {
+            if (refused || activity.isDestroyed) return false
+            val front = lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
+            if (front && !wasFront) activity.runOnUiThread {
+                com.google.android.material.dialog.MaterialAlertDialogBuilder(activity)
+                    .setTitle("Allow All files access")
+                    .setMessage("HyperWin needs it to read this ISO. Turn it on, then come back: the build goes on by itself.")
+                    .setCancelable(false)
+                    .setNegativeButton("Cancel") { _, _ -> refused = true }
+                    .setPositiveButton("Open settings") { _, _ -> FileShare.askPermission(activity) }
+                    .show()
+            }
+            wasFront = front
+            Thread.sleep(500)
+        }
+        return true
     }
 
     fun guestNeedsPatch(ctx: android.content.Context, machine: Machine): Boolean =

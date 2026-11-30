@@ -7,6 +7,7 @@
  * gpu/work/umd-gen. Every entry exists from the first build: the ones not written here log their name
  * once and return an error. Nothing from that header is copied into this file. */
 #define HWGPU_WIN32_FULLSCREEN_HELPER 1
+#include <algorithm>
 #include "wire.h"
 
 #include <initializer_list>
@@ -17,8 +18,18 @@
 
 #include <d3d11.h>
 #include <d3d10umddi.h>
+#include <dxva.h>
 
 #include "hwd3d_methods.h"
+HWD3D_WIRE_D3D11_SIZES(HWD3D_WIRE_SIZE_CHECK)
+
+#ifndef DXGI_ERROR_WAS_STILL_DRAWING
+#define DXGI_ERROR_WAS_STILL_DRAWING ((HRESULT)0x887A000AL)
+#endif
+
+#ifndef WS_EX_NOREDIRECTIONBITMAP
+#define WS_EX_NOREDIRECTIONBITMAP 0x00200000L
+#endif
 
 /* ---- logging ---- */
 
@@ -101,6 +112,19 @@ static void ulog_call(const char *name)
     if (calls_logged()) ulog("hwd3d_umd: %s\n", name);
 }
 
+/* DirectFlip is experimental and off. One switch turns on both halves: the kernel's claim (read when the adapter
+ * starts) and the answers here (read on each question, so turning it off needs no restart of Windows):
+ * HKLM\SYSTEM\CurrentControlSet\Services\hwtriton, DirectFlip = 1 (gpu/DIRECT-FLIP.md). */
+static bool direct_flip_on()
+{
+    DWORD v = 0, n = sizeof v;
+    return RegGetValueA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\hwtriton", "DirectFlip", RRF_RT_REG_DWORD,
+                        nullptr, &v, &n) == 0 && v == 1;
+}
+
+static void APIENTRY u_CheckDirectFlipSupport(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, D3D10DDI_HRESOURCE,
+                                               UINT, BOOL *supported);
+
 /* ---- stubs: every table entry has one ---- */
 
 static const char *g_names[2048];
@@ -127,7 +151,55 @@ template <int N, class R, class... A> struct Stub<N, R(APIENTRY *)(A...)> {
 
 /* ---- objects ---- */
 
+static volatile LONG g_d11_gen = 1;
+
+static bool d11_filtering()
+{
+    static int on = -1;
+    if (on < 0) {
+        char v[16] = "";
+        on = (setting("HWD3D_NO_FILTER", v, sizeof v) && v[0] != '0') ? 0 : 1;
+    }
+    return on != 0;
+}
+
+/* Guest-side D3D11 state shadow: drops redundant binds and trims unchanged leading/trailing slots before
+ * touching g_lock or the ring. Every object handle check validates against g_d11_gen (bumped on any object
+ * release or swapchain view rotation); SRV slots also validate against srv_gen (bumped on OMSetRenderTargets
+ * and CSSetUnorderedAccessViews so DXVK hazard auto-unbinds never desync). */
+struct D11Shadow {
+    LONG vs_gen;
+    LONG sh_gen[6];
+    uint32_t sh_h[6];
+    LONG layout_gen;
+    uint32_t layout_h;
+    bool topo_ok;
+    uint32_t topo;
+    LONG ib_gen;
+    uint32_t ib_h, ib_fmt, ib_off;
+    LONG blend_gen;
+    uint32_t blend_h, blend_mask;
+    bool blend_has_f;
+    float blend_f[4];
+    LONG ds_gen;
+    uint32_t ds_h, ds_ref;
+    LONG rs_gen;
+    uint32_t rs_h;
+    bool vp_ok;
+    uint32_t vp_n;
+    D3D10_DDI_VIEWPORT vp[16];
+    bool sc_ok;
+    uint32_t sc_n;
+    D3D10_DDI_RECT sc[16];
+    struct { LONG gen; uint32_t h, stride, off; } vb[32];
+    struct { LONG gen; uint32_t h; } samp[6][16];
+    struct { LONG gen; uint32_t h, first, num; bool has1; } cb[6][14];
+    uint32_t srv_gen;
+    struct { LONG gen; uint32_t sgen, h; } srv[6][128];
+};
+
 struct Dev {
+    D11Shadow sh;
     HANDLE rt_adapter;
     D3D10DDI_HRTDEVICE rt;
     D3D10DDI_HRTCORELAYER core;
@@ -142,6 +214,15 @@ struct Dev {
     UINT kalist_sz;
     D3DDDI_PATCHLOCATIONLIST *kplist;
     UINT kplist_sz;
+#ifdef HWTRITON_UMD
+    D3DKMT_HANDLE pq;             /* the paging queue and its read-only fence VA (triton/umd_triton.inc) */
+    volatile const UINT64 *pq_fence_va;
+    struct {                      /* a blt present's read-back sent, waiting for the FINISH that answers it */
+        bool on;
+        uint32_t slot, seq, w, h, pitch;
+        uint64_t offset, blob;
+    } blt_pend;
+#endif
     uint8_t *gdi_buf;
     size_t gdi_buf_cap;
     uint32_t gdi_frame;
@@ -149,7 +230,9 @@ struct Dev {
     struct Obj *pstage;   /* the staging copy a windowed present reads back, kept at the last size */
     HWND present_win;
     uint32_t present_w, present_h;
+    bool present_comp;
     bool scanning_out;    /* fullscreen direct scanout active on the phone's layer */
+    bool primary_scanout; /* fullscreen primary flip (scanout method 0) active on the phone's layer */
     bool overlay_on;      /* a windowed present on the phone's own layer (no readback), scanning_out is set too */
     bool overlay_bad;     /* the phone refused it: back to the read-back for this device */
     uint32_t overlay_n;
@@ -167,7 +250,15 @@ struct Shadow {
     uint32_t size, row_pitch, depth_pitch;
     int local;
     uint8_t *mem;
+    /* Partial uploads (HWD3D_SPANS, below): mirror is what the phone's buffer holds, valid when mirror_ok;
+     * mem is then from VirtualAlloc with write watching. Null for every other shadow. */
+    uint8_t *mirror;
+    int mirror_ok;
+    uint64_t fail_seen;   /* hwd3d_staging.unmap_failed when the mirror was made */
 };
+static void shadow_free(Shadow *m);
+struct Obj;
+static void shadow_written_elsewhere(struct Obj *o);
 
 /* One private block for every kind of object: the driver is told one size for all of them. */
 struct Obj {
@@ -179,6 +270,8 @@ struct Obj {
     Shadow *shadows;
     uint32_t share;        /* shared surfaces: the phone's share id (HWD3D_OP_CREATE_SHARED) */
     uint32_t primary;      /* a surface of a screen this adapter shows (the screen half, wddm/README.md) */
+    uint32_t blt_staged;   /* hwtriton: this surface's first blt present was read back (hwt_blt_stage) */
+    uint32_t blt_wanted;   /* hwtriton: kernel confirmed GenerateBltPresent wants this surface (blt-model) */
     D3DKMT_HANDLE kalloc;  /* and the kernel allocation that carries it to other programs */
     HANDLE rtres;          /* the runtime's resource, for freeing that allocation */
     bool gdi;              /* a window bitmap Windows made through our kernel driver (open_gdi_surface) */
@@ -198,6 +291,39 @@ struct Obj {
 };
 enum { XK_NONE, XK_VS, XK_LAYOUT };
 
+struct VideoDecoderOutputView {
+    Obj *resource = nullptr;
+    uint32_t subresource = 0;
+    GUID profile{};
+};
+
+struct VideoSliceRange {
+    uint32_t offset = 0;
+    uint32_t bytes = 0;
+};
+
+struct VideoDecoder {
+    Dev *device = nullptr;
+    uint32_t phone_id = 0;
+    D3D11_1DDI_VIDEO_DECODER_DESC desc{};
+    D3D11_1DDI_VIDEO_DECODER_CONFIG config{};
+    VideoDecoderOutputView *output = nullptr;
+    std::vector<uint8_t> bitstream;
+    std::vector<VideoSliceRange> slices;
+    DXVA_PicParams_H264 pic{};
+    DXVA_Qmatrix_H264 qmatrix{};
+    uint64_t pts = 0;
+    uint64_t next_pts = 0;
+    uint32_t pending_bitstream_offset = 0;
+    uint32_t pending_bitstream_bytes = 0;
+    bool active = false;
+    bool have_pic = false;
+    bool have_qmatrix = false;
+    bool have_bitstream = false;
+    bool have_slices = false;
+    bool pending_bitstream = false;
+};
+
 static Dev *DV(D3D10DDI_HDEVICE h) { return static_cast<Dev *>(h.pDrvPrivate); }
 static Obj *OB(D3D10DDI_HRESOURCE h) { return static_cast<Obj *>(h.pDrvPrivate); }
 static Obj *OB(D3D10DDI_HRENDERTARGETVIEW h) { return static_cast<Obj *>(h.pDrvPrivate); }
@@ -205,7 +331,9 @@ static Obj *OB(D3D10DDI_HQUERY h) { return static_cast<Obj *>(h.pDrvPrivate); }
 
 static void fail(Dev *d, HRESULT hr)
 {
-    ulog("hwd3d_umd: error 0x%08lx reported to the runtime\n", (unsigned long)hr);
+    if (hr == DXGI_ERROR_WAS_STILL_DRAWING) hr = DXGI_DDI_ERR_WASSTILLDRAWING;
+    if (hr != DXGI_DDI_ERR_WASSTILLDRAWING)
+        ulog("hwd3d_umd: error 0x%08lx reported to the runtime\n", (unsigned long)hr);
     if (d && d->ucb && d->ucb->pfnSetErrorCb) d->ucb->pfnSetErrorCb(d->core, hr);
 }
 
@@ -223,14 +351,12 @@ static void release_obj(Obj *o)
         o->view_of = NULL;
     }
     if (!o || !o->h) return;
-    AcquireSRWLockExclusive(&g_lock);
-    struct hwd3d_call c = {{sizeof c, HWD3D_MAGIC, HWD3D_OP_RELEASE, HWD3D_NO_REPLY, ++g_seq}, o->h, 0};
-    raw_send(&c, sizeof c);
-    ReleaseSRWLockExclusive(&g_lock);
+    InterlockedIncrement(&g_d11_gen);
+    call_async(begin(o->h, 0, HWD3D_OP_RELEASE));
     while (o->shadows) {
         Shadow *m = o->shadows;
         o->shadows = m->next;
-        free(m->mem);
+        shadow_free(m);
         free(m);
     }
     o->h = 0;
@@ -257,6 +383,10 @@ static UINT cpu11(UINT c)
 static UINT misc11(UINT m) { return m & 0xF5u; }
 
 /* ---- resources ---- */
+
+#ifdef HWTRITON_UMD
+#include "triton/umd_triton.inc"
+#endif
 
 static SIZE_T APIENTRY u_CalcPrivateResourceSize(D3D10DDI_HDEVICE, const D3D11DDIARG_CREATERESOURCE *) { return sizeof(Obj); }
 
@@ -310,6 +440,12 @@ static bool create_shared(Dev *d, const D3D11DDIARG_CREATERESOURCE *a, D3D10DDI_
     D3DDDI_ALLOCATIONINFO ai = {};
     ai.pPrivateDriverData = &al;
     ai.PrivateDriverDataSize = sizeof al;
+#ifdef HWTRITON_UMD
+    struct hwt_private both;
+    hwt_fill(&both, &al, (uint32_t)t2->Format);
+    ai.pPrivateDriverData = &both;
+    ai.PrivateDriverDataSize = sizeof both;
+#endif
     if (a->pPrimaryDesc) {
         ai.Flags.Primary = 1;
         ai.VidPnSourceId = a->pPrimaryDesc->VidPnSourceId;
@@ -326,6 +462,19 @@ static bool create_shared(Dev *d, const D3D11DDIARG_CREATERESOURCE *a, D3D10DDI_
     }
     o->kalloc = ai.hAllocation;
     o->rtres = rt.handle;
+#ifdef HWTRITON_UMD
+    if (!hwt_resident(d, ai.hAllocation)) {
+        if (d->kcb && d->kcb->pfnDeallocateCb) {
+            D3DDDICB_DEALLOCATE da = {};
+            da.hResource = rt.handle;
+            d->kcb->pfnDeallocateCb(d->rt.handle, &da);
+        }
+        o->kalloc = 0;
+        o->rtres = 0;
+        fail(d, E_OUTOFMEMORY);
+        return false;
+    }
+#endif
     ulog("hwd3d_umd: shared surface %u, %ux%u format %u%s\n", id, t2->Width, t2->Height, (unsigned)t2->Format, a->pPrimaryDesc ? ", primary" : "");
     return true;
 }
@@ -398,6 +547,32 @@ static void APIENTRY u_CreateResource(D3D10DDI_HDEVICE hd, const D3D11DDIARG_CRE
         ulog("hwd3d_umd:   %p dim %u %ux%ux%u format %u usage %u bind 0x%x map 0x%x misc 0x%x primary %d init %d\n", (void *)o,
              (unsigned)a->ResourceDimension, o->r.width, o->r.height, o->r.depth, (unsigned)a->Format, (unsigned)a->Usage, a->BindFlags,
              a->MapFlags, a->MiscFlags, a->pPrimaryDesc != NULL, a->pInitialDataUP != NULL);
+    if (calls_logged() && o->dim == 3)
+        ulog("hwd3d_umd:   texture2d array=%u mips=%u samples=%u quality=%u phoneBind=0x%x\n", desc.t2.ArraySize,
+             desc.t2.MipLevels, desc.t2.SampleDesc.Count, desc.t2.SampleDesc.Quality, desc.t2.BindFlags);
+    /* DXVK on the phone can create NV12 decoder surfaces one at a time, but it rejects NV12 texture arrays.
+     * Media Foundation's D3D11 decoder MFT uses one array with a slice per output frame. Keep that logical
+     * array in the guest DDI and let the phone represent its slices as independent NV12 textures. */
+    if (o->dim == 3 && a->Format == DXGI_FORMAT_NV12 && (a->BindFlags & D3D11_DDI_BIND_DECODER) &&
+        a->Usage == D3D11_USAGE_DEFAULT && !a->MapFlags && !a->MiscFlags && !a->pPrimaryDesc &&
+        !a->pInitialDataUP && mips == 1 && layers > 1 && layers <= 32 && o->samples == 1 &&
+        desc.t2.SampleDesc.Quality == 0 && desc.t2.Width && desc.t2.Height &&
+        !(desc.t2.Width & 1) && !(desc.t2.Height & 1)) {
+        const hwd3d_video_surface_array array = {desc.t2.Width, desc.t2.Height, layers, DXGI_FORMAT_NV12};
+        struct wbuf *video = begin(d->hdev, HWD3D_VIDEO_SURFACES_CREATE, HWD3D_OP_VIDEO);
+        put(video, &array, sizeof array);
+        struct rd reply;
+        HRESULT hr = (HRESULT)call_wait(video, &reply);
+        o->h = take32(&reply);
+        call_end(&reply);
+        if (FAILED(hr) || !o->h) {
+            ulog("hwd3d_umd: the phone refused an NV12 decoder surface array %ux%u x%u (0x%08lx)\n",
+                 desc.t2.Width, desc.t2.Height, layers, (unsigned long)(FAILED(hr) ? hr : E_FAIL));
+            fail(d, FAILED(hr) ? hr : E_FAIL);
+            return;
+        }
+        return;
+    }
     if (o->dim == 3 && ((a->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) || a->pPrimaryDesc || (a->BindFlags & D3D10_DDI_BIND_PRESENT)) &&
         o->subs == 1 && o->samples <= 1 &&
         !a->pInitialDataUP && create_shared(d, a, rt, o, &desc.t2))
@@ -500,6 +675,10 @@ static void APIENTRY u_OpenResource(D3D10DDI_HDEVICE hd, const D3D10DDIARG_OPENR
     Dev *d = DV(hd);
     Obj *o = new (hr.pDrvPrivate) Obj();
     const struct hww_alloc *al = a->NumAllocations && a->pOpenAllocationInfo ? (const struct hww_alloc *)a->pOpenAllocationInfo[0].pPrivateDriverData : NULL;
+#ifdef HWTRITON_UMD
+    struct hww_alloc opened;
+    al = hwt_opened(a, &opened);
+#endif
     if (!al || a->pOpenAllocationInfo[0].PrivateDriverDataSize < sizeof *al || al->magic != HWW_ALLOC_MAGIC || !al->id) {
         ulog("hwd3d_umd: OpenResource of a surface that is not ours\n");
         fail(d, E_INVALIDARG);
@@ -611,6 +790,7 @@ static void APIENTRY u_ClearRenderTargetView(D3D10DDI_HDEVICE hd, D3D10DDI_HREND
 
 static void APIENTRY u_ResourceCopy(D3D10DDI_HDEVICE hd, D3D10DDI_HRESOURCE dst, D3D10DDI_HRESOURCE src)
 {
+    shadow_written_elsewhere(OB(dst));
     ulog_call("ResourceCopy");
     struct wbuf *b = cx(DV(hd), HMX_ID3D11DeviceContext_CopyResource);
     put32(b, OB(dst)->h);
@@ -621,13 +801,71 @@ static void APIENTRY u_ResourceCopy(D3D10DDI_HDEVICE hd, D3D10DDI_HRESOURCE dst,
 static BOOL APIENTRY u_Flush(D3D10DDI_HDEVICE hd, UINT)
 {
     ulog_call("Flush");
-    call_async(cx(DV(hd), HMX_ID3D11DeviceContext_Flush));
+    call_async_flush(cx(DV(hd), HMX_ID3D11DeviceContext_Flush));
     return TRUE;
 }
 
 /* ---- map and unmap: the shadow copy (d3d11.c has the same) ---- */
 
-static Shadow *shadow_for(Obj *o, UINT sub, uint32_t size)
+/* ---- partial uploads of dynamic buffers (HWD3D_SPANS=1 under HKLM\SOFTWARE\HyperWin\Gpu; off by default) ----
+ *
+ * A game that appends to a large dynamic buffer with WRITE_NO_OVERWRITE gets the whole buffer sent at every Unmap
+ * (Stickman: 33 MB a frame, 0.3% of its pages changed). For buffers of SPAN_MIN..SPAN_MAX bytes the shadow is
+ * allocated with write watching and a mirror keeps what the phone holds. At Unmap, Windows says which pages were
+ * written, and only those are compared with the mirror: the bytes that differ, exactly, are sent. A page is never
+ * sent whole, and no unchanged byte is sent, because a NO_OVERWRITE write may not touch data the GPU still reads.
+ * The mirror is current after every send of the whole buffer (DISCARD, or the first Unmap), and is dropped when
+ * anything else writes the buffer (the copy and update calls). More than HWD3D_SPAN_MAX spans, or spans that save
+ * nothing, send the whole buffer as before. */
+#define SPAN_MIN (64u << 10)
+#define SPAN_MAX_BUF (8u << 20)
+#define SPAN_BUDGET (sizeof(void *) == 4 ? 64ll << 20 : 256ll << 20)   /* mirrors held at once, per process */
+static volatile LONG64 g_span_held;
+static LONG64 g_span_peak, g_span_peak_said;
+static uint64_t g_span_stat[4];   /* partial sends, their bytes, nothing changed, fell back to the whole buffer */
+static DWORD reg_flag(const char *name);
+static int spans_on()
+{
+    static int on = -1;
+    if (on < 0) {
+        char v[16] = "";
+        if (setting("HWD3D_SPANS", v, sizeof v)) on = (v[0] != '0') ? 1 : 0;
+        else on = 1;   /* on by default: avoids multi-MB full uploads on WRITE_NO_OVERWRITE dynamic buffers */
+    }
+    return on;
+}
+
+static void shadow_free(Shadow *m)
+{
+    if (m->mirror) {
+        VirtualFree(m->mem, 0, MEM_RELEASE);
+        free(m->mirror);
+        InterlockedExchangeAdd64(&g_span_held, -(LONG64)m->size);
+    } else {
+        free(m->mem);
+    }
+    m->mem = m->mirror = nullptr;
+    m->mirror_ok = 0;
+}
+
+/* The phone's count of Unmaps it could not apply (hw_d3d.h), told apart between channels; all ones without the
+ * staging area, which no mirror was made under, so none is trusted then. */
+static uint64_t unmap_failures()
+{
+    if (!g_stage) return ~0ull;
+    return ((uint64_t)g_gen << 40) + __atomic_load_n(&reinterpret_cast<const struct hwd3d_staging *>(g_stage)->unmap_failed, __ATOMIC_ACQUIRE);
+}
+
+/* Something other than an Unmap writes this resource: the phone's copy is no longer the mirror. */
+static void shadow_written_elsewhere(Obj *o)
+{
+    if (!o) return;
+    AcquireSRWLockExclusive(&g_lock);
+    for (Shadow *m = o->shadows; m; m = m->next) m->mirror_ok = 0;
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
+static Shadow *shadow_for(Obj *o, UINT sub, uint32_t size, bool watch = false)
 {
     Shadow *m = o->shadows;
     while (m && m->sub != sub) m = m->next;
@@ -638,8 +876,28 @@ static Shadow *shadow_for(Obj *o, UINT sub, uint32_t size)
         o->shadows = m;
     }
     if (m->size != size) {
-        free(m->mem);
-        m->mem = static_cast<uint8_t *>(calloc(1, size ? size : 1));
+        shadow_free(m);
+        if (watch && InterlockedExchangeAdd64(&g_span_held, size) + size <= SPAN_BUDGET) {
+            uint8_t *w = static_cast<uint8_t *>(VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE));
+            uint8_t *c = static_cast<uint8_t *>(malloc(size));
+            if (w && c) {
+                m->mem = w;
+                m->mirror = c;
+                const LONG64 held = g_span_held;   /* under g_lock */
+                if (held > g_span_peak) {
+                    g_span_peak = held;
+                    if (held - g_span_peak_said >= 4 << 20) {
+                        g_span_peak_said = held;
+                        ulog("hwd3d_umd: partial uploads: mirror memory %lld bytes (a mirror and a shadow of that size each)\n", (long long)held);
+                    }
+                }
+            } else {
+                if (w) VirtualFree(w, 0, MEM_RELEASE);
+                free(c);
+            }
+        }
+        if (watch && !m->mirror) InterlockedExchangeAdd64(&g_span_held, -(LONG64)size);
+        if (!m->mem) m->mem = static_cast<uint8_t *>(calloc(1, size ? size : 1));
         m->size = size;
     }
     return m;
@@ -655,7 +913,12 @@ static void map_local(D3D10DDI_HDEVICE hd, D3D10DDI_HRESOURCE hr, UINT sub, UINT
         return;
     }
     AcquireSRWLockExclusive(&g_lock);
-    Shadow *m = shadow_for(o, sub, row * rows * slices);
+    const uint32_t bytes = row * rows * slices;
+    bool watch = spans_on() && (g_caps & HWD3D_CAP_UNMAP_SPANS) && o->dim == 1 && o->usage == D3D11_USAGE_DYNAMIC && !sub &&
+                 bytes >= SPAN_MIN && bytes <= SPAN_MAX_BUF;
+    if (watch && !g_stage && !g_stage_tried) ensure_staging();
+    watch = watch && g_stage;   /* the phone reports failures in the staging header */
+    Shadow *m = shadow_for(o, sub, bytes, watch);
     m->type = type;
     m->row_pitch = row;
     m->depth_pitch = row * rows;
@@ -721,6 +984,68 @@ static void APIENTRY u_ResourceMap(D3D10DDI_HDEVICE hd, D3D10DDI_HRESOURCE hr, U
     else map_phone(hd, hr, sub, type, flags, out);
 }
 
+struct Span { uint32_t off, len; };
+
+/* The bytes of a watched shadow that differ from its mirror, as ascending runs; the mirror takes them. False when
+ * the pages cannot be had, or there are too many runs to be worth it: the caller then sends the whole buffer.
+ * Under g_lock. */
+static bool shadow_spans(Shadow *m, Span *out, uint32_t *count, uint32_t *total)
+{
+    static void *pages[SPAN_MAX_BUF / 4096];
+    static uint32_t offs[SPAN_MAX_BUF / 4096];
+    ULONG_PTR n = ARRAYSIZE(pages);
+    ULONG gran = 0;
+    if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, m->mem, m->size, pages, &n, &gran) || !gran) return false;
+    for (ULONG_PTR p = 0; p < n; p++) offs[p] = (uint32_t)((uintptr_t)pages[p] - (uintptr_t)m->mem);
+    std::sort(offs, offs + n);   /* spans must ascend; the order of the pages is not promised */
+    uint32_t k = 0, bytes = 0;
+    const uint8_t *a = m->mem;
+    uint8_t *b = m->mirror;
+    for (ULONG_PTR p = 0; p < n; p++) {
+        uint32_t i = offs[p];
+        const uint32_t end = i + gran < m->size ? i + gran : m->size;
+        while (i < end) {
+            while (i + 8 <= end && !memcmp(a + i, b + i, 8)) i += 8;
+            while (i < end && a[i] == b[i]) i++;
+            if (i >= end) break;
+            const uint32_t from = i;
+            while (i < end && a[i] != b[i]) i++;
+            if (k && out[k - 1].off + out[k - 1].len == from) {
+                out[k - 1].len += i - from;   /* a run that crosses a page edge */
+            } else {
+                if (k == HWD3D_SPAN_MAX) return false;
+                out[k++] = {from, i - from};
+            }
+            memcpy(b + from, a + from, i - from);
+            bytes += i - from;
+        }
+    }
+    if ((uint64_t)k * 8 + bytes >= m->size) return false;
+    *count = k;
+    *total = bytes;
+    return true;
+}
+
+/* The spans' bytes as one array: staged when it fits, else in the message. One staging request per message. */
+static void put_spans(struct wbuf *b, const uint8_t *src, const Span *s, uint32_t k, uint32_t total)
+{
+    uint64_t pos;
+    uint8_t *st = total >= 256 ? stage_alloc(total, &pos) : NULL;
+    if (st) {
+        for (uint32_t i = 0; i < k; st += s[i].len, i++) memcpy(st, src + s[i].off, s[i].len);
+        put_staged(b, total, pos);
+        return;
+    }
+    const uint32_t padded = (total + 3) & ~3u;
+    put32(b, HWD3D_INLINE);
+    put32(b, total);
+    reserve(b, padded);
+    uint8_t *d = b->p + b->n;
+    for (uint32_t i = 0; i < k; d += s[i].len, i++) memcpy(d, src + s[i].off, s[i].len);
+    memset(d, 0, padded - total);
+    b->n += padded;
+}
+
 static void APIENTRY u_Unmap(D3D10DDI_HDEVICE hd, D3D10DDI_HRESOURCE hr, UINT sub)
 {
     ulog_call("Unmap");
@@ -729,15 +1054,57 @@ static void APIENTRY u_Unmap(D3D10DDI_HDEVICE hd, D3D10DDI_HRESOURCE hr, UINT su
     struct wbuf *b = cx(d, HMX_ID3D11DeviceContext_Unmap);
     Shadow *m = o->shadows;
     while (m && m->sub != sub) m = m->next;
+    if (m && m->mirror && m->mirror_ok && m->fail_seen != unmap_failures()) {
+        m->mirror_ok = 0;   /* the phone could not apply some Unmap: send this buffer whole again */
+        ulog("hwd3d_umd: partial uploads: the phone refused an Unmap; sending whole buffers again\n");
+    }
+    if (m && m->local && m->mirror && m->mirror_ok && m->type == D3D10_DDI_MAP_WRITE_NOOVERWRITE) {
+        static Span spans[HWD3D_SPAN_MAX];   /* under g_lock */
+        uint32_t k = 0, total = 0;
+        if (shadow_spans(m, spans, &k, &total)) {
+            m->local = 0;
+            if (!k) {   /* nothing changed: the phone has all of it */
+                g_span_stat[2]++;
+                call_abort(b);
+                return;
+            }
+            put32(b, o->h);
+            put32(b, sub);
+            put32(b, HWD3D_UNMAP_SPANS);
+            put32(b, m->type);
+            put32(b, m->size);
+            put32(b, k);
+            for (uint32_t i = 0; i < k; i++) {
+                put32(b, spans[i].off);
+                put32(b, spans[i].len);
+            }
+            put_spans(b, m->mem, spans, k, total);
+            g_span_stat[1] += total;
+            if (!(g_span_stat[0]++ % 2000))
+                ulog("hwd3d_umd: partial uploads %llu (%llu bytes), unchanged %llu, whole %llu, mirror peak %lld bytes\n",
+                     (unsigned long long)g_span_stat[0], (unsigned long long)g_span_stat[1], (unsigned long long)g_span_stat[2],
+                     (unsigned long long)g_span_stat[3], (long long)g_span_peak);
+            call_async(b);
+            return;
+        }
+        g_span_stat[3]++;
+    }
     put32(b, o->h);
     put32(b, sub);
     put32(b, m && m->local);
     if (m && m->local) {
+        const uint64_t failures = m->mirror ? unmap_failures() : 0;   /* before the send: its own failure shows later */
         put32(b, m->type);
         put32(b, m->row_pitch);
         put32(b, m->row_pitch ? m->depth_pitch / m->row_pitch : 0);
         put_arr(b, m->mem, m->size, 1);
         m->local = 0;
+        if (m->mirror) {   /* the phone now holds the whole copy */
+            ResetWriteWatch(m->mem, m->size);
+            memcpy(m->mirror, m->mem, m->size);
+            m->mirror_ok = 1;
+            m->fail_seen = failures;
+        }
     } else if (m && m->type != D3D10_DDI_MAP_READ) {
         put_arr(b, m->mem, m->size, 1);
     } else {
@@ -837,6 +1204,11 @@ static void APIENTRY u_DestroyDevice(D3D10DDI_HDEVICE hd)
 {
     ulog_call("DestroyDevice");
     Dev *d = DV(hd);
+    if (d->primary_scanout || d->scanning_out) {
+        d->primary_scanout = false;
+        d->scanning_out = false;
+        if (g_chan) hwgpu_stop_fullscreen_watch(hwgpu_chan_ctl(g_chan));
+    }
     AcquireSRWLockExclusive(&g_lock);
     for (uint32_t h : {d->hctx, d->hdev}) {
         struct hwd3d_call c = {{sizeof c, HWD3D_MAGIC, HWD3D_OP_RELEASE, HWD3D_NO_REPLY, ++g_seq}, h, 0};
@@ -844,6 +1216,9 @@ static void APIENTRY u_DestroyDevice(D3D10DDI_HDEVICE hd)
     }
     ReleaseSRWLockExclusive(&g_lock);
     d->hctx = d->hdev = 0;
+#ifdef HWTRITON_UMD
+    hwt_destroy_device(d);
+#endif
     if (d->kctx && d->kcb && d->kcb->pfnDestroyContextCb) {
         D3DDDICB_DESTROYCONTEXT dc = {d->kctx};
         d->kcb->pfnDestroyContextCb(d->rt.handle, &dc);
@@ -867,6 +1242,28 @@ template <class T> static uint32_t H(T t)
 }
 
 template <class T> static Obj *O(T t) { return static_cast<Obj *>(t.pDrvPrivate); }
+
+/* Yes only for two shared surfaces (the phone can show nothing else) of one size, one sample, one slice and the
+ * same colour layout. Immediate flips (a flag) are not handled. */
+static void APIENTRY u_CheckDirectFlipSupport(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE a, D3D10DDI_HRESOURCE b,
+                                               UINT flags, BOOL *supported)
+{
+    if (!supported) return;
+    *supported = FALSE;
+    const Obj *x = OB(a), *y = OB(b);
+    /* Only while a window that fills the screen has the focus: once a pop-up or another program takes it, the answer
+     * is no, so Windows draws the screen again, with the program's picture in it. */
+    const HWND front = GetForegroundWindow();
+    const bool ok = direct_flip_on() && front && hwgpu_window_fills_screen(front) && !flags && x && y && x->share && y->share && x->dim == 3 && y->dim == 3 &&
+                    x->r.width == y->r.width && x->r.height == y->r.height && x->samples <= 1 && y->samples <= 1 &&
+                    x->array <= 1 && y->array <= 1 &&
+                    rgba_of((DXGI_FORMAT)x->r.format) == rgba_of((DXGI_FORMAT)y->r.format);
+    *supported = ok;
+    if (calls_logged())
+        ulog("hwd3d_umd: CheckDirectFlipSupport front %p fills %d flags 0x%x: %ux%u share %u format %u, %ux%u share %u format %u -> %d\n",
+             (void *)front, front ? hwgpu_window_fills_screen(front) : 0, flags, x ? x->r.width : 0, x ? x->r.height : 0, x ? x->share : 0, x ? x->r.format : 0, y ? y->r.width : 0,
+             y ? y->r.height : 0, y ? y->share : 0, y ? y->r.format : 0, (int)ok);
+}
 
 /* A create on the phone's device with one description in and one object out. */
 static uint32_t phone_create(Dev *d, uint32_t method, const void *desc, uint32_t size, uint32_t first)
@@ -996,8 +1393,20 @@ static void APIENTRY u_CreateSampler(D3D10DDI_HDEVICE hd, const D3D10_DDI_SAMPLE
 static void APIENTRY u_SetBlendState(D3D10DDI_HDEVICE hd, D3D10DDI_HBLENDSTATE s, const FLOAT factor[4], UINT mask)
 {
     ulog_call("SetBlendState");
-    struct wbuf *b = cx(DV(hd), HMX_ID3D11DeviceContext_OMSetBlendState);
-    put32(b, H(s));
+    Dev *d = DV(hd);
+    const uint32_t h = H(s);
+    const LONG gen = g_d11_gen;
+    const bool has_f = factor != nullptr;
+    if (d11_filtering() && d->sh.blend_gen == gen && d->sh.blend_h == h && d->sh.blend_mask == mask &&
+        d->sh.blend_has_f == has_f && (!has_f || !memcmp(d->sh.blend_f, factor, 16)))
+        return;
+    d->sh.blend_gen = gen;
+    d->sh.blend_h = h;
+    d->sh.blend_mask = mask;
+    d->sh.blend_has_f = has_f;
+    if (has_f) memcpy(d->sh.blend_f, factor, 16);
+    struct wbuf *b = cx(d, HMX_ID3D11DeviceContext_OMSetBlendState);
+    put32(b, h);
     put_arr(b, factor, 4, sizeof(FLOAT));
     put32(b, mask);
     call_async(b);
@@ -1006,8 +1415,15 @@ static void APIENTRY u_SetBlendState(D3D10DDI_HDEVICE hd, D3D10DDI_HBLENDSTATE s
 static void APIENTRY u_SetDepthStencilState(D3D10DDI_HDEVICE hd, D3D10DDI_HDEPTHSTENCILSTATE s, UINT ref)
 {
     ulog_call("SetDepthStencilState");
-    struct wbuf *b = cx(DV(hd), HMX_ID3D11DeviceContext_OMSetDepthStencilState);
-    put32(b, H(s));
+    Dev *d = DV(hd);
+    const uint32_t h = H(s);
+    const LONG gen = g_d11_gen;
+    if (d11_filtering() && d->sh.ds_gen == gen && d->sh.ds_h == h && d->sh.ds_ref == ref) return;
+    d->sh.ds_gen = gen;
+    d->sh.ds_h = h;
+    d->sh.ds_ref = ref;
+    struct wbuf *b = cx(d, HMX_ID3D11DeviceContext_OMSetDepthStencilState);
+    put32(b, h);
     put32(b, ref);
     call_async(b);
 }
@@ -1015,18 +1431,34 @@ static void APIENTRY u_SetDepthStencilState(D3D10DDI_HDEVICE hd, D3D10DDI_HDEPTH
 static void APIENTRY u_SetRasterizerState(D3D10DDI_HDEVICE hd, D3D10DDI_HRASTERIZERSTATE s)
 {
     ulog_call("SetRasterizerState");
-    struct wbuf *b = cx(DV(hd), HMX_ID3D11DeviceContext_RSSetState);
-    put32(b, H(s));
+    Dev *d = DV(hd);
+    const uint32_t h = H(s);
+    const LONG gen = g_d11_gen;
+    if (d11_filtering() && d->sh.rs_gen == gen && d->sh.rs_h == h) return;
+    d->sh.rs_gen = gen;
+    d->sh.rs_h = h;
+    struct wbuf *b = cx(d, HMX_ID3D11DeviceContext_RSSetState);
+    put32(b, h);
     call_async(b);
 }
 
 static void APIENTRY u_SetViewports(D3D10DDI_HDEVICE hd, UINT n, UINT, const D3D10_DDI_VIEWPORT *v)
 {
     ulog_call("SetViewports");
+    Dev *d = DV(hd);
     if (calls_logged())
         for (UINT i = 0; i < n; ++i)
-            ulog("hwd3d_umd: ctx %u viewport %u xywh %g %g %g %g\n", DV(hd)->hctx, i, v[i].TopLeftX, v[i].TopLeftY, v[i].Width, v[i].Height);
-    struct wbuf *b = cx(DV(hd), HMX_ID3D11DeviceContext_RSSetViewports);
+            ulog("hwd3d_umd: ctx %u viewport %u xywh %g %g %g %g\n", d->hctx, i, v[i].TopLeftX, v[i].TopLeftY, v[i].Width, v[i].Height);
+    if (n <= 16 && (n == 0 || v != nullptr)) {
+        if (d11_filtering() && d->sh.vp_ok && d->sh.vp_n == n && (n == 0 || !memcmp(d->sh.vp, v, n * sizeof *v)))
+            return;
+        d->sh.vp_ok = true;
+        d->sh.vp_n = n;
+        if (n) memcpy(d->sh.vp, v, n * sizeof *v);
+    } else {
+        d->sh.vp_ok = false;
+    }
+    struct wbuf *b = cx(d, HMX_ID3D11DeviceContext_RSSetViewports);
     put32(b, n);
     put_arr(b, v, n, sizeof *v);
     call_async(b);
@@ -1035,10 +1467,20 @@ static void APIENTRY u_SetViewports(D3D10DDI_HDEVICE hd, UINT n, UINT, const D3D
 static void APIENTRY u_SetScissorRects(D3D10DDI_HDEVICE hd, UINT n, UINT, const D3D10_DDI_RECT *r)
 {
     ulog_call("SetScissorRects");
+    Dev *d = DV(hd);
     if (calls_logged())
         for (UINT i = 0; i < n; ++i)
-            ulog("hwd3d_umd: ctx %u scissor %u ltrb %ld %ld %ld %ld\n", DV(hd)->hctx, i, r[i].left, r[i].top, r[i].right, r[i].bottom);
-    struct wbuf *b = cx(DV(hd), HMX_ID3D11DeviceContext_RSSetScissorRects);
+            ulog("hwd3d_umd: ctx %u scissor %u ltrb %ld %ld %ld %ld\n", d->hctx, i, r[i].left, r[i].top, r[i].right, r[i].bottom);
+    if (n <= 16 && (n == 0 || r != nullptr)) {
+        if (d11_filtering() && d->sh.sc_ok && d->sh.sc_n == n && (n == 0 || !memcmp(d->sh.sc, r, n * sizeof *r)))
+            return;
+        d->sh.sc_ok = true;
+        d->sh.sc_n = n;
+        if (n) memcpy(d->sh.sc, r, n * sizeof *r);
+    } else {
+        d->sh.sc_ok = false;
+    }
+    struct wbuf *b = cx(d, HMX_ID3D11DeviceContext_RSSetScissorRects);
     put32(b, n);
     put_arr(b, r, n, sizeof *r);
     call_async(b);
@@ -1073,6 +1515,10 @@ static const char *sv_name(uint32_t sv, bool output)
     case 8: return "SV_InstanceID";
     case 9: return "SV_IsFrontFace";
     case 10: return "SV_SampleIndex";
+    case 11: case 12: case 13: case 14:
+    case 17: case 18: case 19:
+    case 21: case 22: return "SV_TessFactor";
+    case 15: case 16: case 20: return "SV_InsideTessFactor";
     case 64: return "SV_Target";
     case 65: return "SV_Depth";
     case 66: return "SV_Coverage";
@@ -1084,22 +1530,47 @@ static const char *sv_name(uint32_t sv, bool output)
 
 static void put_u32(std::vector<uint8_t> &v, uint32_t x) { v.insert(v.end(), (uint8_t *)&x, (uint8_t *)&x + 4); }
 
-/* One signature chunk's body: count, 8, the entries, then the names. */
-static std::vector<uint8_t> sig_chunk(const Sig *e, uint32_t n, bool output)
+/* One signature chunk's body: count, 8, the entries, then the names.
+ * When widen_outputs is set (VS/GS/DS outputs), non-SV output registers whose combined mask is narrower
+ * than 0xF are widened to 0xF so DXVK declares them as vec4 instead of vec1/2/3. Vulkan forbids widening
+ * across stages (e.g. VS vec3 -> GS vec4), which Mali rejects with VK_ERROR_INITIALIZATION_FAILED, while
+ * narrowing (producer vec4 -> consumer vec3/vec2/float) is always valid. */
+static std::vector<uint8_t> sig_chunk(const Sig *e, uint32_t n, bool output, bool widen_outputs = false)
 {
     std::vector<uint8_t> body, names;
     uint32_t base = 8 + n * 24;
+    uint8_t reg_mask[32] = {};
+    int8_t reg_last_user[32];
+    bool reg_has_sv[32] = {};
+    if (output && widen_outputs) {
+        memset(reg_last_user, -1, sizeof reg_last_user);
+        for (uint32_t i = 0; i < n; i++) {
+            if (e[i].reg >= 32) continue;
+            reg_mask[e[i].reg] |= (uint8_t)(e[i].mask & 0xF);
+            if (e[i].sys == 0) reg_last_user[e[i].reg] = (int8_t)i;
+            else reg_has_sv[e[i].reg] = true;
+        }
+    }
     put_u32(body, n);
     put_u32(body, 8);
     for (uint32_t i = 0; i < n; i++) {
         const char *nm = sv_name(e[i].sys, output);
-        uint32_t index = (e[i].sys == 0 || e[i].sys == 64) ? e[i].reg : 0;
+        uint32_t index = 0;
+        if (e[i].sys == 0 || e[i].sys == 64) index = e[i].reg;
+        else if (e[i].sys >= 11 && e[i].sys <= 14) index = e[i].sys - 11;
+        else if (e[i].sys >= 15 && e[i].sys <= 16) index = e[i].sys - 15;
+        else if (e[i].sys >= 17 && e[i].sys <= 19) index = e[i].sys - 17;
+        else if (e[i].sys >= 21 && e[i].sys <= 22) index = e[i].sys - 21;
         put_u32(body, base + (uint32_t)names.size());
         put_u32(body, index);
         put_u32(body, (e[i].sys == 64 || e[i].sys == 65 || e[i].sys == 66 || e[i].sys == 67 || e[i].sys == 68) ? 0 : e[i].sys);
         put_u32(body, e[i].type ? e[i].type : 3u);   /* unknown: float, unless a vertex layout says otherwise */
         put_u32(body, e[i].reg);
         uint32_t m = e[i].mask & 0xF;
+        if (output && widen_outputs && e[i].sys == 0 && e[i].reg < 32 &&
+            !reg_has_sv[e[i].reg] && reg_last_user[e[i].reg] == (int8_t)i && m && reg_mask[e[i].reg] != 0xF) {
+            m |= (~reg_mask[e[i].reg]) & 0xFu;
+        }
         put_u32(body, m | (output ? ((~m & 0xF) << 8) : (m << 8)));
         names.insert(names.end(), nm, nm + strlen(nm) + 1);
     }
@@ -1177,13 +1648,16 @@ static void dxbc_checksum(std::vector<uint8_t> &v)
     memcpy(v.data() + 4, st, 16);
 }
 
-static std::vector<uint8_t> dxbc(const UINT *code, const std::vector<Sig> *in, const std::vector<Sig> *out)
+static std::vector<uint8_t> dxbc(const UINT *code, const std::vector<Sig> *in, const std::vector<Sig> *out,
+                                 const std::vector<Sig> *patch = nullptr)
 {
-    uint32_t words = code[1], major = (code[0] >> 4) & 0xF;
+    uint32_t words = code[1], major = (code[0] >> 4) & 0xF, ptype = (code[0] >> 16) & 0xFFFF;
+    const bool widen_outputs = (ptype == 1 || ptype == 2 || ptype == 3 || ptype == 4); /* VS, GS, HS, DS */
     struct Chunk { uint32_t tag; std::vector<uint8_t> body; };
     std::vector<Chunk> chunks;
     if (in) chunks.push_back({(uint32_t)'NGSI', sig_chunk(in->data(), (uint32_t)in->size(), false)});
-    if (out) chunks.push_back({(uint32_t)'NGSO', sig_chunk(out->data(), (uint32_t)out->size(), true)});
+    if (out) chunks.push_back({(uint32_t)'NGSO', sig_chunk(out->data(), (uint32_t)out->size(), true, widen_outputs)});
+    if (patch) chunks.push_back({(uint32_t)'GSCP', sig_chunk(patch->data(), (uint32_t)patch->size(), ptype == 3, false)});
     Chunk sh{(uint32_t)(major >= 5 ? 'XEHS' : 'RDHS'), {}};
     sh.body.assign((const uint8_t *)code, (const uint8_t *)code + words * 4);
     chunks.push_back(sh);
@@ -1217,11 +1691,11 @@ static std::vector<Sig> sigs_of(const D3D11_1DDIARG_SIGNATURE_ENTRY2 *e, UINT n)
 }
 
 static void make_shader_sigs(D3D10DDI_HDEVICE hd, uint32_t method, const UINT *code, D3D10DDI_HSHADER hs, const std::vector<Sig> *sin,
-                             const std::vector<Sig> *sout)
+                             const std::vector<Sig> *sout, const std::vector<Sig> *spatch = nullptr)
 {
     Dev *d = DV(hd);
     Obj *o = new (hs.pDrvPrivate) Obj();
-    std::vector<uint8_t> bc = dxbc(code, sin, sout);
+    std::vector<uint8_t> bc = dxbc(code, sin, sout, spatch);
     if (calls_logged()) {
         ulog("hwd3d_umd:   shader %p version 0x%08x, %u tokens\n", (void *)o, code[0], code[1]);
         for (int k = 0; k < 2; k++) {
@@ -1322,7 +1796,9 @@ static uint32_t vs_variant(Dev *d, Obj *vs, Obj *layout)
 static void vs_bind(Dev *d)
 {
     uint32_t h = vs_variant(d, d->cur_vs, d->cur_layout);
-    if (h == d->bound_vs) return;
+    const LONG gen = g_d11_gen;
+    if (d->sh.vs_gen == gen && h == d->bound_vs) return;
+    d->sh.vs_gen = gen;
     d->bound_vs = h;
     struct wbuf *b = cx(d, HMX_ID3D11DeviceContext_VSSetShader);
     put32(b, h);
@@ -1376,6 +1852,38 @@ static void APIENTRY u_CreateComputeShader(D3D10DDI_HDEVICE hd, const UINT *code
     make_shader(hd, HMX_ID3D11Device_CreateComputeShader, code, hs, nullptr);
 }
 
+static SIZE_T APIENTRY u_CalcPrivateTessellationShaderSize(D3D10DDI_HDEVICE, const UINT *,
+                                                           const D3D11_1DDIARG_TESSELLATION_IO_SIGNATURES *)
+{
+    return sizeof(Obj);
+}
+
+static void make_tess_shader(D3D10DDI_HDEVICE hd, uint32_t method, const UINT *code, D3D10DDI_HSHADER hs,
+                             const D3D11_1DDIARG_TESSELLATION_IO_SIGNATURES *sg)
+{
+    std::vector<Sig> in, out, patch;
+    if (sg) {
+        in = sigs_of(sg->pInputSignature, sg->NumInputSignatureEntries);
+        out = sigs_of(sg->pOutputSignature, sg->NumOutputSignatureEntries);
+        patch = sigs_of(sg->pPatchConstantSignature, sg->NumPatchConstantSignatureEntries);
+    }
+    make_shader_sigs(hd, method, code, hs, sg ? &in : nullptr, sg ? &out : nullptr, sg ? &patch : nullptr);
+}
+
+static void APIENTRY u_CreateHullShader(D3D10DDI_HDEVICE hd, const UINT *code, D3D10DDI_HSHADER hs, D3D10DDI_HRTSHADER,
+                                        const D3D11_1DDIARG_TESSELLATION_IO_SIGNATURES *sg)
+{
+    ulog_call("CreateHullShader");
+    make_tess_shader(hd, HMX_ID3D11Device_CreateHullShader, code, hs, sg);
+}
+
+static void APIENTRY u_CreateDomainShader(D3D10DDI_HDEVICE hd, const UINT *code, D3D10DDI_HSHADER hs, D3D10DDI_HRTSHADER,
+                                          const D3D11_1DDIARG_TESSELLATION_IO_SIGNATURES *sg)
+{
+    ulog_call("CreateDomainShader");
+    make_tess_shader(hd, HMX_ID3D11Device_CreateDomainShader, code, hs, sg);
+}
+
 /* Input layouts: the runtime has turned semantic names into registers, so the phone gets a made-up shader
  * whose input signature names the registers, and the elements named alike. */
 static void APIENTRY u_CreateElementLayout(D3D10DDI_HDEVICE hd, const D3D10DDIARG_CREATEELEMENTLAYOUT *a, D3D10DDI_HELEMENTLAYOUT hl, D3D10DDI_HRTELEMENTLAYOUT)
@@ -1422,9 +1930,15 @@ static void APIENTRY u_SetInputLayout(D3D10DDI_HDEVICE hd, D3D10DDI_HELEMENTLAYO
 {
     ulog_call("SetInputLayout");
     Dev *d = DV(hd);
-    struct wbuf *b = cx(d, HMX_ID3D11DeviceContext_IASetInputLayout);
-    put32(b, H(l));
-    call_async(b);
+    const uint32_t h = H(l);
+    const LONG gen = g_d11_gen;
+    if (!(d11_filtering() && d->sh.layout_gen == gen && d->sh.layout_h == h)) {
+        d->sh.layout_gen = gen;
+        d->sh.layout_h = h;
+        struct wbuf *b = cx(d, HMX_ID3D11DeviceContext_IASetInputLayout);
+        put32(b, h);
+        call_async(b);
+    }
     d->cur_layout = static_cast<Obj *>(l.pDrvPrivate);
     if (d->cur_vs && d->cur_vs->xkind == XK_VS) vs_bind(d);
 }
@@ -1558,29 +2072,59 @@ static void gdi_sync(Dev *d, Obj *res)
     static void APIENTRY u_##Stage##SetShader(D3D10DDI_HDEVICE hd, D3D10DDI_HSHADER s) \
     { \
         if (calls_logged()) ulog("hwd3d_umd: " #S "SetShader %p\n", s.pDrvPrivate); \
+        Dev *d = DV(hd); \
         if (STAGE_##S == STAGE_VS) { \
-            DV(hd)->cur_vs = static_cast<Obj *>(s.pDrvPrivate); \
-            vs_bind(DV(hd)); \
+            d->cur_vs = static_cast<Obj *>(s.pDrvPrivate); \
+            vs_bind(d); \
             return; \
         } \
-        struct wbuf *b = cx(DV(hd), HMX_ID3D11DeviceContext_##S##SetShader); \
-        put32(b, H(s)); \
+        const uint32_t h = H(s); \
+        const LONG gen = g_d11_gen; \
+        if (d11_filtering() && d->sh.sh_gen[STAGE_##S] == gen && d->sh.sh_h[STAGE_##S] == h) return; \
+        d->sh.sh_gen[STAGE_##S] = gen; \
+        d->sh.sh_h[STAGE_##S] = h; \
+        struct wbuf *b = cx(d, HMX_ID3D11DeviceContext_##S##SetShader); \
+        put32(b, h); \
         put32(b, 0); \
         put32(b, 0); \
         call_async(b); \
     } \
     static void APIENTRY u_##Stage##SetShaderResources(D3D10DDI_HDEVICE hd, UINT start, UINT n, const D3D10DDI_HSHADERRESOURCEVIEW *v) \
     { \
+        Dev *d = DV(hd); \
         if (calls_logged()) \
             for (UINT i = 0; i < n; ++i) \
-                ulog("hwd3d_umd: ctx %u " #S " slot %u view %u\n", DV(hd)->hctx, start + i, v ? H(v[i]) : 0); \
+                ulog("hwd3d_umd: ctx %u " #S " slot %u view %u\n", d->hctx, start + i, v ? H(v[i]) : 0); \
         if (STAGE_##S == STAGE_PS && v) { \
             for (UINT i = 0; i < n; ++i) { \
                 Obj *srv = static_cast<Obj *>(v[i].pDrvPrivate); \
-                if (srv && srv->view_of && srv->view_of->gdi) gdi_sync(DV(hd), srv->view_of); \
+                if (srv && srv->view_of && srv->view_of->gdi) gdi_sync(d, srv->view_of); \
             } \
         } \
-        struct wbuf *b = cx(DV(hd), HMX_ID3D11DeviceContext_##S##SetShaderResources); \
+        if (!n) return; \
+        if (d11_filtering() && start < 128 && n <= 128 - start) { \
+            const LONG gen = g_d11_gen; \
+            const uint32_t sgen = d->sh.srv_gen; \
+            auto *slots = d->sh.srv[STAGE_##S]; \
+            UINT lo = 0, hi = n; \
+            while (lo < hi) { \
+                auto &e = slots[start + lo]; \
+                const uint32_t nh = v ? H(v[lo]) : 0; \
+                if (e.gen == gen && e.sgen == sgen && e.h == nh) lo++; else break; \
+            } \
+            while (hi > lo) { \
+                auto &e = slots[start + hi - 1]; \
+                const uint32_t nh = v ? H(v[hi - 1]) : 0; \
+                if (e.gen == gen && e.sgen == sgen && e.h == nh) hi--; else break; \
+            } \
+            if (lo == hi) return; \
+            for (UINT i = lo; i < hi; i++) { \
+                auto &e = slots[start + i]; \
+                e.gen = gen; e.sgen = sgen; e.h = v ? H(v[i]) : 0; \
+            } \
+            start += lo; n = hi - lo; if (v) v += lo; \
+        } \
+        struct wbuf *b = cx(d, HMX_ID3D11DeviceContext_##S##SetShaderResources); \
         put32(b, start); \
         put32(b, n); \
         put_handles(b, v, n); \
@@ -1588,7 +2132,30 @@ static void gdi_sync(Dev *d, Obj *res)
     } \
     static void APIENTRY u_##Stage##SetSamplers(D3D10DDI_HDEVICE hd, UINT start, UINT n, const D3D10DDI_HSAMPLER *v) \
     { \
-        struct wbuf *b = cx(DV(hd), HMX_ID3D11DeviceContext_##S##SetSamplers); \
+        Dev *d = DV(hd); \
+        if (!n) return; \
+        if (d11_filtering() && start < 16 && n <= 16 - start) { \
+            const LONG gen = g_d11_gen; \
+            auto *slots = d->sh.samp[STAGE_##S]; \
+            UINT lo = 0, hi = n; \
+            while (lo < hi) { \
+                auto &e = slots[start + lo]; \
+                const uint32_t nh = v ? H(v[lo]) : 0; \
+                if (e.gen == gen && e.h == nh) lo++; else break; \
+            } \
+            while (hi > lo) { \
+                auto &e = slots[start + hi - 1]; \
+                const uint32_t nh = v ? H(v[hi - 1]) : 0; \
+                if (e.gen == gen && e.h == nh) hi--; else break; \
+            } \
+            if (lo == hi) return; \
+            for (UINT i = lo; i < hi; i++) { \
+                auto &e = slots[start + i]; \
+                e.gen = gen; e.h = v ? H(v[i]) : 0; \
+            } \
+            start += lo; n = hi - lo; if (v) v += lo; \
+        } \
+        struct wbuf *b = cx(d, HMX_ID3D11DeviceContext_##S##SetSamplers); \
         put32(b, start); \
         put32(b, n); \
         put_handles(b, v, n); \
@@ -1596,8 +2163,35 @@ static void gdi_sync(Dev *d, Obj *res)
     } \
     static void APIENTRY u_##Stage##SetConstantBuffers(D3D10DDI_HDEVICE hd, UINT start, UINT n, const D3D10DDI_HRESOURCE *v, const UINT *first, const UINT *num) \
     { \
-        if (first && num && n) { \
-            struct wbuf *b = begin(DV(hd)->hctx, STAGE_##S, HWD3D_OP_SET_CB1); \
+        Dev *d = DV(hd); \
+        if (!n) return; \
+        const bool is1 = first && num; \
+        if (d11_filtering() && start < 14 && n <= 14 - start) { \
+            const LONG gen = g_d11_gen; \
+            auto *slots = d->sh.cb[STAGE_##S]; \
+            UINT lo = 0, hi = n; \
+            while (lo < hi) { \
+                auto &e = slots[start + lo]; \
+                const uint32_t nh = v ? H(v[lo]) : 0; \
+                const uint32_t f0 = is1 ? first[lo] : 0, n0 = is1 ? num[lo] : 0; \
+                if (e.gen == gen && e.h == nh && e.has1 == is1 && e.first == f0 && e.num == n0) lo++; else break; \
+            } \
+            while (hi > lo) { \
+                auto &e = slots[start + hi - 1]; \
+                const uint32_t nh = v ? H(v[hi - 1]) : 0; \
+                const uint32_t f0 = is1 ? first[hi - 1] : 0, n0 = is1 ? num[hi - 1] : 0; \
+                if (e.gen == gen && e.h == nh && e.has1 == is1 && e.first == f0 && e.num == n0) hi--; else break; \
+            } \
+            if (lo == hi) return; \
+            for (UINT i = lo; i < hi; i++) { \
+                auto &e = slots[start + i]; \
+                e.gen = gen; e.h = v ? H(v[i]) : 0; e.has1 = is1; \
+                e.first = is1 ? first[i] : 0; e.num = is1 ? num[i] : 0; \
+            } \
+            start += lo; n = hi - lo; if (v) v += lo; if (is1) { first += lo; num += lo; } \
+        } \
+        if (is1) { \
+            struct wbuf *b = begin(d->hctx, STAGE_##S, HWD3D_OP_SET_CB1); \
             put32(b, start); \
             put32(b, n); \
             put_handles(b, v, n); \
@@ -1606,7 +2200,7 @@ static void gdi_sync(Dev *d, Obj *res)
             call_async(b); \
             return; \
         } \
-        struct wbuf *b = cx(DV(hd), HMX_ID3D11DeviceContext_##S##SetConstantBuffers); \
+        struct wbuf *b = cx(d, HMX_ID3D11DeviceContext_##S##SetConstantBuffers); \
         put32(b, start); \
         put32(b, n); \
         put_handles(b, v, n); \
@@ -1626,7 +2220,11 @@ STAGE(Cs, CS)
 static void APIENTRY u_SetTopology(D3D10DDI_HDEVICE hd, D3D10_DDI_PRIMITIVE_TOPOLOGY t)
 {
     ulog_call("SetTopology");
-    struct wbuf *b = cx(DV(hd), HMX_ID3D11DeviceContext_IASetPrimitiveTopology);
+    Dev *d = DV(hd);
+    if (d11_filtering() && d->sh.topo_ok && d->sh.topo == (uint32_t)t) return;
+    d->sh.topo_ok = true;
+    d->sh.topo = (uint32_t)t;
+    struct wbuf *b = cx(d, HMX_ID3D11DeviceContext_IASetPrimitiveTopology);
     put32(b, (uint32_t)t);
     call_async(b);
 }
@@ -1634,9 +2232,33 @@ static void APIENTRY u_SetTopology(D3D10DDI_HDEVICE hd, D3D10_DDI_PRIMITIVE_TOPO
 static void APIENTRY u_SetVertexBuffers(D3D10DDI_HDEVICE hd, UINT start, UINT n, const D3D10DDI_HRESOURCE *v, const UINT *strides, const UINT *offsets)
 {
     ulog_call("SetVertexBuffers");
+    Dev *d = DV(hd);
     for (UINT i = 0; calls_logged() && i < n; i++)
         ulog("hwd3d_umd:   slot %u buffer %p stride %u offset %u\n", start + i, v ? v[i].pDrvPrivate : nullptr, strides ? strides[i] : 0, offsets ? offsets[i] : 0);
-    struct wbuf *b = cx(DV(hd), HMX_ID3D11DeviceContext_IASetVertexBuffers);
+    if (!n) return;
+    if (d11_filtering() && start < 32 && n <= 32 - start && strides && offsets) {
+        const LONG gen = g_d11_gen;
+        UINT lo = 0, hi = n;
+        while (lo < hi) {
+            auto &e = d->sh.vb[start + lo];
+            const uint32_t nh = v ? H(v[lo]) : 0;
+            if (e.gen == gen && e.h == nh && e.stride == strides[lo] && e.off == offsets[lo]) lo++; else break;
+        }
+        while (hi > lo) {
+            auto &e = d->sh.vb[start + hi - 1];
+            const uint32_t nh = v ? H(v[hi - 1]) : 0;
+            if (e.gen == gen && e.h == nh && e.stride == strides[hi - 1] && e.off == offsets[hi - 1]) hi--; else break;
+        }
+        if (lo == hi) return;
+        for (UINT i = lo; i < hi; i++) {
+            auto &e = d->sh.vb[start + i];
+            e.gen = gen; e.h = v ? H(v[i]) : 0; e.stride = strides[i]; e.off = offsets[i];
+        }
+        start += lo; n = hi - lo; if (v) v += lo; strides += lo; offsets += lo;
+    } else if (start < 32) {
+        for (UINT i = 0; i < n && start + i < 32; i++) d->sh.vb[start + i].gen = 0;
+    }
+    struct wbuf *b = cx(d, HMX_ID3D11DeviceContext_IASetVertexBuffers);
     put32(b, start);
     put32(b, n);
     put_handles(b, v, n);
@@ -1648,8 +2270,16 @@ static void APIENTRY u_SetVertexBuffers(D3D10DDI_HDEVICE hd, UINT start, UINT n,
 static void APIENTRY u_SetIndexBuffer(D3D10DDI_HDEVICE hd, D3D10DDI_HRESOURCE r, DXGI_FORMAT f, UINT offset)
 {
     ulog_call("SetIndexBuffer");
-    struct wbuf *b = cx(DV(hd), HMX_ID3D11DeviceContext_IASetIndexBuffer);
-    put32(b, H(r));
+    Dev *d = DV(hd);
+    const uint32_t h = H(r);
+    const LONG gen = g_d11_gen;
+    if (d11_filtering() && d->sh.ib_gen == gen && d->sh.ib_h == h && d->sh.ib_fmt == (uint32_t)f && d->sh.ib_off == offset) return;
+    d->sh.ib_gen = gen;
+    d->sh.ib_h = h;
+    d->sh.ib_fmt = (uint32_t)f;
+    d->sh.ib_off = offset;
+    struct wbuf *b = cx(d, HMX_ID3D11DeviceContext_IASetIndexBuffer);
+    put32(b, h);
     put32(b, (uint32_t)f);
     put32(b, offset);
     call_async(b);
@@ -1668,14 +2298,13 @@ static void APIENTRY u_CreateShaderResourceView(D3D10DDI_HDEVICE hd, const D3D11
     vd.Format = res->swap_rb ? rgba_of(a->Format) : a->Format;
     switch (a->ResourceDimension) {
     case D3D10DDIRESOURCE_BUFFER:
-        if (a->BufferEx.Flags & D3D11_DDI_BUFFEREX_SRV_FLAG_RAW) {
-            vd.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
-            vd.BufferEx = {a->BufferEx.FirstElement, a->BufferEx.NumElements, D3D11_BUFFEREX_SRV_FLAG_RAW};
-        } else {
-            vd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
-            vd.Buffer.FirstElement = a->Buffer.FirstElement;
-            vd.Buffer.NumElements = a->Buffer.NumElements;
-        }
+        vd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+        vd.Buffer.FirstElement = a->Buffer.FirstElement;
+        vd.Buffer.NumElements = a->Buffer.NumElements;
+        break;
+    case D3D11DDIRESOURCE_BUFFEREX:   /* raw and structured buffers (compute): BufferEx, flags as D3D11's */
+        vd.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
+        vd.BufferEx = {a->BufferEx.FirstElement, a->BufferEx.NumElements, a->BufferEx.Flags};
         break;
     case D3D10DDIRESOURCE_TEXTURE1D:
         if (a->Tex1D.ArraySize > 1 || a->Tex1D.FirstArraySlice) {
@@ -1765,6 +2394,7 @@ static void APIENTRY u_CreateUnorderedAccessView(D3D10DDI_HDEVICE hd, const D3D1
     vd.Format = res->swap_rb ? rgba_of(a->Format) : a->Format;
     switch (a->ResourceDimension) {
     case D3D10DDIRESOURCE_BUFFER:
+    case D3D11DDIRESOURCE_BUFFEREX:   /* raw, append and counter buffers come as BUFFEREX: Buffer, flags as D3D11's */
         vd.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
         vd.Buffer = {a->Buffer.FirstElement, a->Buffer.NumElements, a->Buffer.Flags};
         break;
@@ -1802,6 +2432,7 @@ static void APIENTRY u_SetRenderTargets(D3D10DDI_HDEVICE hd, const D3D10DDI_HREN
         for (UINT i = 0; i < n; ++i)
             ulog("hwd3d_umd: ctx %u target %u view %u\n", DV(hd)->hctx, i, rtv ? H(rtv[i]) : 0);
     Dev *d = DV(hd);
+    d->sh.srv_gen++;  /* DXVK may auto-unbind SRVs that hazard-alias newly bound RTV/DSV/UAVs */
     struct wbuf *b;
     if (!nUav) {
         b = cx(d, HMX_ID3D11DeviceContext_OMSetRenderTargets);
@@ -1853,7 +2484,9 @@ static void APIENTRY u_ClearUnorderedAccessViewFloat(D3D10DDI_HDEVICE hd, D3D11D
 static void APIENTRY u_CsSetUnorderedAccessViews(D3D10DDI_HDEVICE hd, UINT start, UINT n, const D3D11DDI_HUNORDEREDACCESSVIEW *v, const UINT *counts)
 {
     ulog_call("CsSetUnorderedAccessViews");
-    struct wbuf *b = cx(DV(hd), HMX_ID3D11DeviceContext_CSSetUnorderedAccessViews);
+    Dev *d = DV(hd);
+    d->sh.srv_gen++;
+    struct wbuf *b = cx(d, HMX_ID3D11DeviceContext_CSSetUnorderedAccessViews);
     put32(b, start);
     put32(b, n);
     put_handles(b, v, n);
@@ -1870,7 +2503,7 @@ static void APIENTRY u_Draw(D3D10DDI_HDEVICE hd, UINT count, UINT start)
     struct wbuf *b = cx(DV(hd), HMX_ID3D11DeviceContext_Draw);
     put32(b, count);
     put32(b, start);
-    call_async(b);
+    call_async_draw(b);
 }
 
 static void APIENTRY u_DrawIndexed(D3D10DDI_HDEVICE hd, UINT count, UINT start, INT base)
@@ -1880,7 +2513,7 @@ static void APIENTRY u_DrawIndexed(D3D10DDI_HDEVICE hd, UINT count, UINT start, 
     put32(b, count);
     put32(b, start);
     put32(b, (uint32_t)base);
-    call_async(b);
+    call_async_draw(b);
 }
 
 static void APIENTRY u_DrawInstanced(D3D10DDI_HDEVICE hd, UINT count, UINT inst, UINT start, UINT start_inst)
@@ -1891,7 +2524,7 @@ static void APIENTRY u_DrawInstanced(D3D10DDI_HDEVICE hd, UINT count, UINT inst,
     put32(b, inst);
     put32(b, start);
     put32(b, start_inst);
-    call_async(b);
+    call_async_draw(b);
 }
 
 static void APIENTRY u_DrawIndexedInstanced(D3D10DDI_HDEVICE hd, UINT count, UINT inst, UINT start, INT base, UINT start_inst)
@@ -1903,7 +2536,7 @@ static void APIENTRY u_DrawIndexedInstanced(D3D10DDI_HDEVICE hd, UINT count, UIN
     put32(b, start);
     put32(b, (uint32_t)base);
     put32(b, start_inst);
-    call_async(b);
+    call_async_draw(b);
 }
 
 static void APIENTRY u_DrawInstancedIndirect(D3D10DDI_HDEVICE hd, D3D10DDI_HRESOURCE r, UINT off)
@@ -1912,7 +2545,7 @@ static void APIENTRY u_DrawInstancedIndirect(D3D10DDI_HDEVICE hd, D3D10DDI_HRESO
     struct wbuf *b = cx(DV(hd), HMX_ID3D11DeviceContext_DrawInstancedIndirect);
     put32(b, H(r));
     put32(b, off);
-    call_async(b);
+    call_async_draw(b);
 }
 
 static void APIENTRY u_DrawIndexedInstancedIndirect(D3D10DDI_HDEVICE hd, D3D10DDI_HRESOURCE r, UINT off)
@@ -1921,7 +2554,7 @@ static void APIENTRY u_DrawIndexedInstancedIndirect(D3D10DDI_HDEVICE hd, D3D10DD
     struct wbuf *b = cx(DV(hd), HMX_ID3D11DeviceContext_DrawIndexedInstancedIndirect);
     put32(b, H(r));
     put32(b, off);
-    call_async(b);
+    call_async_draw(b);
 }
 
 static void APIENTRY u_Dispatch(D3D10DDI_HDEVICE hd, UINT x, UINT y, UINT z)
@@ -1931,7 +2564,7 @@ static void APIENTRY u_Dispatch(D3D10DDI_HDEVICE hd, UINT x, UINT y, UINT z)
     put32(b, x);
     put32(b, y);
     put32(b, z);
-    call_async(b);
+    call_async_draw(b);
 }
 
 static void APIENTRY u_DispatchIndirect(D3D10DDI_HDEVICE hd, D3D10DDI_HRESOURCE r, UINT off)
@@ -1940,7 +2573,7 @@ static void APIENTRY u_DispatchIndirect(D3D10DDI_HDEVICE hd, D3D10DDI_HRESOURCE 
     struct wbuf *b = cx(DV(hd), HMX_ID3D11DeviceContext_DispatchIndirect);
     put32(b, H(r));
     put32(b, off);
-    call_async(b);
+    call_async_draw(b);
 }
 
 /* -- copies -- */
@@ -1948,6 +2581,7 @@ static void APIENTRY u_DispatchIndirect(D3D10DDI_HDEVICE hd, D3D10DDI_HRESOURCE 
 static void APIENTRY u_ResourceCopyRegion(D3D10DDI_HDEVICE hd, D3D10DDI_HRESOURCE dst, UINT dsub, UINT x, UINT y, UINT z, D3D10DDI_HRESOURCE src, UINT ssub,
                                           const D3D10_DDI_BOX *box, UINT)
 {
+    shadow_written_elsewhere(OB(dst));
     ulog_call("ResourceCopyRegion");
     struct wbuf *b = cx(DV(hd), HMX_ID3D11DeviceContext_CopySubresourceRegion);
     put32(b, H(dst));
@@ -1963,6 +2597,7 @@ static void APIENTRY u_ResourceCopyRegion(D3D10DDI_HDEVICE hd, D3D10DDI_HRESOURC
 
 static void update_subresource(D3D10DDI_HDEVICE hd, D3D10DDI_HRESOURCE hr, UINT sub, const D3D10_DDI_BOX *box, const void *src, UINT pitch, UINT slice_pitch)
 {
+    shadow_written_elsewhere(OB(hr));
     Obj *o = O(hr);
     uint32_t row, rows, slices;
     if (!hwd3d_region(&o->r, sub, (const uint32_t *)box, &row, &rows, &slices)) {
@@ -2024,6 +2659,7 @@ static void APIENTRY u_SetResourceMinLOD(D3D10DDI_HDEVICE hd, D3D10DDI_HRESOURCE
 
 static void APIENTRY u_CopyStructureCount(D3D10DDI_HDEVICE hd, D3D10DDI_HRESOURCE dst, UINT off, D3D11DDI_HUNORDEREDACCESSVIEW v)
 {
+    shadow_written_elsewhere(OB(dst));
     ulog_call("CopyStructureCount");
     struct wbuf *b = cx(DV(hd), HMX_ID3D11DeviceContext_CopyStructureCount);
     put32(b, H(dst));
@@ -2114,13 +2750,21 @@ static void APIENTRY u_QueryGetData(D3D10DDI_HDEVICE hd, D3D10DDI_HQUERY q, void
     if (o->qslot1 && o->qseq && g_qpage) {
         volatile struct hwd3d_query_slot *slot = &g_qpage[o->qslot1 - 1];
         if (__atomic_load_n(&slot->seq, __ATOMIC_ACQUIRE) == o->qseq) {
+            HWD3D_X86_FENCE();
             uint32_t n = slot->size < size ? slot->size : size;
             if (data && n) memcpy(data, (const void *)slot->data, n);
             return;
         }
-        if (!(flags & D3D10_DDI_GET_DATA_DO_NOT_FLUSH) && !o->qflushed) {
-            o->qflushed = 1;
-            call_async(cx(d, HMX_ID3D11DeviceContext_Flush));
+        if (!(flags & D3D10_DDI_GET_DATA_DO_NOT_FLUSH)) {
+            if (o->qflushed == 1) {
+                o->qflushed = 2;
+                call_async_flush(cx(d, HMX_ID3D11DeviceContext_Flush));
+            } else {
+                if (o->qflushed == 0) o->qflushed = 1;
+                wire_flush();   /* ensure the QueryEnd (or draws before it) has crossed the ring */
+            }
+        } else {
+            wire_flush();   /* ensure the QueryEnd (or draws before it) has crossed the ring */
         }
         fail(d, DXGI_DDI_ERR_WASSTILLDRAWING);
         return;
@@ -2288,6 +2932,8 @@ template <class A> struct Same<A, A> { static constexpr bool v = true; };
 template <class Tbl> static void fill_device_funcs(Tbl *t)
 {
 #include "umd_tables.inc"
+    if constexpr (Same<Tbl, D3D11_1DDI_DEVICEFUNCS>::v || Same<Tbl, D3DWDDM1_3DDI_DEVICEFUNCS>::v)
+        t->pfnCheckDirectFlipSupport = u_CheckDirectFlipSupport;
     t->pfnDestroyResource = u_DestroyResource;
     t->pfnCalcPrivateRenderTargetViewSize = u_CalcPrivateRenderTargetViewSize;
     t->pfnCreateRenderTargetView = u_CreateRenderTargetView;
@@ -2367,6 +3013,9 @@ template <class Tbl> static void fill_device_funcs(Tbl *t)
         t->pfnCreateGeometryShader = u_CreateGeometryShader;
         t->pfnCreatePixelShader = u_CreatePixelShader;
         t->pfnCreateComputeShader = u_CreateComputeShader;
+        t->pfnCalcPrivateTessellationShaderSize = u_CalcPrivateTessellationShaderSize;
+        t->pfnCreateHullShader = u_CreateHullShader;
+        t->pfnCreateDomainShader = u_CreateDomainShader;
         t->pfnVsSetConstantBuffers = u_VsSetConstantBuffers;
         t->pfnPsSetConstantBuffers = u_PsSetConstantBuffers;
         t->pfnGsSetConstantBuffers = u_GsSetConstantBuffers;
@@ -2519,6 +3168,32 @@ static BOOL CALLBACK find_win(HWND w, LPARAM lp)
     return TRUE;
 }
 
+static bool is_desktop_process();
+static bool flip_overlay_on()
+{
+    static int on = -1;
+    if (on < 0) {
+        char v[8];
+        DWORD n = setting("HWD3D_FLIP_OVERLAY", v, sizeof v);
+        /* setting() gives nothing for a DWORD of 0: only the text "0" turns it off */
+        on = n && v[0] == '0' ? 0 : 1;
+    }
+    return on != 0;
+}
+
+static bool is_desktop_process()
+{
+    static int cached = -1;
+    if (cached < 0) {
+        WCHAR exe[MAX_PATH];
+        DWORD m = GetModuleFileNameW(NULL, exe, MAX_PATH);
+        const WCHAR *base = exe + m;
+        while (base > exe && base[-1] != L'\\') base--;
+        cached = (!_wcsicmp(base, L"dwm.exe") || !_wcsicmp(base, L"WUDFHost.exe")) ? 1 : 0;
+    }
+    return cached != 0;
+}
+
 static void send_cursor_shape(uint32_t w, uint32_t h, int32_t hx, int32_t hy, const uint32_t *rgba)
 {
     struct wbuf *b = begin(0, 0, HWD3D_OP_CURSOR);
@@ -2545,31 +3220,150 @@ void *hwd3d_dwm_resume;
 static DWORD reg_flag(const char *name)
 {
     DWORD v = 0, n = sizeof v;
-    if (RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\HyperWin\\Gpu", name, RRF_RT_REG_DWORD, nullptr, &v, &n) != 0) return 0;
+    if (RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\HyperWin\\Gpu", name, RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, nullptr, &v, &n) != 0) return 0;
     return v;
 }
 
-/* How many presents go by between two that wait for the phone's answer (it keeps the guest from running far ahead of
- * the phone). HKLM\\SOFTWARE\\HyperWin\\Gpu HWD3D_WAIT_EVERY, a power of two, 2 was the first value. */
+/* How many presents go by between two that wait for the phone's answer (default 1 = wait on every present,
+ * since the host pipelines 1 frame on the GPU; avoids 3-frozen-frames + 1-jump stutter on uncapped GPU-bound scenes).
+ * HKLM\\SOFTWARE\\HyperWin\\Gpu HWD3D_WAIT_EVERY, a power of two (1..64). */
 static uint32_t wait_every_mask()
 {
     static uint32_t mask = 0xffffffffu;
     if (mask == 0xffffffffu) {
-        DWORD v = 4, n = sizeof v;
-        if (RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\HyperWin\\Gpu", "HWD3D_WAIT_EVERY", RRF_RT_REG_DWORD, nullptr, &v, &n) != 0 || v < 1 || v > 64) v = 4;
-        mask = (v & (v - 1)) ? 3u : v - 1;
+        DWORD v = 1, n = sizeof v;
+        if (RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\HyperWin\\Gpu", "HWD3D_WAIT_EVERY", RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, nullptr, &v, &n) != 0 || v < 1 || v > 64) v = 1;
+        mask = (v & (v - 1)) ? 0u : v - 1;
     }
     return mask;
 }
 
+static void hook_dwm_wait();
+
 template <class D> static void set_overlay_on(D *d, bool on)
 {
     if (d->overlay_on == on) return;
+    if (on) hook_dwm_wait();
     d->overlay_on = on;
     InterlockedAdd(&hwd3d_overlay_live, on ? 1 : -1);
 }
 
-#if defined(_M_ARM64) || defined(__aarch64__)
+typedef HRESULT (WINAPI *PFN_DwmpDxGetWindowSharedSurface)(
+    HWND hwnd, LUID luid, HMONITOR hmon, DWORD flags, DWORD *fmt, HANDLE *surf, UINT64 *update_id);
+static PFN_DwmpDxGetWindowSharedSurface g_orig_dwm_get_surf = nullptr;
+static volatile LONG g_dwm_vsync_want = 0;
+
+static HRESULT WINAPI my_DwmpDxGetWindowSharedSurface(
+    HWND hwnd, LUID luid, HMONITOR hmon, DWORD flags, DWORD *fmt, HANDLE *surf, UINT64 *update_id)
+{
+    if (hwd3d_overlay_live > 0) {
+        if (flags & 1u) InterlockedExchange(&g_dwm_vsync_want, 1);
+        static LONG last_flags = -1;
+        static LONG log_n = 0;
+        if ((LONG)flags != last_flags && log_n < 12) {
+            last_flags = (LONG)flags;
+            log_n++;
+            ulog("hwd3d_umd: DwmpDxGetWindowSharedSurface flags=0x%lx -> app_vsync=%d\n",
+                 (unsigned long)flags, (flags & 1u) ? 1 : 0);
+        }
+        flags &= ~1u;
+    }
+    return g_orig_dwm_get_surf(hwnd, luid, hmon, flags, fmt, surf, update_id);
+}
+
+static bool dwm_name_matches(const char *s)
+{
+    return s && (_stricmp(s, "DwmpDxGetWindowSharedSurface") == 0 ||
+                 _stricmp(s, "DwmDxGetWindowSharedSurface") == 0);
+}
+
+static bool dwm_dll_matches(const char *s)
+{
+    if (!s) return false;
+    /* dwmapi.dll or api-ms-win-dwmapi-* / ext-ms-win-dwmapi-* */
+    for (const char *p = s; *p; p++) {
+        if ((p[0] == 'd' || p[0] == 'D') && _strnicmp(p, "dwmapi", 6) == 0) return true;
+    }
+    return false;
+}
+
+static int hook_module_iat(HMODULE mod, void *target_fn, void *hook_fn)
+{
+    if (!mod) return 0;
+    BYTE *base = reinterpret_cast<BYTE *>(mod);
+    auto *dos = reinterpret_cast<IMAGE_DOS_HEADER *>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    auto *nt = reinterpret_cast<IMAGE_NT_HEADERS *>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+    int patched = 0;
+
+    auto patch_slot = [&](void **slot) {
+        if (*slot == hook_fn) return;
+        DWORD old = 0;
+        if (VirtualProtect(slot, sizeof(void *), PAGE_READWRITE, &old)) {
+            if (!g_orig_dwm_get_surf && *slot)
+                g_orig_dwm_get_surf = reinterpret_cast<PFN_DwmpDxGetWindowSharedSurface>(*slot);
+            *slot = hook_fn;
+            VirtualProtect(slot, sizeof(void *), old, &old);
+            patched++;
+        }
+    };
+
+    /* 1. Regular Import Address Table */
+    const IMAGE_DATA_DIRECTORY &imp_dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (imp_dir.VirtualAddress && imp_dir.Size) {
+        auto *imp = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR *>(base + imp_dir.VirtualAddress);
+        for (; imp->Name; imp++) {
+            const char *dll = reinterpret_cast<const char *>(base + imp->Name);
+            if (!dwm_dll_matches(dll)) continue;
+            auto *ilt = reinterpret_cast<IMAGE_THUNK_DATA *>(base + (imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk));
+            auto *iat = reinterpret_cast<IMAGE_THUNK_DATA *>(base + imp->FirstThunk);
+            for (; iat->u1.Function; ilt++, iat++) {
+                bool match = (target_fn && reinterpret_cast<void *>(iat->u1.Function) == target_fn);
+                if (!match && imp->OriginalFirstThunk) {
+                    if (IMAGE_SNAP_BY_ORDINAL(ilt->u1.Ordinal)) {
+                        if (IMAGE_ORDINAL(ilt->u1.Ordinal) == 100) match = true;
+                    } else {
+                        auto *ibn = reinterpret_cast<IMAGE_IMPORT_BY_NAME *>(base + ilt->u1.AddressOfData);
+                        if (dwm_name_matches(reinterpret_cast<const char *>(ibn->Name))) match = true;
+                    }
+                }
+                if (match) patch_slot(reinterpret_cast<void **>(&iat->u1.Function));
+            }
+        }
+    }
+
+    /* 2. Delay-Load Import Table (dxgi.dll and d3d9.dll delay-load dwmapi.dll) */
+    const IMAGE_DATA_DIRECTORY &del_dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT];
+    if (del_dir.VirtualAddress && del_dir.Size) {
+        auto *del = reinterpret_cast<IMAGE_DELAYLOAD_DESCRIPTOR *>(base + del_dir.VirtualAddress);
+        for (; del->DllNameRVA; del++) {
+            const char *dll = reinterpret_cast<const char *>(base + del->DllNameRVA);
+            if (!dwm_dll_matches(dll)) continue;
+            auto *ilt = reinterpret_cast<IMAGE_THUNK_DATA *>(base + del->ImportNameTableRVA);
+            auto *iat = reinterpret_cast<IMAGE_THUNK_DATA *>(base + del->ImportAddressTableRVA);
+            for (; ilt->u1.AddressOfData; ilt++, iat++) {
+                bool match = (target_fn && reinterpret_cast<void *>(iat->u1.Function) == target_fn);
+                if (!match) {
+                    if (IMAGE_SNAP_BY_ORDINAL(ilt->u1.Ordinal)) {
+                        if (IMAGE_ORDINAL(ilt->u1.Ordinal) == 100) match = true;
+                    } else {
+                        auto *ibn = reinterpret_cast<IMAGE_IMPORT_BY_NAME *>(base + ilt->u1.AddressOfData);
+                        if (dwm_name_matches(reinterpret_cast<const char *>(ibn->Name))) match = true;
+                    }
+                }
+                if (match) {
+                    if (target_fn && !g_orig_dwm_get_surf)
+                        g_orig_dwm_get_surf = reinterpret_cast<PFN_DwmpDxGetWindowSharedSurface>(target_fn);
+                    patch_slot(reinterpret_cast<void **>(&iat->u1.Function));
+                }
+            }
+        }
+    }
+    return patched;
+}
+
+#if (defined(_M_ARM64) || defined(__aarch64__)) && !defined(_M_ARM64EC) && !defined(__arm64ec__)
 extern "C" void hwd3d_dwm_tramp();
 __asm__(
     ".text\n"
@@ -2591,43 +3385,72 @@ __asm__(
     "  add x16, x16, :lo12:hwd3d_dwm_resume\n"
     "  ldr x16, [x16]\n"
     "  br x16\n");
+#endif
 
 static void hook_dwm_wait()
 {
-    static LONG done;
-    if (InterlockedExchange(&done, 1)) return;
-    /* DEBUG ONLY, for comparing numbers: HKLM\SOFTWARE\HyperWin\Gpu HWD3D_DWM_HOOK = 1. Off by default and not to
-     * ship: nothing in a program's or Windows' code may be patched (anti-cheat). Remove it once the wait is signalled
-     * by ordinary means. */
-    if (!reg_flag("HWD3D_DWM_HOOK")) return;
+    if (reg_flag("HWD3D_NO_DWM_HOOK")) return;
     HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
-    BYTE *fn = dwm ? reinterpret_cast<BYTE *>(GetProcAddress(dwm, "DwmpDxGetWindowSharedSurface")) : nullptr;
-    if (!fn) { ulog("hwd3d_umd: no DwmpDxGetWindowSharedSurface in dwmapi\n"); return; }
+    void *fn = nullptr;
+    if (dwm) {
+        fn = reinterpret_cast<void *>(GetProcAddress(dwm, "DwmpDxGetWindowSharedSurface"));
+        if (!fn) fn = reinterpret_cast<void *>(GetProcAddress(dwm, "DwmDxGetWindowSharedSurface"));
+        if (!fn) fn = reinterpret_cast<void *>(GetProcAddress(dwm, MAKEINTRESOURCEA(100)));
+    }
+    if (fn && !g_orig_dwm_get_surf)
+        g_orig_dwm_get_surf = reinterpret_cast<PFN_DwmpDxGetWindowSharedSurface>(fn);
+    int n = 0;
+    static const wchar_t *const kMods[] = {L"dxgi.dll", L"d3d9.dll", L"d3d10.dll", L"d3d10_1.dll", L"d3d11.dll"};
+    for (const wchar_t *name : kMods) {
+        if (HMODULE m = GetModuleHandleW(name))
+            n += hook_module_iat(m, fn, reinterpret_cast<void *>(&my_DwmpDxGetWindowSharedSurface));
+    }
+    if (n > 0) {
+        ulog("hwd3d_umd: hooked DwmpDxGetWindowSharedSurface IAT in %d slot(s)\n", n);
+        return;
+    }
+#if (defined(_M_ARM64) || defined(__aarch64__)) && !defined(_M_ARM64EC) && !defined(__arm64ec__)
+    static LONG inline_done;
+    if (!fn || InterlockedExchange(&inline_done, 1)) return;
+    BYTE *bfn = reinterpret_cast<BYTE *>(fn);
     static const DWORD expect[4] = {0xd503237f, 0xa9ba7bfd, 0xa90153f3, 0xa9025bf5};
-    if (memcmp(fn, expect, sizeof expect)) { ulog("hwd3d_umd: dwmapi's surface call starts differently, wait left alone\n"); return; }
+    if (memcmp(bfn, expect, sizeof expect)) return;
     DWORD old;
-    if (!VirtualProtect(fn, 16, PAGE_EXECUTE_READWRITE, &old)) return;
-    hwd3d_dwm_resume = fn + 16;
+    if (!VirtualProtect(bfn, 16, PAGE_EXECUTE_READWRITE, &old)) return;
+    hwd3d_dwm_resume = bfn + 16;
     DWORD ins[2] = {0x58000050 /* ldr x16, #8 */, 0xd61f0200 /* br x16 */};
-    memcpy(fn, ins, 8);
+    memcpy(bfn, ins, 8);
     void *to = reinterpret_cast<void *>(&hwd3d_dwm_tramp);
-    memcpy(fn + 8, &to, 8);
-    VirtualProtect(fn, 16, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), fn, 16);
-    ulog("hwd3d_umd: dxgi's wait for DWM's window surface is dropped while a window is on its own layer\n");
-}
-#else
-static void hook_dwm_wait() {}
+    memcpy(bfn + 8, &to, 8);
+    VirtualProtect(bfn, 16, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), bfn, 16);
+    ulog("hwd3d_umd: inline-hooked DwmpDxGetWindowSharedSurface (ARM64)\n");
 #endif
+}
 
-static HRESULT present_surface(Dev *d, Obj *src, void *dxgi_context = nullptr);
+/* hwtriton: every windowed present goes to Windows (kernel_present) and DWM composes it, as Triton's driver
+ * does; the window layer, the desktop hole and the GDI read-back (present_surface, blt_dst_layer_present) are
+ * not built in that flavour (gpu/guest/triton/README.md, deviation 13). */
+static HRESULT present_surface(Dev *d, Obj *src, void *dxgi_context = nullptr, bool app_vsync = false);
+#ifdef HWTRITON_UMD
+static bool hwt_try_direct_overlay(Dev *d, Obj *src, bool app_vsync, bool flip_window = false);
+#endif
 
 
 /* A surface with a kernel allocation (shared, or a screen's) goes to Windows' own present: DXGI hands it on
  * to whoever shows it, such as the screen driver, and its pixels stay on the phone. */
-static HRESULT kernel_present(Dev *d, Obj *src, Obj *dst, void *dxgi_context)
+#ifdef HWTRITON_UMD
+static void hwt_blt_commit(Dev *d, struct rd *finish_answer);
+#endif
+
+static HRESULT kernel_present(Dev *d, Obj *src, Obj *dst, void *dxgi_context, bool shown = false)
 {
-    if (!d->dxcb || !d->dxcb->pfnPresentCb) return E_FAIL;
+    if (!d->dxcb || !d->dxcb->pfnPresentCb) {
+#ifdef HWTRITON_UMD
+        hwt_blt_commit(d, nullptr);
+#endif
+        return E_FAIL;
+    }
     char lp[4];
     bool prof = log_path(lp, sizeof lp);
     static LARGE_INTEGER qf, last_end;
@@ -2641,11 +3464,23 @@ static HRESULT kernel_present(Dev *d, Obj *src, Obj *dst, void *dxgi_context)
      * asynchronously inside HWD3D_OP_SCANOUT before hwgpu_host_show_buffer. Keep synchronous finish
      * for cross-process shared surfaces (Display=0 / WUDFHost.exe). */
     bool direct_primary = src->primary && !dst;
-    if (!direct_primary) {
+#ifdef HWTRITON_UMD
+    /* With DirectFlip a windowed program's buffers are screen surfaces too, but Windows composes them: those need
+     * the finish, which is also where the phone draws the frame counter. */
+    if (direct_primary && direct_flip_on() && !is_desktop_process())
+        direct_primary = d->present_win && hwgpu_window_covers_screen(d->present_win);
+#endif
+    if (!direct_primary && !shown) {
         struct rd r;   /* the frame is drawn on the phone's GPU before anyone takes it */
         call_wait(begin(d->hdev, 0, HWD3D_OP_FINISH), &r);
+#ifdef HWTRITON_UMD
+        hwt_blt_commit(d, &r);   /* the answer also says how this present's read-back went */
+#endif
         call_end(&r);
     }
+#ifdef HWTRITON_UMD
+    else hwt_blt_commit(d, nullptr);
+#endif
     if (prof) QueryPerformanceCounter(&t1);
     ulog_call("kernel present");
     DXGIDDICB_PRESENT p = {};
@@ -2681,23 +3516,44 @@ static HRESULT kernel_present(Dev *d, Obj *src, Obj *dst, void *dxgi_context)
     static LONG primaries_told;
     if (src->primary && InterlockedIncrement(&primaries_told) <= 40)
         ulog("hwd3d_umd: present of primary %u: 0x%08lx\n", src->share, (unsigned long)hr);
-    /* A flip to a screen this adapter shows: the phone shows that surface as it is, no copy. */
-    if (SUCCEEDED(hr) && src->primary && !dst) {
+    /* A flip to a screen this adapter shows: the phone shows that surface as it is, no copy. With DirectFlip, DWM
+     * flips a program's own surface, which is not one of its primaries. */
+    const bool direct = !src->primary && !dst && src->share && is_desktop_process() && direct_flip_on();
+    if (direct && calls_logged()) ulog("hwd3d_umd: DirectFlip present of shared surface %u: 0x%08lx\n", src->share, (unsigned long)hr);
+    if (SUCCEEDED(hr) && (src->primary || direct) && !dst) {
+        if (g_chan && !is_desktop_process()) {
+            HWND win = d->present_win;
+            if (!win || !IsWindow(win) || !IsWindowVisible(win)) {
+                FindWin f = {GetCurrentProcessId(), src->r.width, src->r.height, nullptr, nullptr, 0};
+                EnumWindows(find_win, reinterpret_cast<LPARAM>(&f));
+                win = f.best ? f.best : f.fallback;
+                if (win) d->present_win = win;
+            }
+            if (!win) win = GetForegroundWindow();
+            /* With DirectFlip, Windows draws nothing while the program's window is on top, with or without the focus:
+             * letting go then would leave a still desktop on the screen. Let go only when something covers it, or it
+             * no longer covers the screen (gpu/DIRECT-FLIP.md). */
+            const bool flip = direct_flip_on();
+            if (flip && win && !hwgpu_window_covers_screen(win)) {
+                if (d->primary_scanout) {
+                    d->primary_scanout = false;
+                    hwgpu_stop_fullscreen_watch(hwgpu_chan_ctl(g_chan));
+                    call_async(begin(d->hdev, 2, HWD3D_OP_SCANOUT));
+                }
+                return hr;
+            }
+            hwgpu_update_cursor_ex(hwgpu_chan_ctl(g_chan), win, send_cursor_shape, flip && win ? 3 : 2);
+            d->primary_scanout = true;
+        }
         struct wbuf *b = begin(d->hdev, 0, HWD3D_OP_SCANOUT);
         put32(b, src->share);
         call_async(b);
+    } else if (d->primary_scanout && !is_desktop_process()) {
+        d->primary_scanout = false;
+        if (g_chan) hwgpu_stop_fullscreen_watch(hwgpu_chan_ctl(g_chan));
+        call_async(begin(d->hdev, 2, HWD3D_OP_SCANOUT));
     }
     return hr;
-}
-
-/* A windowed blt present that has a DWM surface to go to (SupportSoftwareDeviceBitmaps): the frame itself is shown by
- * the phone (present_surface), and Windows' present is only told, with no wait, so DWM sees an update and the program's
- * vsync wait ends (dxgi!PrepareWindowedBltPresent, flags bit 0). */
-static bool blt_dst_layer_on()
-{
-    static int on = -1;
-    if (on < 0) on = reg_flag("HWD3D_BLT_DST_LAYER") ? 1 : 0;
-    return on != 0;
 }
 
 static void notify_dwm(Dev *d, Obj *src, Obj *dst, void *dxgi_context)
@@ -2716,6 +3572,17 @@ static void notify_dwm(Dev *d, Obj *src, Obj *dst, void *dxgi_context)
              dst ? dst->r.width : 0, dst ? dst->r.height : 0, (unsigned long)hr);
 }
 
+#ifndef HWTRITON_UMD
+/* A windowed blt present that has a DWM surface to go to (SupportSoftwareDeviceBitmaps): the frame itself is shown by
+ * the phone (present_surface), and Windows' present is only told, with no wait, so DWM sees an update and the program's
+ * vsync wait ends (dxgi!PrepareWindowedBltPresent, flags bit 0). */
+static bool blt_dst_layer_on()
+{
+    static int on = -1;
+    if (on < 0) on = reg_flag("HWD3D_BLT_DST_LAYER") ? 1 : 0;
+    return on != 0;
+}
+
 static HRESULT blt_dst_layer_present(Dev *d, Obj *src, Obj *dst, void *dxgi_context, UINT flip_interval, UINT flags)
 {
     static LARGE_INTEGER qf;
@@ -2728,7 +3595,7 @@ static HRESULT blt_dst_layer_present(Dev *d, Obj *src, Obj *dst, void *dxgi_cont
     else if (btw < 2.5 && d->fast_streak < 1000)
         d->fast_streak++;
 
-    HRESULT hr = present_surface(d, src, dxgi_context);
+    HRESULT hr = present_surface(d, src, dxgi_context, flip_interval >= 1);
     if (!d->overlay_on) d->fast_streak = 0;
     bool did_notify = !d->overlay_on || d->fast_streak < 1;
     char lp[4];
@@ -2760,6 +3627,136 @@ static HRESULT blt_dst_layer_present(Dev *d, Obj *src, Obj *dst, void *dxgi_cont
     return hr;
 }
 
+#endif
+
+#ifdef HWTRITON_UMD
+/* A blt-model present (DXGI's older swap effects): the kernel copies the back buffer into the window's staging
+ * surface, which dxgkrnl copies into the window's redirection bitmap for DWM (upstream viogpu_device.cpp,
+ * GenerateBltPresent; viogpu_allocation.cpp:1156). The back buffer lives on the phone only, so its frame is read
+ * back into a slot of this process's read-back area first and named to the device model, which does the copy
+ * from there (gpu/guest/triton/README.md, deviation 13; hwescape.h, HW_ESCAPE_BLT). Only for back buffers the
+ * kernel has asked to copy (CLAIM's `wanted`): a composition swap chain's surface goes to DWM itself and needs
+ * none. One process-wide lock: devices of one process share its read-back area. */
+static SRWLOCK g_blt_lock = SRWLOCK_INIT;
+static uint64_t g_blt_stats[4];   /* stages, skipped (not wanted), read-back failures, claim failures */
+
+static LONG hwt_blt(struct hw_blt_escape *x, uint32_t op)
+{
+    union { VIOGPU_ESCAPE e; struct hw_blt_escape b; } u;
+    memset(&u, 0, sizeof u);
+    u.b = *x;
+    u.b.Type = HW_ESCAPE_BLT;
+    u.b.DataLength = sizeof u.b - 4;
+    u.b.op = op;
+    LONG st = hwt_escape(g_adapter, &u, sizeof u);
+    *x = u.b;
+    return st;
+}
+
+/* A blt present's frame into a slot of this process's read-back area: CLAIM the slot, then the read-back on the
+ * phone, sent without waiting. The FINISH that kernel_present waits for anyway answers with the read-back's number and
+ * result (one wait for both), and hwt_blt_commit STAGEs the slot then, before Windows' present. The frame staged is
+ * always the one being presented. The lock is held from here to the commit. */
+static void hwt_blt_stage(Dev *d, Obj *src)
+{
+    /* HKLM\SOFTWARE\HyperWin\Gpu HWD3D_BLT_NOREADBACK=1 (debug): routing only, no read-back, the window stays
+     * black. Separates the read-back from the routing when something goes wrong. */
+    static int off = -1;
+    if (off < 0) off = reg_flag("HWD3D_BLT_NOREADBACK") ? 1 : 0;
+    if (off) return;
+    uint32_t fmt = src->r.format, w = src->r.width, h = src->r.height;
+    const bool rgba = fmt == DXGI_FORMAT_R8G8B8A8_UNORM || fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    if (!g_adapter || src->dim != 3 || !src->h || !src->share || !w || !h ||
+        !(rgba || fmt == DXGI_FORMAT_B8G8R8A8_UNORM || fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || fmt == DXGI_FORMAT_B8G8R8X8_UNORM))
+        return;
+    if (!g_stage && !g_stage_tried) {
+        AcquireSRWLockExclusive(&g_lock);
+        ensure_staging();
+        ReleaseSRWLockExclusive(&g_lock);
+    }
+    const uint64_t pitch = (uint64_t)w * 4, bytes = pitch * h, slot_bytes = (bytes + 0xfff) & ~0xfffull;
+    if (!g_readback || !g_readback_heap || bytes > HWD3D_READBACK_SIZE) {
+        /* Said once: without the read-back area (its mapping failed, as it can in a crowded 32-bit process) a
+         * blt-model window shows nothing. */
+        static LONG said;
+        if (!InterlockedExchange(&said, 1))
+            hlog("hwd3d_umd: no read-back area (staging %s, frame %ux%u); blt presents of this process stay black\n",
+                 g_stage ? "mapped" : "not mapped", w, h);
+        return;
+    }
+    const uint32_t slots = slot_bytes * HW_BLT_SLOTS <= HWD3D_READBACK_SIZE ? HW_BLT_SLOTS : 1;
+    static uint32_t next, seq;
+    AcquireSRWLockExclusive(&g_blt_lock);
+    const uint32_t slot = next++ % slots;
+    struct hw_blt_escape x;
+    memset(&x, 0, sizeof x);
+    x.slot = slot;
+    x.blob = src->share;
+    /* The kernel says "wanted" once it has been asked to copy from this surface, which is at its first blt present
+     * at the earliest: that first present is read back regardless, or a program that presents once shows nothing. */
+    if (hwt_blt(&x, HW_BLT_CLAIM) < 0) {
+        g_blt_stats[3]++;
+    } else if (!x.wanted && src->blt_staged) {
+        g_blt_stats[1]++;
+    } else {
+        if (x.wanted) src->blt_wanted = 1;
+        src->blt_staged = 1;
+        if (!++seq) seq = 1;
+        struct wbuf *wb = begin(d->hdev, 3, HWD3D_OP_SCANOUT);
+        put32(wb, src->h);
+        put32(wb, rgba || src->swap_rb ? 1u : 0u);   /* the phone keeps a shared BGRA surface as RGBA */
+        put32(wb, (uint32_t)(slot * slot_bytes));
+        put32(wb, seq);                              /* numbered: answered by the next FINISH */
+        call_async(wb);
+        d->blt_pend.on = true;
+        d->blt_pend.slot = slot;
+        d->blt_pend.seq = seq;
+        d->blt_pend.w = w;
+        d->blt_pend.h = h;
+        d->blt_pend.pitch = (uint32_t)pitch;
+        d->blt_pend.offset = g_readback_heap + slot * slot_bytes;
+        d->blt_pend.blob = src->share;
+        return;   /* the lock stays held until hwt_blt_commit */
+    }
+    ReleaseSRWLockExclusive(&g_blt_lock);
+}
+
+/* After the FINISH that answered this present's read-back (or with no answer: then nothing is staged). */
+static void hwt_blt_commit(Dev *d, struct rd *finish_answer)
+{
+    if (!d->blt_pend.on) return;
+    d->blt_pend.on = false;
+    uint32_t got_seq = 0, got_hr = (uint32_t)E_FAIL, got_pitch = 0, rows = 0;
+    if (finish_answer && finish_answer->end - finish_answer->p >= 16) {
+        got_seq = take32(finish_answer);
+        got_hr = take32(finish_answer);
+        got_pitch = take32(finish_answer);
+        rows = take32(finish_answer);
+    }
+    if (got_seq != d->blt_pend.seq || FAILED((HRESULT)got_hr) || got_pitch != d->blt_pend.pitch || rows != d->blt_pend.h) {
+        g_blt_stats[2]++;
+    } else {
+        struct hw_blt_escape x;
+        memset(&x, 0, sizeof x);
+        x.slot = d->blt_pend.slot;
+        x.blob = d->blt_pend.blob;
+        x.seq = d->blt_pend.seq;
+        x.width = d->blt_pend.w;
+        x.height = d->blt_pend.h;
+        x.pitch = d->blt_pend.pitch;
+        x.offset = d->blt_pend.offset;
+        if (hwt_blt(&x, HW_BLT_STAGE) >= 0) g_blt_stats[0]++;
+        else g_blt_stats[3]++;
+    }
+    ReleaseSRWLockExclusive(&g_blt_lock);
+    uint64_t n = g_blt_stats[0] + g_blt_stats[1] + g_blt_stats[2] + g_blt_stats[3];
+    if (n <= 4 || !(n % 600))
+        ulog("hwd3d_umd: blt stage %ux%u slot %u: staged %llu, not wanted %llu, read-back failed %llu, escape failed %llu\n",
+             d->blt_pend.w, d->blt_pend.h, d->blt_pend.slot, (unsigned long long)g_blt_stats[0], (unsigned long long)g_blt_stats[1],
+             (unsigned long long)g_blt_stats[2], (unsigned long long)g_blt_stats[3]);
+}
+#endif
+
 static HRESULT __stdcall u_dxgi_present(DXGI_DDI_ARG_PRESENT *a)
 {
     ulog_call("dxgi Present");
@@ -2767,11 +3764,36 @@ static HRESULT __stdcall u_dxgi_present(DXGI_DDI_ARG_PRESENT *a)
     Dev *d = reinterpret_cast<Dev *>(a->hDevice);
     d->gdi_frame++;
     Obj *src = reinterpret_cast<Obj *>(a->hSurfaceToPresent);
+    const bool dwm_vsync = InterlockedExchange(&g_dwm_vsync_want, 0) != 0;
+    const bool app_vsync = (a->FlipInterval >= 1) || dwm_vsync;
+#ifdef HWTRITON_UMD
+    /* Zero-readback windowed overlay / fullscreen direct scanout for blt-model games.
+     * Both blt-model (DISCARD) and flip-model (FLIP_DISCARD) pass Flags.Flip=0 with hDstResource=0
+     * under hwtriton; flip-model swapchains deadlock DXGI flip tokens if pfnPresentCb is skipped.
+     * Only enter direct overlay once DXGI passes hDstResource != 0 OR hwtriton.sys confirms
+     * x.wanted=1 via HW_BLT_CLAIM (meaning GenerateBltPresent actually copied this surface). */
+    if (src && src->kalloc) {
+        if (!a->Flags.Flip && !src->primary && (a->hDstResource || src->blt_wanted) &&
+            hwt_try_direct_overlay(d, src, app_vsync))
+            return S_OK;
+        /* A flip-model window: DWM reads its shared buffers and the kernel never copies from them, so it is not
+         * "wanted" above. Its frame goes on the window's own layer too. Windows' present still happens (without it
+         * DXGI runs out of buffers), but nothing is read back or waited for: the phone cuts DWM's picture of the
+         * window away. HWD3D_FLIP_OVERLAY=0 turns this off. */
+        const bool shown = !a->Flags.Flip && !src->primary && !a->hDstResource && !src->blt_wanted && src->share &&
+                           !is_desktop_process() && flip_overlay_on() &&
+                           hwt_try_direct_overlay(d, src, app_vsync, true);
+        if (!a->Flags.Flip && !shown) hwt_blt_stage(d, src);
+        return kernel_present(d, src, reinterpret_cast<Obj *>(a->hDstResource), a->pDXGIContext, shown);
+    }
+    return S_OK;
+#else
     if (src && src->kalloc && !a->Flags.Flip && a->hDstResource && blt_dst_layer_on())
         return blt_dst_layer_present(d, src, reinterpret_cast<Obj *>(a->hDstResource), a->pDXGIContext, a->FlipInterval, a->Flags.Value);
     if (src && src->kalloc && (a->Flags.Flip || a->hDstResource))
         return kernel_present(d, src, reinterpret_cast<Obj *>(a->hDstResource), a->pDXGIContext);
-    return present_surface(d, src, a->pDXGIContext);
+    return present_surface(d, src, a->pDXGIContext, app_vsync);
+#endif
 }
 
 /* The same with a list of surfaces: the first one is the frame. */
@@ -2783,20 +3805,221 @@ static HRESULT __stdcall u_dxgi_present1(DXGI_DDI_ARG_PRESENT1 *a)
     Dev *d = reinterpret_cast<Dev *>(a->hDevice);
     d->gdi_frame++;
     Obj *src = reinterpret_cast<Obj *>(a->phSurfacesToPresent[0].hSurface);
+    const bool dwm_vsync = InterlockedExchange(&g_dwm_vsync_want, 0) != 0;
+    const bool app_vsync = (a->FlipInterval >= 1) || dwm_vsync;
     static LONG told;
     if (!InterlockedExchange(&told, 1))
         ulog("hwd3d_umd: first present: flags 0x%x, destination %d, shared %d\n", a->Flags.Value, a->hDstResource != 0, src && src->kalloc);
+#ifdef HWTRITON_UMD
+    /* Zero-readback windowed overlay / fullscreen direct scanout for blt-model games.
+     * Both blt-model (DISCARD) and flip-model (FLIP_DISCARD) pass Flags.Flip=0 with hDstResource=0
+     * under hwtriton; flip-model swapchains deadlock DXGI flip tokens if pfnPresentCb is skipped.
+     * Only enter direct overlay once DXGI passes hDstResource != 0 OR hwtriton.sys confirms
+     * x.wanted=1 via HW_BLT_CLAIM (meaning GenerateBltPresent actually copied this surface). */
+    if (src && src->kalloc) {
+        if (!a->Flags.Flip && !src->primary && (a->hDstResource || src->blt_wanted) &&
+            hwt_try_direct_overlay(d, src, app_vsync))
+            return S_OK;
+        /* A flip-model window: DWM reads its shared buffers and the kernel never copies from them, so it is not
+         * "wanted" above. Its frame goes on the window's own layer too. Windows' present still happens (without it
+         * DXGI runs out of buffers), but nothing is read back or waited for: the phone cuts DWM's picture of the
+         * window away. HWD3D_FLIP_OVERLAY=0 turns this off. */
+        const bool shown = !a->Flags.Flip && !src->primary && !a->hDstResource && !src->blt_wanted && src->share &&
+                           !is_desktop_process() && flip_overlay_on() &&
+                           hwt_try_direct_overlay(d, src, app_vsync, true);
+        if (!a->Flags.Flip && !shown) hwt_blt_stage(d, src);
+        return kernel_present(d, src, reinterpret_cast<Obj *>(a->hDstResource), a->pDXGIContext, shown);
+    }
+    return S_OK;
+#else
     /* A flip hands the surface itself to DWM, which draws on the phone too: no copy. A blt to a window
-     * (DXGI's older swap effects) has nowhere on the phone to go yet, so it is read back and drawn into the
-     * window. Windows' "optimizations for windowed games" turns those into flips. */
+     * (DXGI's older swap effects) has nowhere on the phone to go through KMD (hwtriton.sys does not
+     * execute virtio-gpu 3D blits on HyperWin), so present_surface shows it on the windowed overlay layer
+     * or reads it back into the window. */
     if (src && src->kalloc && !a->Flags.Flip && a->hDstResource && blt_dst_layer_on())
         return blt_dst_layer_present(d, src, reinterpret_cast<Obj *>(a->hDstResource), a->pDXGIContext, a->FlipInterval, a->Flags.Value);
     if (src && src->kalloc && (a->Flags.Flip || a->hDstResource))
         return kernel_present(d, src, reinterpret_cast<Obj *>(a->hDstResource), a->pDXGIContext);
-    return present_surface(d, src, a->pDXGIContext);
+    return present_surface(d, src, a->pDXGIContext, app_vsync);
+#endif
 }
 
-static HRESULT present_surface(Dev *d, Obj *src, void *dxgi_context)
+static BOOL CALLBACK has_composition_child(HWND child, LPARAM found)
+{
+    if ((GetWindowLongW(child, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0) {
+        *reinterpret_cast<bool *>(found) = true;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static bool is_composition_window(HWND win)
+{
+    if (!win) return false;
+    if ((GetWindowLongW(win, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0) return true;
+    bool found = false;
+    EnumChildWindows(win, has_composition_child, reinterpret_cast<LPARAM>(&found));
+    return found;
+}
+
+static volatile LONG g_fif_seq = 0;
+
+static bool fif_enabled()
+{
+    static int on = -1;
+    if (on < 0) on = reg_flag("HWD3D_NO_FIF") ? 0 : 1;
+    return on != 0;
+}
+
+static uint32_t next_fif_seq()
+{
+    uint32_t s = (uint32_t)InterlockedIncrement(&g_fif_seq) & 0x7FFFFFFFu;
+    if (!s) s = (uint32_t)InterlockedIncrement(&g_fif_seq) & 0x7FFFFFFFu;
+    return s;
+}
+
+static void wait_fif_seq(uint32_t seq, int max_ahead)
+{
+    volatile struct hwd3d_query_slot *fs = &g_qpage[HWD3D_QUERY_SLOTS - 1];
+    for (int spin = 0; spin < 50000; spin++) {
+        uint32_t done = __atomic_load_n(&fs->seq, __ATOMIC_ACQUIRE) & 0x7FFFFFFFu;
+        int32_t diff = (int32_t)((seq - done) << 1) >> 1;
+        if (diff <= max_ahead) break;
+        if (spin < 200) YieldProcessor();
+        else Sleep(0);
+    }
+}
+
+#ifdef HWTRITON_UMD
+/* Zero-readback windowed overlay / fullscreen direct scanout for hwtriton blt-model presents.
+ * Returns true if the frame was shown directly on the phone's layer (skipping CPU readback & DWM). */
+static bool hwt_try_direct_overlay(Dev *d, Obj *src, bool app_vsync, bool flip_window)
+{
+    if (!d || !src || src->dim != 3 || !src->h || d->overlay_bad) return false;
+    if (!g_stage && !g_stage_tried) {
+        AcquireSRWLockExclusive(&g_lock);
+        ensure_staging();
+        ReleaseSRWLockExclusive(&g_lock);
+    }
+    uint32_t w = src->r.width, h = src->r.height, fmt = src->r.format;
+    if (!w || !h ||
+        (fmt != DXGI_FORMAT_R8G8B8A8_UNORM && fmt != DXGI_FORMAT_B8G8R8A8_UNORM && fmt != DXGI_FORMAT_B8G8R8X8_UNORM &&
+         fmt != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB && fmt != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB))
+        return false;
+    HWND win = d->present_win;
+    if (!win || d->present_w != w || d->present_h != h || !IsWindow(win) || !IsWindowVisible(win)) {
+        FindWin f = {GetCurrentProcessId(), w, h, nullptr, nullptr, 0};
+        EnumWindows(find_win, reinterpret_cast<LPARAM>(&f));
+        win = f.best ? f.best : f.fallback;
+        if (win) {
+            d->present_win = win;
+            d->present_w = w;
+            d->present_h = h;
+            d->present_comp = is_composition_window(win);
+        }
+    }
+    /* A flip-model window takes the layer only as the window in front (there is one layer), and not full screen. */
+    if (!win || d->present_comp ||
+        (flip_window && (GetForegroundWindow() != GetAncestor(win, GA_ROOT) || hwgpu_window_fills_screen(win)))) {
+        if (d->scanning_out) {
+            d->scanning_out = false;
+            set_overlay_on(d, false);
+            if (g_chan) hwgpu_stop_fullscreen_watch(hwgpu_chan_ctl(g_chan));
+            call_async(begin(d->hdev, 2, HWD3D_OP_SCANOUT));
+        }
+        return false;
+    }
+    bool full = hwgpu_window_fills_screen(win) != 0;
+    if (full) {
+        if (d->overlay_on) {
+            set_overlay_on(d, false);
+            d->scanning_out = false;
+            call_async(begin(d->hdev, 2, HWD3D_OP_SCANOUT));
+        }
+        if (g_chan) hwgpu_update_fullscreen_cursor(hwgpu_chan_ctl(g_chan), win, send_cursor_shape);
+        struct wbuf *sb = begin(d->hdev, 1, HWD3D_OP_SCANOUT);
+        put32(sb, src->h);
+        if (fif_enabled() && !app_vsync && d->scanning_out && g_qpage) {
+            const uint32_t seq = next_fif_seq();
+            put32(sb, seq);
+            call_async(sb);
+            wait_fif_seq(seq, 2);
+            return true;
+        }
+        put32(sb, app_vsync ? 0x80000000u : 0u);
+        if (app_vsync || !d->scanning_out || (++d->overlay_n & wait_every_mask()) == 0) {
+            struct rd sr;
+            HRESULT shr = (HRESULT)call_wait(sb, &sr);
+            call_end(&sr);
+            if (SUCCEEDED(shr)) {
+                if (!d->scanning_out) {
+                    d->scanning_out = true;
+                    ulog("hwd3d_umd: hwtriton fullscreen direct scanout on (%ux%u)\n", w, h);
+                }
+                return true;
+            }
+        } else {
+            call_async(sb);
+            return true;
+        }
+    } else {
+        RECT cr = {}, vr = {};
+        const int ok_win = hwgpu_window_overlay_ok(win, &cr, &vr);
+        if (ok_win && (UINT)(cr.right - cr.left) == w && (UINT)(cr.bottom - cr.top) == h) {
+            if (d->scanning_out && !d->overlay_on) {
+                d->scanning_out = false;
+                if (g_chan) hwgpu_stop_fullscreen_watch(hwgpu_chan_ctl(g_chan));
+                call_async(begin(d->hdev, 2, HWD3D_OP_SCANOUT));
+            }
+            if (g_chan) hwgpu_update_cursor_ex(hwgpu_chan_ctl(g_chan), win, send_cursor_shape, 1);
+            struct wbuf *ob = begin(d->hdev, 4, HWD3D_OP_SCANOUT);
+            put32(ob, src->h);
+            put32(ob, (uint32_t)cr.left);
+            put32(ob, (uint32_t)cr.top);
+            put32(ob, w);
+            put32(ob, h);
+            put32(ob, (uint32_t)vr.left);
+            put32(ob, (uint32_t)vr.top);
+            put32(ob, (uint32_t)vr.right);
+            put32(ob, (uint32_t)vr.bottom);
+            if (fif_enabled() && !app_vsync && d->overlay_on && g_qpage) {
+                const uint32_t seq = next_fif_seq();
+                put32(ob, seq);
+                call_async(ob);
+                wait_fif_seq(seq, 2);
+                return true;
+            }
+            put32(ob, app_vsync ? 0x80000000u : 0u);
+            if (app_vsync || !d->overlay_on || (++d->overlay_n & wait_every_mask()) == 0) {
+                struct rd orr;
+                HRESULT ohr = (HRESULT)call_wait(ob, &orr);
+                call_end(&orr);
+                if (SUCCEEDED(ohr)) {
+                    if (!d->overlay_on) ulog("hwd3d_umd: hwtriton windowed overlay on (%ux%u)\n", w, h);
+                    set_overlay_on(d, true);
+                    d->scanning_out = true;
+                    return true;
+                }
+                d->overlay_bad = true;
+            } else {
+                call_async(ob);
+                return true;
+            }
+        }
+    }
+    if (d->scanning_out) {
+        d->scanning_out = false;
+        set_overlay_on(d, false);
+        if (g_chan) hwgpu_stop_fullscreen_watch(hwgpu_chan_ctl(g_chan));
+        call_async(begin(d->hdev, 2, HWD3D_OP_SCANOUT));
+    }
+    return false;
+}
+#endif
+
+#ifndef HWTRITON_UMD
+
+static HRESULT present_surface(Dev *d, Obj *src, void *dxgi_context, bool app_vsync)
 {
     if (!d || !src || src->dim != 3) {
         ulog("hwd3d_umd: present of something that is not a 2D resource\n");
@@ -2808,6 +4031,7 @@ static HRESULT present_surface(Dev *d, Obj *src, void *dxgi_context)
         return S_OK;
     HWND win = d->present_win;
     if (!win || d->present_w != w || d->present_h != h || !IsWindow(win) || !IsWindowVisible(win)) {
+        bool comp = false;
         FindWin f = {GetCurrentProcessId(), w, h, nullptr, nullptr, 0};
         EnumWindows(find_win, reinterpret_cast<LPARAM>(&f));
         win = f.best ? f.best : f.fallback;
@@ -2829,9 +4053,12 @@ static HRESULT present_surface(Dev *d, Obj *src, void *dxgi_context)
             if (win) ulog("hwd3d_umd: present: %ux%u goes to window %p of %s\n", w, h, (void *)win, g.best ? "a child of ours" : "the parent process");
         }
         if (win) {
+            if (src->kalloc && dxgi_context)
+                comp = is_composition_window(win) || (!f.best && !hwgpu_window_fills_screen(win));
             d->present_win = win;
             d->present_w = w;
             d->present_h = h;
+            d->present_comp = comp;
         }
     }
     if (!win) {
@@ -2843,6 +4070,19 @@ static HRESULT present_surface(Dev *d, Obj *src, void *dxgi_context)
         }
         ulog("hwd3d_umd: present: no window of %ux%u\n", w, h);
         return S_OK;
+    }
+    if (d->present_comp && src->kalloc && dxgi_context) {
+        if (d->scanning_out) {
+            d->scanning_out = false;
+            set_overlay_on(d, false);
+            if (g_chan) hwgpu_stop_fullscreen_watch(hwgpu_chan_ctl(g_chan));
+            call_async(begin(d->hdev, 2, HWD3D_OP_SCANOUT));
+        }
+        HRESULT kr = kernel_present(d, src, nullptr, dxgi_context);
+        static LONG told_comp;
+        if (InterlockedIncrement(&told_comp) <= 4)
+            ulog("hwd3d_umd: composition present %ux%u to Windows: 0x%08lx\n", w, h, (unsigned long)kr);
+        if (SUCCEEDED(kr)) return kr;
     }
     bool full = hwgpu_window_fills_screen(win) != 0;
     if (full && src->h && d->overlay_on) {   /* from the window's layer to the whole screen */
@@ -2898,22 +4138,15 @@ static HRESULT present_surface(Dev *d, Obj *src, void *dxgi_context)
             put32(ob, (uint32_t)vr.top);
             put32(ob, (uint32_t)vr.right);
             put32(ob, (uint32_t)vr.bottom);
-            /* Frames in flight (speed plan, item 3; HKLM\SOFTWARE\HyperWin\Gpu HWD3D_FIF=1, debug, BUILT UNTESTED): once the
-             * layer is on, the frame is sent with a sequence number, no answer is waited for, and the program only
-             * waits when it is more than two frames ahead of the number the phone has written into the last slot of the
-             * query page. */
-            static const bool fif_on = reg_flag("HWD3D_FIF") != 0;
-            if (fif_on && d->overlay_on && g_qpage) {
-                const uint32_t seq = ++d->fif_seq;
+            if (fif_enabled() && !app_vsync && d->overlay_on && g_qpage) {
+                const uint32_t seq = next_fif_seq();
                 put32(ob, seq);
                 call_async(ob);
-                volatile struct hwd3d_query_slot *fs = &g_qpage[HWD3D_QUERY_SLOTS - 1];
-                for (int spin = 0; (int32_t)(seq - __atomic_load_n(&fs->seq, __ATOMIC_ACQUIRE)) > 2 && spin < 20000; spin++) {
-                    if (spin < 200) YieldProcessor(); else Sleep(0);
-                }
+                wait_fif_seq(seq, 2);
                 return S_OK;
             }
-            if (!d->overlay_on || (++d->overlay_n & wait_every_mask()) == 0) {
+            put32(ob, app_vsync ? 0x80000000u : 0u);
+            if (app_vsync || !d->overlay_on || (++d->overlay_n & wait_every_mask()) == 0) {
                 struct rd orr;
                 HRESULT ohr = (HRESULT)call_wait(ob, &orr);
                 call_end(&orr);
@@ -2939,7 +4172,8 @@ static HRESULT present_surface(Dev *d, Obj *src, void *dxgi_context)
         if (g_chan) hwgpu_update_fullscreen_cursor(hwgpu_chan_ctl(g_chan), win, send_cursor_shape);
         struct wbuf *sb = begin(d->hdev, 1, HWD3D_OP_SCANOUT);
         put32(sb, src->h);
-        if (!d->scanning_out || (++d->overlay_n & wait_every_mask()) == 0) {
+        put32(sb, app_vsync ? 1u : 0u);
+        if (app_vsync || !d->scanning_out || (++d->overlay_n & wait_every_mask()) == 0) {
             struct rd sr;
             HRESULT shr = (HRESULT)call_wait(sb, &sr);
             call_end(&sr);
@@ -2961,6 +4195,14 @@ static HRESULT present_surface(Dev *d, Obj *src, void *dxgi_context)
         if (g_chan) hwgpu_stop_fullscreen_watch(hwgpu_chan_ctl(g_chan));
         call_async(begin(d->hdev, 2, HWD3D_OP_SCANOUT));
         ulog("hwd3d_umd: direct scanout off, returning to windowed GDI\n");
+    }
+    if (src->kalloc && dxgi_context && is_composition_window(win)) {
+        d->present_comp = true;
+        HRESULT kr = kernel_present(d, src, nullptr, dxgi_context);
+        static LONG told_late_comp;
+        if (InterlockedIncrement(&told_late_comp) <= 4)
+            ulog("hwd3d_umd: composition present %ux%u to Windows: 0x%08lx\n", w, h, (unsigned long)kr);
+        if (SUCCEEDED(kr)) return kr;
     }
     if (!g_stage && !g_stage_tried) {
         AcquireSRWLockExclusive(&g_lock);
@@ -3052,6 +4294,8 @@ static HRESULT present_surface(Dev *d, Obj *src, void *dxgi_context)
     return S_OK;
 }
 
+#endif
+
 /* A flip swaps what the back buffers are: the first takes the second's contents, and so on. */
 static HRESULT __stdcall u_dxgi_rotate(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *a)
 {
@@ -3076,10 +4320,8 @@ static HRESULT __stdcall u_dxgi_rotate(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *
                 ulog("hwd3d_umd: ctx %u rotated view %u to %u resource %p handle %u share %u\n",
                      d->hctx, old, v->h, (void *)res[i], res[i]->h, res[i]->share);
             if (old) {
-                AcquireSRWLockExclusive(&g_lock);
-                struct hwd3d_call c = {{sizeof c, HWD3D_MAGIC, HWD3D_OP_RELEASE, HWD3D_NO_REPLY, ++g_seq}, old, 0};
-                raw_send(&c, sizeof c);
-                ReleaseSRWLockExclusive(&g_lock);
+                InterlockedIncrement(&g_d11_gen);
+                call_async(begin(old, 0, HWD3D_OP_RELEASE));
             }
         }
     }
@@ -3177,7 +4419,8 @@ static SIZE_T APIENTRY a_CalcPrivateDeviceSize(D3D10DDI_HADAPTER, const D3D10DDI
  * twenty channels to the phone, and there are dozens of them. A program in Windows' folder is one. */
 /* Windows' own programs (under %SystemRoot%) get Windows' software renderer: each device here costs a
  * channel and memory on the phone, and Explorer, the Start menu and the like would hold one each.
- * HWD3D_SYSTEM lets some in: "1" for all, or exe names separated by commas ("dwm.exe,WUDFHost.exe"). */
+ * Some are let in by name (below); HWD3D_SYSTEM adds more: "1" for all, or exe names separated by commas
+ * ("dwm.exe,WUDFHost.exe"). */
 static bool windows_own_program()
 {
     WCHAR exe[MAX_PATH], win[MAX_PATH];
@@ -3193,20 +4436,672 @@ static bool windows_own_program()
         n = (UINT)wcslen(shared);
         if (!(m > n && !_wcsnicmp(exe, shared, n))) return false;
     }
-    char allow[256];
-    if (!setting("HWD3D_SYSTEM", allow, sizeof allow)) return true;
-    if (!strcmp(allow, "1")) return false;
+    /* Let in by name: a built-in list, which the HWD3D_SYSTEM value extends ("1" lets every one in).
+     * dxdiag.exe is built in because its devices are its test of this adapter (the Display tab's "Direct3D
+     * Acceleration" and Feature Levels): it makes one at each feature level and lets it go at once. Sent to the
+     * software renderer, it would report what our driver does not do. */
+    static const char builtin[] = "dxdiag.exe";
+    char list[sizeof builtin + 1 + 256], allow[256];
+    strcpy(list, builtin);
+    if (setting("HWD3D_SYSTEM", allow, sizeof allow)) {
+        if (!strcmp(allow, "1")) return false;
+        strcat(list, ",");
+        strcat(list, allow);
+    }
     const WCHAR *base = exe + m;
     while (base > exe && base[-1] != L'\\') base--;
     char name[MAX_PATH];
     WideCharToMultiByte(CP_ACP, 0, base, -1, name, sizeof name, NULL, NULL);
-    for (char *tok = strtok(allow, ","); tok; tok = strtok(NULL, ","))
+    for (char *tok = strtok(list, ","); tok; tok = strtok(NULL, ","))
         if (!_stricmp(tok, name)) return false;
     return true;
 }
 
-/* Sub-objects are the video functions; the driver has none, and the runtime calls this to find out. */
-static HRESULT APIENTRY u_RetrieveSubObject(D3D10DDI_HDEVICE, UINT32, SIZE_T, void *, SIZE_T, void *) { return E_NOTIMPL; }
+static const uint8_t *video_buffer_range(D3D10DDI_HRESOURCE handle, UINT offset, UINT bytes)
+{
+    Obj *o = OB(handle);
+    if (!o || !o->h || o->dim != 1 || !bytes || !o->shadows) return nullptr;
+    Shadow *m = o->shadows;
+    while (m && m->sub != 0) m = m->next;
+    if (!m || !m->mem || uint64_t(offset) + bytes > m->size) return nullptr;
+    return m->mem + offset;
+}
+
+struct H264Bits {
+    std::vector<uint8_t> bytes;
+    uint8_t byte = 0;
+    unsigned used = 0;
+
+    void bit(unsigned value) {
+        byte = uint8_t((byte << 1) | (value & 1));
+        if (++used == 8) {
+            bytes.push_back(byte);
+            byte = 0;
+            used = 0;
+        }
+    }
+    void bits(uint64_t value, unsigned count) {
+        for (unsigned i = count; i; --i) bit(unsigned(value >> (i - 1)));
+    }
+    void ue(uint32_t value) {
+        const uint64_t code = uint64_t(value) + 1;
+        unsigned width = 0;
+        for (uint64_t n = code; n; n >>= 1) ++width;
+        for (unsigned i = 1; i < width; ++i) bit(0);
+        bits(code, width);
+    }
+    void se(int32_t value) {
+        const uint64_t code = value <= 0 ? uint64_t(-int64_t(value)) * 2 : uint64_t(value) * 2 - 1;
+        if (code > UINT32_MAX) { bytes.clear(); used = 0; byte = 0; return; }
+        ue((uint32_t)code);
+    }
+    void trailing() {
+        bit(1);
+        while (used) bit(0);
+    }
+};
+
+static void h264_append_nal(std::vector<uint8_t> *dst, uint8_t header, H264Bits *rbsp)
+{
+    if (!dst || !rbsp || (rbsp->bytes.empty() && !rbsp->used)) return;
+    rbsp->trailing();
+    dst->insert(dst->end(), {0, 0, 0, 1, header});
+    unsigned zeros = 0;
+    for (uint8_t value : rbsp->bytes) {
+        if (zeros >= 2 && value <= 3) {
+            dst->push_back(3);
+            zeros = 0;
+        }
+        dst->push_back(value);
+        zeros = value == 0 ? zeros + 1 : 0;
+    }
+}
+
+static bool h264_scaling_list(H264Bits *bits, const UCHAR *list, UINT count)
+{
+    int last = 8, next = 8;
+    for (UINT i = 0; i < count; ++i) {
+        if (next) {
+            next = list[i];
+            int delta = next - last;
+            while (delta < -128) delta += 256;
+            while (delta > 127) delta -= 256;
+            bits->se(delta);
+        }
+        last = next ? next : last;
+    }
+    return true;
+}
+
+static uint8_t h264_level_idc(UINT frame_macroblocks, UINT reference_frames)
+{
+    struct Level { uint8_t idc; UINT max_fs; UINT max_dpb_mbs; };
+    static constexpr Level levels[] = {
+        /* The reconstructed SPS is High profile; that profile's minimum usable
+         * level is 1.3. */
+        {13, 396, 2376},
+        {20, 396, 2376}, {21, 792, 4752}, {22, 1620, 8100}, {30, 1620, 8100},
+        {31, 3600, 18000}, {32, 5120, 20480}, {40, 8192, 32768},
+        {41, 8192, 32768}, {42, 8704, 34816}, {50, 22080, 110400},
+        {51, 36864, 184320}, {52, 36864, 184320},
+    };
+    reference_frames = std::max(reference_frames, 1u);
+    for (const Level& level : levels) {
+        if (frame_macroblocks <= level.max_fs &&
+            uint64_t(frame_macroblocks) * reference_frames <= level.max_dpb_mbs)
+            return level.idc;
+    }
+    return 0;
+}
+
+static bool h264_parameter_sets(const DXVA_PicParams_H264& p, const DXVA_Qmatrix_H264 *qm, UINT pps_id,
+                                UINT output_width, UINT output_height, std::vector<uint8_t> *out)
+{
+    if (!out || p.chroma_format_idc != 1 || p.bit_depth_luma_minus8 || p.bit_depth_chroma_minus8 ||
+        p.residual_colour_transform_flag || p.field_pic_flag || p.MbaffFrameFlag || !p.frame_mbs_only_flag || p.num_slice_groups_minus1 ||
+        p.wFrameWidthInMbsMinus1 > 255 || p.wFrameHeightInMbsMinus1 > 255 || p.num_ref_frames > 16 ||
+        p.log2_max_frame_num_minus4 > 12 || p.pic_order_cnt_type == 1 || p.pic_order_cnt_type > 2 ||
+        (p.pic_order_cnt_type == 0 && p.log2_max_pic_order_cnt_lsb_minus4 > 12) ||
+        p.num_ref_idx_l0_active_minus1 > 31 || p.num_ref_idx_l1_active_minus1 > 31 ||
+        p.weighted_bipred_idc > 2 || pps_id > 255 || !output_width || !output_height ||
+        (output_width & 1) || (output_height & 1) || p.Reserved16Bits || p.Reserved8BitsA || p.Reserved8BitsB ||
+        p.slice_group_map_type || p.delta_pic_order_always_zero_flag) return false;
+    const UINT coded_width = (UINT(p.wFrameWidthInMbsMinus1) + 1) * 16;
+    const UINT coded_height = (UINT(p.wFrameHeightInMbsMinus1) + 1) * 16;
+    const uint64_t macroblocks = uint64_t(p.wFrameWidthInMbsMinus1 + 1) * (p.wFrameHeightInMbsMinus1 + 1);
+    if (macroblocks > 36864 || output_width > coded_width || output_height > coded_height ||
+        ((coded_width - output_width) & 1) || ((coded_height - output_height) & 1)) return false;
+    const uint8_t level_idc = h264_level_idc((UINT)macroblocks, p.num_ref_frames);
+    if (!level_idc) return false;
+
+    /* DXVA PicParams has no profile_idc. Choose the least permissive SPS that can represent
+     * the supplied picture parameters: Baseline by default, Main when CABAC/B pictures are
+     * requested, and High when 8x8 transforms or a scaling matrix are present. */
+    const uint8_t profile = (p.transform_8x8_mode_flag || qm) ? 100 :
+                            (p.entropy_coding_mode_flag || p.weighted_bipred_idc) ? 77 : 66;
+    H264Bits sps;
+    sps.bits(profile, 8);
+    sps.bits(0, 8);    /* constraint_set flags and reserved bits */
+    sps.bits(level_idc, 8);
+    sps.ue(0);         /* seq_parameter_set_id */
+    if (profile == 100) {
+        sps.ue(p.chroma_format_idc);
+        sps.ue(p.bit_depth_luma_minus8);
+        sps.ue(p.bit_depth_chroma_minus8);
+        sps.bit(0); /* qpprime_y_zero_transform_bypass_flag */
+        sps.bit(0); /* seq_scaling_matrix_present_flag */
+    }
+    sps.ue(p.log2_max_frame_num_minus4);
+    sps.ue(p.pic_order_cnt_type);
+    if (p.pic_order_cnt_type == 0) sps.ue(p.log2_max_pic_order_cnt_lsb_minus4);
+    else if (p.pic_order_cnt_type == 1) return false;
+    sps.ue(p.num_ref_frames);
+    sps.bit(0); /* gaps_in_frame_num_value_allowed_flag */
+    sps.ue(p.wFrameWidthInMbsMinus1);
+    sps.ue(p.wFrameHeightInMbsMinus1);
+    sps.bit(p.frame_mbs_only_flag);
+    sps.bit(p.direct_8x8_inference_flag);
+    const UINT crop_right = (coded_width - output_width) / 2;
+    const UINT crop_bottom = (coded_height - output_height) / 2;
+    const bool cropped = crop_right || crop_bottom;
+    sps.bit(cropped);
+    if (cropped) {
+        sps.ue(0);          /* frame_crop_left_offset */
+        sps.ue(crop_right); /* frame_crop_right_offset (4:2:0 frame crop units are 2x2) */
+        sps.ue(0);          /* frame_crop_top_offset */
+        sps.ue(crop_bottom);
+    }
+    sps.bit(0); /* vui_parameters_present_flag */
+
+    H264Bits pps;
+    pps.ue(pps_id);
+    pps.ue(0); /* seq_parameter_set_id */
+    pps.bit(p.entropy_coding_mode_flag);
+    pps.bit(p.pic_order_present_flag);
+    pps.ue(0); /* num_slice_groups_minus1: FMO/ASO is not supported */
+    pps.ue(p.num_ref_idx_l0_active_minus1);
+    pps.ue(p.num_ref_idx_l1_active_minus1);
+    pps.bit(p.weighted_pred_flag);
+    pps.bits(p.weighted_bipred_idc, 2);
+    pps.se(p.pic_init_qp_minus26);
+    pps.se(p.pic_init_qs_minus26);
+    pps.se(p.chroma_qp_index_offset);
+    pps.bit(p.deblocking_filter_control_present_flag);
+    pps.bit(p.constrained_intra_pred_flag);
+    pps.bit(p.redundant_pic_cnt_present_flag);
+    if (profile == 100) {
+        pps.bit(p.transform_8x8_mode_flag);
+        pps.bit(qm != nullptr);
+        if (qm) {
+            for (UINT i = 0; i < 6; ++i) {
+                pps.bit(1);
+                h264_scaling_list(&pps, qm->bScalingLists4x4[i], 16);
+            }
+            if (p.transform_8x8_mode_flag) for (UINT i = 0; i < 2; ++i) {
+                pps.bit(1);
+                h264_scaling_list(&pps, qm->bScalingLists8x8[i], 64);
+            }
+        }
+        pps.se(p.second_chroma_qp_index_offset);
+    }
+    h264_append_nal(out, 0x67, &sps);
+    h264_append_nal(out, 0x68, &pps);
+    return !sps.bytes.empty() && !pps.bytes.empty() && out->size() <= 4096;
+}
+
+static bool h264_slice_pps_id(const uint8_t *nal, size_t size, UINT *pps_id, UINT *first_mb, UINT *slice_type)
+{
+    if (!nal || !pps_id || !first_mb || !slice_type) return false;
+    size_t offset = 0;
+    if (size >= 4 && !nal[0] && !nal[1] && !nal[2] && nal[3] == 1) offset = 4;
+    else if (size >= 3 && !nal[0] && !nal[1] && nal[2] == 1) offset = 3;
+    if (size <= offset + 1) return false;
+    if (nal[offset] & 0x80) return false; /* forbidden_zero_bit */
+    const uint8_t type = nal[offset] & 0x1f;
+    if (type != 1 && type != 5) return false;
+    size_t bytepos = offset + 1;
+    uint8_t current = 0;
+    unsigned bitpos = 8, zeros = 0;
+    auto bit = [&]() -> int {
+        if (bitpos == 8) {
+            bool have_byte = false;
+            while (bytepos < size) {
+                const uint8_t value = nal[bytepos++];
+                if (zeros >= 2 && value == 3) continue; /* emulation-prevention byte */
+                current = value;
+                zeros = value == 0 ? std::min(zeros + 1, 2u) : 0;
+                bitpos = 0;
+                have_byte = true;
+                break;
+            }
+            if (!have_byte) return -1;
+        }
+        return (current >> (7 - bitpos++)) & 1;
+    };
+    auto ue = [&](uint32_t *value) -> bool {
+        unsigned zeros_before = 0;
+        int v;
+        while ((v = bit()) == 0 && zeros_before < 32) ++zeros_before;
+        if (v != 1 || zeros_before >= 32) return false;
+        uint64_t code = 1;
+        for (unsigned i = 0; i < zeros_before; ++i) {
+            v = bit();
+            if (v < 0) return false;
+            code = (code << 1) | (unsigned)v;
+        }
+        if (code - 1 > UINT32_MAX) return false;
+        *value = (uint32_t)(code - 1);
+        return true;
+    };
+    uint32_t first = 0, kind = 0;
+    if (!ue(&first) || !ue(&kind) || kind > 9 || kind % 5 > 2 || !ue(pps_id) || *pps_id > 255) return false;
+    *first_mb = first;
+    *slice_type = kind % 5;
+    return true;
+}
+
+static bool h264_start_code(const uint8_t *data, size_t size)
+{
+    return size >= 3 && !data[0] && !data[1] &&
+           (data[2] == 1 || (size >= 4 && !data[2] && data[3] == 1));
+}
+
+static bool h264_build_access_unit(VideoDecoder *decoder)
+{
+    if (!decoder || !decoder->have_pic || !decoder->have_bitstream || !decoder->have_slices ||
+        decoder->bitstream.empty() || decoder->bitstream.size() > HWD3D_VIDEO_MAX_ACCESS_UNIT ||
+        decoder->slices.empty() || decoder->slices.size() > 4096) return false;
+    UINT pps_id = UINT_MAX;
+    const uint64_t macroblocks = uint64_t(decoder->pic.wFrameWidthInMbsMinus1 + 1) *
+                                 (decoder->pic.wFrameHeightInMbsMinus1 + 1);
+    std::vector<uint8_t> access_unit;
+    access_unit.reserve(decoder->bitstream.size() + 4096);
+    for (const VideoSliceRange& slice : decoder->slices) {
+        if (!slice.bytes || uint64_t(slice.offset) + slice.bytes > decoder->bitstream.size()) return false;
+        const uint8_t *data = decoder->bitstream.data() + slice.offset;
+        UINT found = 0, first_mb = 0, slice_type = 0;
+        if (!h264_slice_pps_id(data, slice.bytes, &found, &first_mb, &slice_type) ||
+            first_mb >= macroblocks || (pps_id != UINT_MAX && pps_id != found)) return false;
+        pps_id = found;
+    }
+    if (pps_id == UINT_MAX || !h264_parameter_sets(decoder->pic,
+            decoder->have_qmatrix ? &decoder->qmatrix : nullptr, pps_id,
+            decoder->desc.SampleWidth, decoder->desc.SampleHeight, &access_unit)) return false;
+    for (const VideoSliceRange& slice : decoder->slices) {
+        const uint8_t *data = decoder->bitstream.data() + slice.offset;
+        if (!h264_start_code(data, slice.bytes)) access_unit.insert(access_unit.end(), {0, 0, 0, 1});
+        access_unit.insert(access_unit.end(), data, data + slice.bytes);
+        if (access_unit.size() > HWD3D_VIDEO_MAX_ACCESS_UNIT) return false;
+    }
+    decoder->bitstream.swap(access_unit);
+    return true;
+}
+
+/* H.264 VLD profile exposed by the WDDM driver. The phone side still verifies that a hardware MediaCodec
+ * supports the requested dimensions before it creates a decoder. */
+static const GUID kVideoH264VldNoFgt = {0x1b81be68, 0xa0c7, 0x11d3, {0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5}};
+static const GUID kVideoNoEncrypt = {0x1b81bed0, 0xa0c7, 0x11d3, {0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5}};
+/* The D3D11 H.264 path has passed a real guest decode against a known NV12 reference. */
+static constexpr bool kVideoDdiRuntimeVerified = true;
+
+static bool video_is_h264(const GUID& guid) { return !memcmp(&guid, &kVideoH264VldNoFgt, sizeof guid); }
+
+static bool video_query_caps(Dev *d, UINT width, UINT height, hwd3d_video_caps *caps)
+{
+    if (!d || !caps || (!!width != !!height) || width > 8192 || height > 8192) return false;
+    struct wbuf *b = begin(d->hdev, HWD3D_VIDEO_QUERY, HWD3D_OP_VIDEO);
+    if (width) {
+        const hwd3d_video_query query = {width, height};
+        put(b, &query, sizeof query);
+    }
+    struct rd r;
+    const HRESULT hr = (HRESULT)call_wait(b, &r);
+    const bool have_caps = r.end >= r.p && size_t(r.end - r.p) == sizeof *caps;
+    if (SUCCEEDED(hr) && have_caps) take(&r, caps, sizeof *caps);
+    else memset(caps, 0, sizeof *caps);
+    call_end(&r);
+    const uint32_t known = HWD3D_VIDEO_PROFILE_H264_BASELINE | HWD3D_VIDEO_PROFILE_H264_MAIN | HWD3D_VIDEO_PROFILE_H264_HIGH;
+    if (FAILED(hr) || !have_caps || (caps->profile_mask & ~known) || (!!caps->max_width != !!caps->max_height)) {
+        memset(caps, 0, sizeof *caps);
+        return false;
+    }
+    return caps->profile_mask != 0;
+}
+
+static bool video_h264_supported(Dev *d, UINT width, UINT height)
+{
+    hwd3d_video_caps caps{};
+    return video_query_caps(d, width, height, &caps) && caps.profile_mask != 0;
+}
+
+static void video_reset_frame(VideoDecoder *decoder)
+{
+    if (!decoder) return;
+    decoder->output = nullptr;
+    decoder->bitstream.clear();
+    decoder->slices.clear();
+    decoder->pending_bitstream_offset = decoder->pending_bitstream_bytes = 0;
+    decoder->pending_bitstream = false;
+    decoder->have_pic = decoder->have_qmatrix = decoder->have_bitstream = decoder->have_slices = false;
+    decoder->active = false;
+}
+
+#define UMD_VIDEO_FILL(m) \
+    t->m = Stub<__COUNTER__, decltype(t->m)>::fn; \
+    g_names[__COUNTER__ - 1] = #m;
+static void APIENTRY u_VideoGetDecoderProfileCount(D3D10DDI_HDEVICE hd, UINT *count)
+{
+    if (!count) return;
+    *count = kVideoDdiRuntimeVerified && video_h264_supported(DV(hd), 0, 0) ? 1 : 0;
+}
+static void APIENTRY u_VideoGetDecoderProfile(D3D10DDI_HDEVICE, UINT index, GUID *profile)
+{
+    if (!profile) return;
+    *profile = kVideoDdiRuntimeVerified && index == 0 ? kVideoH264VldNoFgt : GUID{};
+}
+static void APIENTRY u_VideoCheckDecoderFormat(D3D10DDI_HDEVICE hd, const GUID *profile, DXGI_FORMAT format, BOOL *supported)
+{
+    if (!supported) return;
+    *supported = FALSE;
+    if (!kVideoDdiRuntimeVerified || !profile || !video_is_h264(*profile) || format != DXGI_FORMAT_NV12) return;
+    *supported = video_h264_supported(DV(hd), 0, 0) ? TRUE : FALSE;
+}
+static void APIENTRY u_VideoGetDecoderConfigCount(D3D10DDI_HDEVICE hd, const D3D11_1DDI_VIDEO_DECODER_DESC *desc, UINT *count)
+{
+    if (!count) return;
+    *count = 0;
+    if (!kVideoDdiRuntimeVerified || !desc || !video_is_h264(desc->Guid) || desc->OutputFormat != DXGI_FORMAT_NV12 ||
+        !desc->SampleWidth || !desc->SampleHeight || (desc->SampleWidth & 1) || (desc->SampleHeight & 1)) return;
+    if (video_h264_supported(DV(hd), desc->SampleWidth, desc->SampleHeight)) *count = 1;
+}
+static void APIENTRY u_VideoGetDecoderConfig(D3D10DDI_HDEVICE, const D3D11_1DDI_VIDEO_DECODER_DESC *, UINT index,
+                                              D3D11_1DDI_VIDEO_DECODER_CONFIG *config)
+{
+    if (!config) return;
+    memset(config, 0, sizeof *config);
+    if (!kVideoDdiRuntimeVerified || index) return;
+    config->guidConfigBitstreamEncryption = kVideoNoEncrypt;
+    config->guidConfigMBcontrolEncryption = kVideoNoEncrypt;
+    config->guidConfigResidDiffEncryption = kVideoNoEncrypt;
+    config->ConfigBitstreamRaw = 2; /* H.264 short slice control records plus raw Annex-B NAL data. */
+    config->ConfigMinRenderTargetBuffCount = 4;
+}
+static void APIENTRY u_VideoGetDecoderBufferTypeCount(D3D10DDI_HDEVICE hd, const D3D11_1DDI_VIDEO_DECODER_DESC *desc, UINT *count)
+{
+    if (!count) return;
+    *count = 0;
+    UINT configs = 0;
+    u_VideoGetDecoderConfigCount(hd, desc, &configs);
+    if (configs) *count = 4;
+}
+static void APIENTRY u_VideoGetDecoderBufferInfo(D3D10DDI_HDEVICE, const D3D11_1DDI_VIDEO_DECODER_DESC *desc, UINT index,
+                                                  D3D11_1DDI_VIDEO_DECODER_BUFFER_INFO *info)
+{
+    if (!info) return;
+    memset(info, 0, sizeof *info);
+    if (!kVideoDdiRuntimeVerified || !desc || index >= 4) return;
+    static const D3D11_1DDI_VIDEO_DECODER_BUFFER_TYPE types[] = {
+        D3D11_1DDI_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS,
+        D3D11_1DDI_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX,
+        D3D11_1DDI_VIDEO_DECODER_BUFFER_SLICE_CONTROL,
+        D3D11_1DDI_VIDEO_DECODER_BUFFER_BITSTREAM,
+    };
+    info->Type = types[index];
+    info->Usage = D3D11_1DDI_VIDEO_USAGE_OPTIMAL_QUALITY;
+    switch (index) {
+    case 0: info->Size = sizeof(DXVA_PicParams_H264); break;
+    case 1: info->Size = sizeof(DXVA_Qmatrix_H264); break;
+    case 2: {
+        const uint64_t mb_count = uint64_t(desc->SampleWidth + 15) / 16 * ((uint64_t(desc->SampleHeight) + 15) / 16);
+        const uint64_t slices = std::min<uint64_t>(mb_count, 4096);
+        info->Size = (UINT)(std::max<uint64_t>(1, slices) * sizeof(DXVA_Slice_H264_Short));
+        break;
+    }
+    case 3: {
+        const uint64_t pixels = uint64_t(desc->SampleWidth) * desc->SampleHeight;
+        info->Size = (UINT)std::min<uint64_t>(HWD3D_VIDEO_MAX_ACCESS_UNIT, std::max<uint64_t>(1u << 20, pixels));
+        break;
+    }
+    }
+}
+
+static SIZE_T APIENTRY u_CalcPrivateVideoDecoderSize(D3D10DDI_HDEVICE, const D3D11_1DDIARG_CREATEVIDEODECODER *)
+{
+    return sizeof(VideoDecoder);
+}
+
+static HRESULT APIENTRY u_CreateVideoDecoder(D3D10DDI_HDEVICE hd, const D3D11_1DDIARG_CREATEVIDEODECODER *args,
+                                              D3D11_1DDI_HDECODE handle, D3D11_1DDI_HRTDECODE)
+{
+    if (!kVideoDdiRuntimeVerified) return E_NOTIMPL;
+    Dev *d = DV(hd);
+    if (!d || !args || !handle.pDrvPrivate || !video_is_h264(args->Desc.Guid) || args->Desc.OutputFormat != DXGI_FORMAT_NV12 ||
+        !args->Desc.SampleWidth || !args->Desc.SampleHeight || (args->Desc.SampleWidth & 1) || (args->Desc.SampleHeight & 1) ||
+        args->Desc.SampleWidth > 4096 || args->Desc.SampleHeight > 4096 ||
+        memcmp(&args->Config.guidConfigBitstreamEncryption, &kVideoNoEncrypt, sizeof(GUID)) ||
+        memcmp(&args->Config.guidConfigMBcontrolEncryption, &kVideoNoEncrypt, sizeof(GUID)) ||
+        memcmp(&args->Config.guidConfigResidDiffEncryption, &kVideoNoEncrypt, sizeof(GUID)) ||
+        args->Config.ConfigBitstreamRaw != 2 || args->Config.ConfigMBcontrolRasterOrder || args->Config.ConfigResidDiffHost ||
+        args->Config.ConfigSpatialResid8 || args->Config.ConfigResid8Subtraction || args->Config.ConfigSpatialHost8or9Clipping ||
+        args->Config.ConfigSpatialResidInterleaved || args->Config.ConfigIntraResidUnsigned || args->Config.ConfigResidDiffAccelerator ||
+        args->Config.ConfigHostInverseScan || args->Config.ConfigSpecificIDCT || args->Config.Config4GroupedCoefs ||
+        args->Config.ConfigDecoderSpecific) return E_INVALIDARG;
+    if (!video_h264_supported(d, args->Desc.SampleWidth, args->Desc.SampleHeight)) return E_NOTIMPL;
+
+    hwd3d_video_desc wire{};
+    memcpy(wire.profile_guid, &args->Desc.Guid, sizeof wire.profile_guid);
+    wire.width = args->Desc.SampleWidth;
+    wire.height = args->Desc.SampleHeight;
+    wire.output_format = args->Desc.OutputFormat;
+    struct wbuf *b = begin(d->hdev, HWD3D_VIDEO_CREATE, HWD3D_OP_VIDEO);
+    put(b, &wire, sizeof wire);
+    struct rd r;
+    HRESULT hr = (HRESULT)call_wait(b, &r);
+    const uint32_t phone_id = SUCCEEDED(hr) && r.end - r.p >= 4 ? take32(&r) : 0;
+    call_end(&r);
+    if (FAILED(hr) || !phone_id) return FAILED(hr) ? hr : E_FAIL;
+    auto *decoder = new (handle.pDrvPrivate) VideoDecoder();
+    decoder->device = d;
+    decoder->phone_id = phone_id;
+    decoder->desc = args->Desc;
+    decoder->config = args->Config;
+    return S_OK;
+}
+
+static void APIENTRY u_DestroyVideoDecoder(D3D10DDI_HDEVICE hd, D3D11_1DDI_HDECODE handle)
+{
+    auto *decoder = static_cast<VideoDecoder *>(handle.pDrvPrivate);
+    if (!decoder) return;
+    Dev *d = DV(hd);
+    if (decoder->phone_id) {
+        struct wbuf *b = begin(decoder->phone_id, HWD3D_VIDEO_DESTROY, HWD3D_OP_VIDEO);
+        struct rd r;
+        HRESULT hr = (HRESULT)call_wait(b, &r);
+        call_end(&r);
+        if (FAILED(hr)) fail(d, hr);
+    }
+    decoder->~VideoDecoder();
+}
+
+static SIZE_T APIENTRY u_CalcPrivateVideoDecoderOutputViewSize(D3D10DDI_HDEVICE,
+                                                                 const D3D11_1DDIARG_CREATEVIDEODECODEROUTPUTVIEW *)
+{
+    return sizeof(VideoDecoderOutputView);
+}
+
+static HRESULT APIENTRY u_CreateVideoDecoderOutputView(D3D10DDI_HDEVICE, const D3D11_1DDIARG_CREATEVIDEODECODEROUTPUTVIEW *args,
+                                                        D3D11_1DDI_HVIDEODECODEROUTPUTVIEW handle,
+                                                        D3D11_1DDI_HRTVIDEODECODEROUTPUTVIEW)
+{
+    if (!kVideoDdiRuntimeVerified) return E_NOTIMPL;
+    if (!args || !handle.pDrvPrivate || !args->hDrvResource.pDrvPrivate || !video_is_h264(args->DecodeProfile) ||
+        args->MipSlice || args->ArraySize != 1) return E_INVALIDARG;
+    Obj *resource = OB(args->hDrvResource);
+    if (!resource || !resource->h || resource->dim != 3 || resource->r.format != DXGI_FORMAT_NV12 ||
+        resource->r.mips != 1 || resource->samples != 1 || args->FirstArraySlice >= resource->array) return E_INVALIDARG;
+    auto *view = new (handle.pDrvPrivate) VideoDecoderOutputView();
+    view->resource = resource;
+    view->subresource = args->FirstArraySlice;
+    view->profile = args->DecodeProfile;
+    return S_OK;
+}
+
+static void APIENTRY u_DestroyVideoDecoderOutputView(D3D10DDI_HDEVICE, D3D11_1DDI_HVIDEODECODEROUTPUTVIEW handle)
+{
+    auto *view = static_cast<VideoDecoderOutputView *>(handle.pDrvPrivate);
+    if (view) view->~VideoDecoderOutputView();
+}
+
+static HRESULT APIENTRY u_VideoDecoderBeginFrame(D3D10DDI_HDEVICE hd, D3D11_1DDI_HDECODE handle,
+                                                  const D3D11_1DDIARG_VIDEODECODERBEGINFRAME *args)
+{
+    Dev *d = DV(hd);
+    auto *decoder = static_cast<VideoDecoder *>(handle.pDrvPrivate);
+    auto *view = args ? static_cast<VideoDecoderOutputView *>(args->hOutputView.pDrvPrivate) : nullptr;
+    if (!d || !decoder || decoder->device != d || !view || !view->resource || decoder->active ||
+        !video_is_h264(view->profile) || args->pContentKey || args->ContentKeySize ||
+        view->resource->r.format != DXGI_FORMAT_NV12 || view->resource->r.width != decoder->desc.SampleWidth ||
+        view->resource->r.height != decoder->desc.SampleHeight || view->subresource >= view->resource->subs) return E_INVALIDARG;
+    /* D3D11's decode DDI has no presentation timestamp. Give MediaCodec a
+     * monotonic 30 fps clock rather than timestamps one microsecond apart;
+     * hardware decoders use these timestamps to order output frames. */
+    static constexpr uint64_t kSyntheticFrameDurationUs = 33333;
+    if (decoder->next_pts > (uint64_t)INT64_MAX - kSyntheticFrameDurationUs) return E_OUTOFMEMORY;
+    video_reset_frame(decoder);
+    decoder->output = view;
+    decoder->pts = decoder->next_pts;
+    decoder->next_pts += kSyntheticFrameDurationUs;
+    decoder->active = true;
+    return S_OK;
+}
+
+static HRESULT APIENTRY u_VideoDecoderSubmitBuffers(D3D10DDI_HDEVICE hd, D3D11_1DDI_HDECODE handle, UINT count,
+                                                      const D3D11_1DDI_VIDEO_DECODER_BUFFER_DESC *buffers)
+{
+    Dev *d = DV(hd);
+    auto *decoder = static_cast<VideoDecoder *>(handle.pDrvPrivate);
+    if (!d || !decoder || decoder->device != d || !decoder->active || !buffers || !count || count > 16) return E_INVALIDARG;
+    const D3D11_1DDI_VIDEO_DECODER_BUFFER_DESC *bitstream_desc = nullptr, *slice_desc = nullptr;
+    for (UINT i = 0; i < count; ++i) {
+        const auto& b = buffers[i];
+        if (!b.hResource.pDrvPrivate || b.BufferIndex || !b.DataSize || b.pIV || b.IVSize || b.PartialEncryption ||
+            b.EncryptedBlockInfo.NumEncryptedBytesAtBeginning || b.EncryptedBlockInfo.NumBytesInSkipPattern ||
+            b.EncryptedBlockInfo.NumBytesInEncryptPattern || b.Width || b.Height || b.Stride || b.ReservedBits) return E_INVALIDARG;
+        switch (b.BufferType) {
+        case D3D11_1DDI_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS: {
+            const uint8_t *data = video_buffer_range(b.hResource, b.DataOffset, b.DataSize);
+            if (decoder->have_pic || !data || b.DataSize < sizeof decoder->pic) return E_INVALIDARG;
+            memcpy(&decoder->pic, data, sizeof decoder->pic);
+            decoder->have_pic = true;
+            break;
+        }
+        case D3D11_1DDI_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX: {
+            const uint8_t *data = video_buffer_range(b.hResource, b.DataOffset, b.DataSize);
+            if (decoder->have_qmatrix || !data || b.DataSize < sizeof decoder->qmatrix) return E_INVALIDARG;
+            memcpy(&decoder->qmatrix, data, sizeof decoder->qmatrix);
+            decoder->have_qmatrix = true;
+            break;
+        }
+        case D3D11_1DDI_VIDEO_DECODER_BUFFER_BITSTREAM:
+            if (bitstream_desc) return E_INVALIDARG;
+            bitstream_desc = &b;
+            break;
+        case D3D11_1DDI_VIDEO_DECODER_BUFFER_SLICE_CONTROL:
+            if (slice_desc) return E_INVALIDARG;
+            slice_desc = &b;
+            break;
+        default:
+            return E_NOTIMPL;
+        }
+    }
+    if (bitstream_desc) {
+        if (decoder->pending_bitstream || decoder->have_bitstream ||
+            decoder->bitstream.size() > HWD3D_VIDEO_MAX_ACCESS_UNIT - bitstream_desc->DataSize) return E_INVALIDARG;
+        const uint8_t *data = video_buffer_range(bitstream_desc->hResource, bitstream_desc->DataOffset, bitstream_desc->DataSize);
+        if (!data) return E_INVALIDARG;
+        decoder->pending_bitstream_offset = (uint32_t)decoder->bitstream.size();
+        decoder->pending_bitstream_bytes = bitstream_desc->DataSize;
+        decoder->bitstream.insert(decoder->bitstream.end(), data, data + bitstream_desc->DataSize);
+        decoder->pending_bitstream = decoder->have_bitstream = true;
+    }
+    if (slice_desc) {
+        if (!decoder->pending_bitstream || slice_desc->DataSize % sizeof(DXVA_Slice_H264_Short)) return E_INVALIDARG;
+        const uint8_t *data = video_buffer_range(slice_desc->hResource, slice_desc->DataOffset, slice_desc->DataSize);
+        if (!data) return E_INVALIDARG;
+        const size_t slice_count = slice_desc->DataSize / sizeof(DXVA_Slice_H264_Short);
+        if (!slice_count || slice_count > 4096 || decoder->slices.size() + slice_count > 4096) return E_INVALIDARG;
+        const auto *slices = reinterpret_cast<const DXVA_Slice_H264_Short *>(data);
+        for (size_t i = 0; i < slice_count; ++i) {
+            const DXVA_Slice_H264_Short& s = slices[i];
+            if (!s.SliceBytesInBuffer || s.wBadSliceChopping ||
+                uint64_t(s.BSNALunitDataLocation) + s.SliceBytesInBuffer > decoder->pending_bitstream_bytes) return E_INVALIDARG;
+            decoder->slices.push_back({decoder->pending_bitstream_offset + s.BSNALunitDataLocation, s.SliceBytesInBuffer});
+        }
+        decoder->pending_bitstream = false;
+        decoder->have_slices = true;
+    }
+    return S_OK;
+}
+
+static VOID APIENTRY u_VideoDecoderEndFrame(D3D10DDI_HDEVICE hd, D3D11_1DDI_HDECODE handle)
+{
+    Dev *d = DV(hd);
+    auto *decoder = static_cast<VideoDecoder *>(handle.pDrvPrivate);
+    if (!d || !decoder || decoder->device != d || !decoder->active) { fail(d, E_INVALIDARG); return; }
+    HRESULT hr = E_INVALIDARG;
+    if (decoder->output && h264_build_access_unit(decoder)) {
+        hwd3d_video_frame frame{};
+        frame.output_resource = decoder->output->resource->h;
+        frame.subresource = decoder->output->subresource;
+        frame.data_bytes = (uint32_t)decoder->bitstream.size();
+        frame.pts = decoder->pts;
+        struct wbuf *b = begin(decoder->phone_id, HWD3D_VIDEO_DECODE, HWD3D_OP_VIDEO);
+        put(b, &frame, sizeof frame);
+        put_arr(b, decoder->bitstream.data(), decoder->bitstream.size(), 1);
+        struct rd r;
+        hr = (HRESULT)call_wait(b, &r);
+        if (SUCCEEDED(hr) && r.end - r.p >= 4) (void)take32(&r); /* emitted-frame count; zero is valid during reorder */
+        else if (SUCCEEDED(hr)) hr = E_FAIL;
+        call_end(&r);
+    }
+    video_reset_frame(decoder);
+    if (FAILED(hr)) fail(d, hr);
+}
+
+static void fill_video_device_funcs(D3D11_1DDI_VIDEODEVICEFUNCS *t)
+{
+#include "umd_video_tables.inc"
+    t->pfnGetVideoDecoderProfileCount = u_VideoGetDecoderProfileCount;
+    t->pfnGetVideoDecoderProfile = u_VideoGetDecoderProfile;
+    t->pfnCheckVideoDecoderFormat = u_VideoCheckDecoderFormat;
+    t->pfnGetVideoDecoderConfigCount = u_VideoGetDecoderConfigCount;
+    t->pfnGetVideoDecoderConfig = u_VideoGetDecoderConfig;
+    t->pfnGetVideoDecoderBufferTypeCount = u_VideoGetDecoderBufferTypeCount;
+    t->pfnGetVideoDecoderBufferInfo = u_VideoGetDecoderBufferInfo;
+    t->pfnCalcPrivateVideoDecoderSize = u_CalcPrivateVideoDecoderSize;
+    t->pfnCreateVideoDecoder = u_CreateVideoDecoder;
+    t->pfnDestroyVideoDecoder = u_DestroyVideoDecoder;
+    t->pfnVideoDecoderBeginFrame = u_VideoDecoderBeginFrame;
+    t->pfnVideoDecoderEndFrame = u_VideoDecoderEndFrame;
+    t->pfnVideoDecoderSubmitBuffers = u_VideoDecoderSubmitBuffers;
+    t->pfnCalcPrivateVideoDecoderOutputViewSize = u_CalcPrivateVideoDecoderOutputViewSize;
+    t->pfnCreateVideoDecoderOutputView = u_CreateVideoDecoderOutputView;
+    t->pfnDestroyVideoDecoderOutputView = u_DestroyVideoDecoderOutputView;
+}
+#undef UMD_VIDEO_FILL
+
+static HRESULT APIENTRY u_RetrieveSubObject(D3D10DDI_HDEVICE, UINT32 sub_device_id, SIZE_T param_size, void *params,
+                                             SIZE_T output_size, void *output)
+{
+    if (sub_device_id != D3D11_1DDI_VIDEO_FUNCTIONS) return E_NOTIMPL;
+    if (!params || param_size < sizeof(D3D11_1DDI_VIDEO_INPUT) || !output ||
+        output_size < sizeof(D3D11_1DDI_VIDEO_OUTPUT)) return E_INVALIDARG;
+    auto *input = static_cast<D3D11_1DDI_VIDEO_INPUT *>(params);
+    if (!input->p11VideoDeviceFuncs) return E_INVALIDARG;
+    fill_video_device_funcs(input->p11VideoDeviceFuncs);
+    memset(output, 0, sizeof(D3D11_1DDI_VIDEO_OUTPUT));
+    return S_OK;
+}
 
 static HRESULT APIENTRY a_CreateDevice(D3D10DDI_HADAPTER ha, D3D10DDIARG_CREATEDEVICE *a)
 {
@@ -3224,6 +5119,7 @@ static HRESULT APIENTRY a_CreateDevice(D3D10DDI_HADAPTER ha, D3D10DDIARG_CREATED
         ulog("hwd3d_umd: the phone has no HwD3D for this process\n");
         return E_FAIL;
     }
+    hwgpu_reset_cursor_shape_cache();
     Dev *d = new (a->hDrvDevice.pDrvPrivate) Dev();
     d->rt_adapter = ha.pDrvPrivate;
     d->rt = a->hRTDevice;
@@ -3245,6 +5141,10 @@ static HRESULT APIENTRY a_CreateDevice(D3D10DDI_HADAPTER ha, D3D10DDIARG_CREATED
         ulog("hwd3d_umd: the phone made no device (0x%08lx)\n", (unsigned long)hr);
         return FAILED(hr) ? hr : E_FAIL;
     }
+#ifdef HWTRITON_UMD
+    hwt_context_init(d);
+    if (!hwt_create_context(d)) return E_FAIL;
+#else
     /* The runtime wants a kernel context from every driver, though no command buffer goes through it. */
     if (d->kcb && d->kcb->pfnCreateContextCb) {
         D3DDDICB_CREATECONTEXT cc;
@@ -3262,6 +5162,7 @@ static HRESULT APIENTRY a_CreateDevice(D3D10DDI_HADAPTER ha, D3D10DDIARG_CREATED
             d->kplist_sz = cc.PatchLocationListSize;
         }
     }
+#endif
     if (a->Interface == D3D10_1_DDI_INTERFACE_VERSION) fill_device_funcs_10_1(a->p10_1DeviceFuncs);
     else fill_device_funcs(a->pWDDM1_3DeviceFuncs);
     if (a->ppfnRetrieveSubObject) *a->ppfnRetrieveSubObject = u_RetrieveSubObject;

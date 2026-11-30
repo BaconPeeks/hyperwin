@@ -215,15 +215,17 @@ object AvfLaunch {
             val prev = sharedWindow
             sharedWindow = null
             prev?.close()
-            val window = AvfPlan.createWindow(ByteArray(0), width, height, matchHostTopology = machine.cpuCount > 1)
+            val window = AvfPlan.createWindow(ByteArray(0), width, height, cpuCount = machine.cpuCount,
+                aspect = machine.shape(), refreshHz = GameSettings.windowsRefreshHz(ctx))
             sharedWindow = window
             return try {
                 HwGpu.start(ctx, window, width, height)
                 FileShare.start(ctx, window.buffer)
+                BatteryBridge.start(ctx, window.buffer)
                 GuestAudio.start(ctx, window.buffer)
                 UsbBridge.start(ctx, window.usbBuffer)
                 WindowsService.start(ctx)
-                startDebugTap(window, File(dir, "frame.bgra"))
+                if (debugTapEnabled(ctx)) startDebugTap(window, File(dir, "frame.bgra"))
                 startCppcCounter(window, ctx.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0)
                 val report = boot(
                     ctx,
@@ -279,10 +281,11 @@ object AvfLaunch {
         return try {
             HwGpu.start(ctx, window, AvfPlan.FRAME_WIDTH, AvfPlan.FRAME_HEIGHT)
             FileShare.start(ctx, window.buffer)
+            BatteryBridge.start(ctx, window.buffer)
             GuestAudio.start(ctx, window.buffer)
             UsbBridge.start(ctx, window.usbBuffer)
             WindowsService.start(ctx)
-            startDebugTap(window, File(dir, "frame.bgra"))
+            if (debugTapEnabled(ctx)) startDebugTap(window, File(dir, "frame.bgra"))
             startCppcCounter(window, ctx.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0)
             val report = boot(
                 ctx,
@@ -367,6 +370,7 @@ object AvfLaunch {
      * time; equal counters tell Windows the processor runs at its rated speed.
      */
     private fun startCppcCounter(window: AvfPlan.SharedWindow, debug: Boolean) {
+        val logCppc = debug && Log.isLoggable("HyperWinDbg", Log.DEBUG)
         Thread({
             var lastLog = 0L
             var lastDesired = ""
@@ -377,7 +381,7 @@ object AvfLaunch {
                     val now = System.nanoTime() / 1000
                     runCatching {
                         b.putLong(0xB00008, now); b.putLong(0xB00010, now)   // HW_CPPC_REGS +0, +8
-                        if (debug && now - lastLog >= 2_000_000L) {
+                        if (logCppc && now - lastLog >= 2_000_000L) {
                             val sb = StringBuilder()
                             for (i in 0 until diagnosticCpuCount) {
                                 if (i > 0) sb.append(',')
@@ -394,7 +398,7 @@ object AvfLaunch {
                     true
                 }
                 if (ok == null) break
-                Thread.sleep(5)                     // Windows samples them every few tens of ms
+                Thread.sleep(20)                    // Windows samples them every few tens of ms
             }
         }, "hw-cppc").apply { isDaemon = true }.start()
     }
@@ -407,6 +411,7 @@ object AvfLaunch {
             var lastMarks = ""
             var lastWindow = ""
             var lastDiag = ""
+            var lastLive = ""
             while (window.isOpen && sharedWindow === window) {
                 val frame = window.withBuffer { raw ->
                     val b = raw.duplicate().order(ByteOrder.LITTLE_ENDIAN)
@@ -431,6 +436,20 @@ object AvfLaunch {
                         }
                         val diag = "diag " + (0 until 128).joinToString(" ") { Integer.toHexString(b.getInt(0xA00000 + 4 * it)) }
                         if (diag != lastDiag) { lastDiag = diag; Log.i("HyperWinDbg", diag) }
+                        // hwtriton's live block (gpu/guest/triton/hw/hwguard.h, HwLive) at +0x400: counters, queue
+                        // state and, once its magic is set, the device thread and blt stage. Readable while Windows is wedged.
+                        val lb = 0xA00400
+                        val live = StringBuilder("live")
+                        for (i in 0 until 24) live.append(' ').append(b.getLong(lb + 8 * i))
+                        live.append(" | pending ").append(b.getInt(lb + 192)).append(' ').append(b.getInt(lb + 196))
+                        live.append(" | last")
+                        for (i in 0 until 8) live.append(' ').append(Integer.toHexString(b.getInt(lb + 200 + 4 * i)))
+                        live.append(" n=").append(b.getInt(lb + 232))
+                        if (b.getInt(lb + 236) == 0x3245564c) {
+                            live.append(" | x")
+                            for (i in 0 until 21) live.append(' ').append(b.getLong(lb + 240 + 8 * i))
+                        }
+                        if (live.toString() != lastLive) { lastLive = live.toString(); Log.i("HyperWinDbg", lastLive) }
                         if (b.getLong(base) == 0x1111222233334444L && lastCount != 1L) {
                             lastCount = 1L
                             fun h(o: Int) = java.lang.Long.toHexString(b.getLong(base + o))
@@ -458,6 +477,10 @@ object AvfLaunch {
             }
         }, "hw-debug-tap").apply { isDaemon = true }.start()
     }
+
+    private fun debugTapEnabled(ctx: Context): Boolean =
+        (ctx.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
+            Log.isLoggable("HyperWinDbg", Log.DEBUG)
 
     private fun boot(
         ctx: Context,

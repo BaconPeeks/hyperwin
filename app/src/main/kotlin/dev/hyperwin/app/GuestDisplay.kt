@@ -6,6 +6,7 @@ import android.view.SurfaceControl
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import android.util.Log
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -18,19 +19,17 @@ class GuestDisplay(
     private val onLive: () -> Unit,
 ) {
     private val lock = Any()
+    private val parkLock = java.lang.Object()
     private val generation = AtomicLong(0)
     @Volatile private var window: AvfPlan.SharedWindow? = null
     @Volatile private var running = false
     @Volatile private var renderThread: Thread? = null
 
     init {
+        HwGpu.onScanoutHidden = { wakeRender() }
         view.setSurfaceLifecycle(SurfaceView.SURFACE_LIFECYCLE_FOLLOWS_ATTACHMENT)
         view.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
-                // Ask for the panel's fastest rate; the render loop keeps the screen's actual pace.
-                bestMode(view.display)?.let {
-                    runCatching { holder.surface.setFrameRate(it.refreshRate, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT) }
-                }
                 WindowBridge.nativeSetSurface(holder.surface)
                 makeLayer()
                 startIfReady()
@@ -77,14 +76,9 @@ class GuestDisplay(
             .setOpaque(true)
             .setHidden(true)   // the renderer shows it with its first frame
             .build()
-        SurfaceControl.Transaction().setLayer(sc, 2).apply {
-            // Only a layer that gets frames counts toward the screen's rate, and during a game
-            // that is this one: ask for the panel's fastest.
-            bestMode(view.display)?.let {
-                setFrameRate(sc, it.refreshRate, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT, Surface.CHANGE_FRAME_RATE_ALWAYS)
-            }
-        }.apply()
+        SurfaceControl.Transaction().setLayer(sc, 2).apply()
         layer = sc
+        updateFrameRate()
         // A buffer layer the size of the view: a swap chain's frames are scaled to it.
         val d3d = SurfaceControl.Builder()
             .setName("hyperwin-d3d")
@@ -99,23 +93,50 @@ class GuestDisplay(
         gameOver = container("hyperwin-game-over", 4)
         pointer = SurfaceControl.Builder().setName("hyperwin-pointer").setParent(view.surfaceControl)
             .setHidden(true).build().also { SurfaceControl.Transaction().setLayer(it, 5).apply() }
+        HwGpu.onRecreateGameContainers = { recreateGameContainers() }
         HwGpu.setLayer(sc, d3d, gameUnder, gameOver, pointer, view.width, view.height)
     }
 
+    /** Replaces the games containers so any orphaned child layers left by a killed :games process are destroyed. */
+    private fun recreateGameContainers() {
+        val run = {
+            if (layer != null && view.surfaceControl.isValid) {
+                val old = listOfNotNull(gameUnder, gameOver)
+                val newUnder = container("hyperwin-game-under", 1)
+                val newOver = container("hyperwin-game-over", 4)
+                gameUnder = newUnder
+                gameOver = newOver
+                HwGpu.updateGameContainers(newUnder, newOver)
+                if (old.isNotEmpty()) {
+                    SurfaceControl.Transaction().apply { old.forEach { reparent(it, null) } }.apply()
+                    old.forEach { it.release() }
+                }
+            }
+        }
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) run() else view.post(run)
+    }
+
     private fun dropLayer() {
+        wakeRender()
         val sc = layer ?: return
+        HwGpu.onRecreateGameContainers = null
         val others = listOfNotNull(d3dLayer, gameUnder, gameOver, pointer)
         layer = null
         d3dLayer = null
         gameUnder = null
         gameOver = null
         pointer = null
-        HwGpu.setLayer(null, null, null, null, null, 0, 0)
+        HwGpu.clearLayer(sc)
         SurfaceControl.Transaction().reparent(sc, null).apply {
             others.forEach { reparent(it, null) }
         }.apply()
         sc.release()
         others.forEach { it.release() }
+    }
+
+    fun updateFrameRate() {
+        val hz = if (GameSettings.capped(view.context)) 60f else bestMode(view.display)?.refreshRate ?: 0f
+        HwGpu.setFrameRate(hz)
     }
 
     fun vmStarted(sharedWindow: AvfPlan.SharedWindow?) {
@@ -129,6 +150,7 @@ class GuestDisplay(
     }
 
     fun vmStopped() {
+        wakeRender()
         HwGpu.hideLayer()
         val thread: Thread?
         synchronized(lock) {
@@ -163,10 +185,15 @@ class GuestDisplay(
     }
 
     private fun stop() {
+        wakeRender()
         synchronized(lock) {
             generation.incrementAndGet()
             renderThread?.interrupt()
         }
+    }
+
+    fun wakeRender() {
+        synchronized(parkLock) { parkLock.notifyAll() }
     }
 
     private fun startIfReady() {
@@ -191,18 +218,45 @@ class GuestDisplay(
         var passes = 0
         var refreshHz = 60f
         var nextFrame = System.nanoTime()
+        var lastScanoutState: Pair<Boolean, Boolean>? = null
         // Each pass must fit in one refresh: Android hears so, and speeds the CPU up before one is late.
-        val hint = GameSettings.Hint(view.context, 1_000_000_000L / 60)
+        var hint: GameSettings.Hint? = null
         try {
             while (isCurrent(runGeneration, sharedWindow)) {
+                val scanoutVisible = sharedWindow.withBuffer { WindowBridge.nativeScanoutVisible(it) } == true
+                val scanoutActive = HwGpu.running && scanoutVisible
+                if (view.context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+                    val state = HwGpu.running to scanoutVisible
+                    if (state != lastScanoutState) {
+                        Log.i(TAG, "render handoff: gpuRunning=${state.first} scanoutVisible=${state.second}")
+                        lastScanoutState = state
+                    }
+                }
+                if (scanoutActive) {
+                    if (draws < 2) {
+                        draws = 2
+                        onLive()
+                    }
+                    hint?.close()
+                    hint = null
+                    synchronized(parkLock) {
+                        if (isCurrent(runGeneration, sharedWindow)) parkLock.wait(1000L)
+                    }
+                    nextFrame = System.nanoTime()
+                    passes = 0
+                    continue
+                }
+                if (hint == null) hint = GameSettings.Hint(view.context, (1_000_000_000L / refreshHz).toLong())
                 if (passes++ % 120 == 0) {
                     refreshHz = view.display?.refreshRate?.takeIf { it >= 20f } ?: 60f
-                    hint.target((1_000_000_000L / refreshHz).toLong())
-                    hint.powerEfficient(GameSettings.capped(view.context))
+                    hint?.target((1_000_000_000L / refreshHz).toLong())
+                    val capped = GameSettings.capped(view.context)
+                    hint?.powerEfficient(capped)
+                    HwGpu.setBoost(!capped)
                 }
                 val began = System.nanoTime()
                 val presented = sharedWindow.withBuffer { WindowBridge.nativePresent(it) } ?: break
-                hint.report(System.nanoTime() - began)
+                hint?.report(System.nanoTime() - began)
                 if (presented == 1 && ++draws == 2) onLive()
                 // One pass per screen refresh of the phone, less the time the pass took.
                 nextFrame = maxOf(nextFrame + (1_000_000_000L / refreshHz).toLong(), System.nanoTime() + 1_000_000L)
@@ -213,7 +267,7 @@ class GuestDisplay(
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
         } finally {
-            hint.close()
+            hint?.close()
             if (renderThread === Thread.currentThread()) renderThread = null
         }
     }
@@ -222,6 +276,7 @@ class GuestDisplay(
         running && generation.get() == expected && window === sharedWindow
 
     companion object {
+        private const val TAG = "GuestDisplay"
         /** The fastest refresh rate the screen offers at its current resolution. */
         fun bestMode(display: Display?): Display.Mode? {
             val now = display?.mode ?: return null

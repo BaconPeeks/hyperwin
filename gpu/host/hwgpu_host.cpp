@@ -30,8 +30,10 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <string>
 #include <condition_variable>
 #include <mutex>
+#include <pthread.h>
 #include <thread>
 #include <time.h>
 #include <sched.h>
@@ -59,6 +61,8 @@
 #define LOG(...) (fprintf(stderr, "hwgpu: " __VA_ARGS__), fputc('\n', stderr))
 #endif
 
+extern "C" void* hwfsr_scale(void* ahb, uint32_t w, uint32_t h, uint32_t out_w, uint32_t out_h, int* fence);  // fsr_show/
+
 namespace {
 
 constexpr uint32_t kMaxMessage = 64u << 20;
@@ -79,6 +83,7 @@ struct Slot {
     uint32_t generation = 0;  // the connection being served, 0 for none
     bool hwd3d = false;       // libhwd3d.so's thread serves this connection, not serve_one
     bool handed = false;      // the games process serves it (hwgpu_host_handoff): this one leaves it alone
+    std::string program_path;  // full Windows path, set by SGPU_CMD_PROGRAM for OpenGL/Vulkan
     std::set<uint32_t> resources, contexts;
     // Heap ranges a process still had mapped when this renderer started: kept from reuse until
     // that process lets go of its channel.
@@ -161,6 +166,10 @@ std::atomic<bool> g_run{false};
 // and keeps DWM and the screen driver. A Direct3D program it hands to the games process (role 1,
 // HWGPU_ROLE=games), which serves only those, so a game that takes its process down leaves the desktop up.
 int g_role = 0;
+static void set_scanout_visible(bool vis) {
+    if (g_role == 0 && g_window)
+        __atomic_store_n(&hwgpu_hdr(g_window)->scanout_visible, vis ? 1u : 0u, __ATOMIC_RELEASE);
+}
 hwgpu_handoff_cb g_handoff_cb = nullptr;
 hwgpu_hole_cb g_hole_cb = nullptr;
 bool g_remote_hole = false;  // desktop: a windowed game in the games process shows through g_scan.hole
@@ -169,6 +178,10 @@ std::vector<vgpu_resp_capset_info> g_capsets;
 std::map<uint32_t, Backing> g_backing;
 std::map<uint32_t, Mapping> g_maps;
 Slot g_slots[HWGPU_CHANNELS];
+thread_local std::string g_current_program;
+// The program behind each gfxstream context, for the thread gfxstream starts to run that context's Vulkan calls.
+std::mutex g_context_programs_lock;
+std::map<uint32_t, std::string> g_context_programs;
 
 uint64_t now_ns() {
     timespec t;
@@ -241,6 +254,7 @@ struct Frame {
     uint32_t slot = 0, generation = 0, index = 0, seq = 0, width = 0, height = 0;
     uint64_t desk_gen = 0;
     bool vsync = false;
+    int fence = -1;  // the buffer is ready after this sync fence; -1: ready now
 };
 
 std::atomic<bool> g_screen_shown{false};  // DWM's desktop reaches the layer (hwgpu_host_show_buffer)
@@ -261,6 +275,9 @@ struct Scan {
     ASurfaceControl* cursor_layer = nullptr;
     ASurfaceControl* overlay_layer = nullptr;  // a windowed program's frames, over the desktop at its client rect
     bool overlay_visible = false;
+    bool overlay_rate_boosted = false;
+    uint64_t last_overlay_apply_ns = 0;
+    int32_t last_overlay_geom[10] = {};
     int32_t hole[4] = {0, 0, 0, 0};  // the windowed program's visible rect, guest screen pixels: cut out of the desktop
     AHardwareBuffer* cursor_ahb = nullptr;
     AHardwareBuffer* last_desk_ahb = nullptr;
@@ -268,10 +285,12 @@ struct Scan {
     uint32_t last_desk_w = 0, last_desk_h = 0;
     uint32_t cursor_w = 32, cursor_h = 32;
     int32_t cursor_hot_x = 0, cursor_hot_y = 0;
-    uint32_t cursor_last_seq = 0;
+    std::atomic<uint32_t> cursor_last_seq{0};
     bool cursor_visible = false;
     bool cursor_buffer_dirty = true;
     int view_w = 0, view_h = 0;
+    float active_hz = 0.0f;
+    bool rate_boosted = false;
     bool visible = false;
     bool inflight = false;    // without release callbacks: a transaction applied, not yet done
     bool has_queued = false, has_shown = false;
@@ -280,6 +299,11 @@ struct Scan {
     std::deque<Frame> paced;  // vsync frames waiting for that
     uint64_t frames = 0;
 } g_scan;
+
+#ifdef __ANDROID__
+void wake_vsync_looper();
+void note_frame_activity();
+#endif
 
 #ifdef __ANDROID__
 // The games process's own layer under the desktop, the parent of a windowed game's layer, or null.
@@ -300,14 +324,27 @@ void tell_hole_locked() {
 void hide_overlay_locked(int slot) {
     if (slot >= 0 && g_overlay_slot.load(std::memory_order_relaxed) != slot) return;
     g_overlay_slot.store(-1, std::memory_order_release);
-    if (g_scan.overlay_layer && g_scan.overlay_visible) {
+    if (g_scan.overlay_visible) LOG("hole: hide overlay, slot %d", slot);
+    if (g_scan.overlay_layer && (g_scan.overlay_visible || g_scan.overlay_rate_boosted)) {
         ASurfaceTransaction* t = ASurfaceTransaction_create();
-        ASurfaceTransaction_setBuffer(t, g_scan.overlay_layer, nullptr, -1);
-        ASurfaceTransaction_setVisibility(t, g_scan.overlay_layer, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+        if (g_scan.overlay_rate_boosted) {
+            ASurfaceTransaction_setFrameRateWithChangeStrategy(
+                t, g_scan.overlay_layer, 0.0f, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT,
+                ANATIVEWINDOW_CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+        }
+        if (g_scan.overlay_visible) {
+            ASurfaceTransaction_setBuffer(t, g_scan.overlay_layer, nullptr, -1);
+            ASurfaceTransaction_setVisibility(t, g_scan.overlay_layer, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+            if (g_role == 0 && !g_remote_hole && g_scan.layer && g_scan.visible)
+                ASurfaceTransaction_setBufferTransparency(t, g_scan.layer, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+        }
         ASurfaceTransaction_apply(t);
         ASurfaceTransaction_delete(t);
     }
+    g_scan.overlay_rate_boosted = false;
     g_scan.overlay_visible = false;
+    g_scan.last_overlay_apply_ns = 0;
+    memset(g_scan.last_overlay_geom, 0, sizeof g_scan.last_overlay_geom);
     memset(g_scan.hole, 0, sizeof g_scan.hole);
     tell_hole_locked();
 }
@@ -397,7 +434,7 @@ void update_cursor_locked(int slot) {
             ASurfaceTransaction_delete(t);
             g_scan.cursor_visible = false;
         }
-        g_scan.cursor_last_seq = seq;
+        g_scan.cursor_last_seq.store(seq, std::memory_order_release);
         return;
     }
     ensure_cursor_ahb_locked();
@@ -424,7 +461,7 @@ void update_cursor_locked(int slot) {
     }
     ASurfaceTransaction_apply(t);
     ASurfaceTransaction_delete(t);
-    g_scan.cursor_last_seq = seq;
+    g_scan.cursor_last_seq.store(seq, std::memory_order_release);
 }
 #endif
 
@@ -444,6 +481,10 @@ void publish_free(const Frame& f) {
 // The screen let go of a frame's buffer.
 void release_frame(Frame& f) {
     if (!f.ahb) return;
+    if (f.fence >= 0) {  // never shown: the fence was not handed to the compositor
+        close(f.fence);
+        f.fence = -1;
+    }
     publish_free(f);
     if (f.slot == HWGPU_CHANNELS) {
         std::lock_guard<std::mutex> l(g_desk_lock);
@@ -514,15 +555,17 @@ void on_complete(void* context, ASurfaceTransactionStats* stats) {
 
 void apply_locked(Frame f) {
     ASurfaceTransaction* t = ASurfaceTransaction_create();
+    const int fence = f.fence;  // the compositor's from here: it closes it
+    f.fence = -1;
     if (g_set_buffer_with_release) {
-        g_set_buffer_with_release(t, g_scan.layer, static_cast<AHardwareBuffer*>(f.ahb), -1, new Frame(f),
+        g_set_buffer_with_release(t, g_scan.layer, static_cast<AHardwareBuffer*>(f.ahb), fence, new Frame(f),
                                   on_buffer_release);
         if (f.vsync) {
             ASurfaceTransaction_setOnCommit(t, nullptr, on_commit);
             g_scan.committing = true;
         }
     } else {
-        ASurfaceTransaction_setBuffer(t, g_scan.layer, static_cast<AHardwareBuffer*>(f.ahb), -1);
+        ASurfaceTransaction_setBuffer(t, g_scan.layer, static_cast<AHardwareBuffer*>(f.ahb), fence);
         auto* a = new Applied{g_scan.layer, g_scan.has_shown && g_scan.shown.ahb, g_scan.shown};
         ASurfaceControl_acquire(g_scan.layer);
         ASurfaceTransaction_setOnComplete(t, a, on_complete);
@@ -532,6 +575,12 @@ void apply_locked(Frame f) {
     ASurfaceTransaction_setBufferTransparency(t, g_scan.layer, (g_scan.overlay_visible || g_remote_hole) && f.slot == HWGPU_CHANNELS
                                                                    ? ASURFACE_TRANSACTION_TRANSPARENCY_TRANSLUCENT
                                                                    : ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+    if (g_role == 1 && g_scan.active_hz > 0.0f && !g_scan.rate_boosted) {
+        ASurfaceTransaction_setFrameRateWithChangeStrategy(
+            t, g_scan.layer, g_scan.active_hz, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT,
+            ANATIVEWINDOW_CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+        g_scan.rate_boosted = true;
+    }
     ASurfaceTransaction_setPosition(t, g_scan.layer, 0, 0);
     if (g_scan.view_w > 0 && g_scan.view_h > 0 && f.width && f.height)
         ASurfaceTransaction_setScale(t, g_scan.layer, float(g_scan.view_w) / float(f.width),
@@ -543,6 +592,7 @@ void apply_locked(Frame f) {
     if (g_set_buffer_with_release) g_scan.shown.ahb = nullptr;  // the release callback owns it
     g_scan.has_shown = true;
     g_scan.visible = true;
+    set_scanout_visible(true);
     g_scan.frames++;
 }
 #endif
@@ -610,11 +660,22 @@ void scan_hide(int slot) {
         update_cursor_locked(-1);
 #endif
     }
+#ifdef __ANDROID__
+    if (g_role == 1 && g_scan.layer && g_scan.rate_boosted) {
+        ASurfaceTransaction* t = ASurfaceTransaction_create();
+        ASurfaceTransaction_setFrameRateWithChangeStrategy(
+            t, g_scan.layer, 0.0f, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT,
+            ANATIVEWINDOW_CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+        ASurfaceTransaction_apply(t);
+        ASurfaceTransaction_delete(t);
+        g_scan.rate_boosted = false;
+    }
+#endif
     forget_shown_locked();
 #ifdef __ANDROID__
     // If a fullscreen game yielded scanout and we have DWM's latest desktop frame, put the desktop
     // back on the layer at once instead of hiding the layer (which would expose the boot screen).
-    if (slot >= 0 && g_scan.layer && g_scan.last_desk_ahb) {
+    if (g_role == 0 && slot >= 0 && g_scan.layer && g_scan.last_desk_ahb) {
         AHardwareBuffer_acquire(g_scan.last_desk_ahb);
         Frame desk{};
         desk.ahb = g_scan.last_desk_ahb;
@@ -643,6 +704,7 @@ void scan_hide(int slot) {
     }
 #endif
     g_scan.visible = false;
+    set_scanout_visible(false);
 }
 
 void drop_ahb(uint32_t res) {
@@ -707,6 +769,7 @@ void drop_slot(Slot& s) {
     for (auto c : s.contexts) stream_renderer_context_destroy(c);
     s.contexts.clear();
     s.generation = 0;
+    s.program_path.clear();
     if (!s.quarantined.empty()) {
         std::lock_guard<std::mutex> l(g_heap_lock);
         for (auto [off, size] : s.quarantined) heap_put(off, size);
@@ -743,12 +806,13 @@ bool handle(const Link& l, const std::vector<uint8_t>& m) {
     const auto* hdr = as<vgpu_hdr>(m);
     if (!hdr) return false;
     Slot& slot = g_slots[l.slot];
+    g_current_program = slot.program_path;
     const uint32_t ctx = hdr->ctx_id;
     uint32_t resp = VGPU_RESP_OK_NODATA;
 
     // Everything but the capability queries runs in this channel's context.
     const bool query = hdr->type == SGPU_CMD_HELLO || hdr->type == VGPU_CMD_GET_CAPSET_INFO ||
-                       hdr->type == VGPU_CMD_GET_CAPSET;
+                       hdr->type == VGPU_CMD_GET_CAPSET || hdr->type == SGPU_CMD_PROGRAM;
     if (!query && ctx != 0 && ctx != HWGPU_CTX(l.slot)) return reply(l, *hdr, VGPU_RESP_ERR_INVALID_CONTEXT_ID);
     // Every request that names a resource puts its id right after the header.
     if (!query && hdr->type != VGPU_CMD_CTX_CREATE && hdr->type != VGPU_CMD_CTX_DESTROY &&
@@ -759,12 +823,26 @@ bool handle(const Link& l, const std::vector<uint8_t>& m) {
                         : sizeof(vgpu_hdr);
         if (m.size() < at + 4) return reply(l, *hdr, VGPU_RESP_ERR_INVALID_PARAMETER);
         memcpy(&res, m.data() + at, 4);
-        if (!own_res(l, res) && !(hdr->type == SGPU_CMD_SCANOUT && res == 0))  // 0: hide
+        if (!own_res(l, res) && !((hdr->type == SGPU_CMD_SCANOUT || hdr->type == SGPU_CMD_SCANOUT_WINDOW) && res == 0))  // 0: hide
             return reply(l, *hdr, VGPU_RESP_ERR_INVALID_RESOURCE_ID);
     }
 
     if (g_trace) LOG("channel %u: request 0x%x ctx %u, %zu bytes", l.slot, hdr->type, hdr->ctx_id, m.size());
     switch (hdr->type) {
+    case SGPU_CMD_PROGRAM: {
+        const auto* p = as<sgpu_program>(m);
+        if (!p || ctx != 0 || p->padding || !p->path_bytes || p->path_bytes > 4096 ||
+            m.size() != sizeof(*p) + size_t(p->path_bytes))
+            return reply(l, *hdr, VGPU_RESP_ERR_INVALID_PARAMETER);
+        const char* path = reinterpret_cast<const char*>(m.data() + sizeof(*p));
+        for (uint32_t i = 0; i < p->path_bytes; i++) {
+            const unsigned char ch = static_cast<unsigned char>(path[i]);
+            if (ch < 0x20 || ch == 0x7f) return reply(l, *hdr, VGPU_RESP_ERR_INVALID_PARAMETER);
+        }
+        slot.program_path.assign(path, p->path_bytes);
+        g_current_program = slot.program_path;
+        break;
+    }
     case SGPU_CMD_HELLO: {
         sgpu_hello_resp r{};
         r.hdr.type = SGPU_RESP_OK_HELLO;
@@ -797,8 +875,11 @@ bool handle(const Link& l, const std::vector<uint8_t>& m) {
         uint32_t nlen = c->nlen < sizeof(c->debug_name) ? c->nlen : sizeof(c->debug_name);
         if (stream_renderer_context_create(ctx, nlen, c->debug_name, c->context_init))
             resp = VGPU_RESP_ERR_UNSPEC;
-        else
+        else {
             slot.contexts.insert(ctx);
+            std::lock_guard<std::mutex> g(g_context_programs_lock);
+            g_context_programs[ctx] = slot.program_path;
+        }
         break;
     }
     case VGPU_CMD_CTX_DESTROY:
@@ -1090,10 +1171,17 @@ bool handle(const Link& l, const std::vector<uint8_t>& m) {
         if (!g_scanout_ok) return reply(l, *hdr, VGPU_RESP_ERR_UNSPEC);
         if (!p->resource_id) {
             __atomic_store_n(&hwgpu_chan_ctl(l.chan)->scanout_active, 0u, __ATOMIC_RELEASE);
+#ifdef __ANDROID__
+            {
+                std::lock_guard<std::mutex> sl(g_scan.lock);
+                hide_overlay_locked(int(l.slot));
+            }
+#endif
             scan_hide(int(l.slot));
             break;
         }
 #ifdef __ANDROID__
+        if (g_role == 0) note_frame_activity();
         auto it = g_ahb.find(p->resource_id);
         if (it == g_ahb.end()) {
             void* ahb = stream_renderer_resource_get_ahb(p->resource_id);
@@ -1112,6 +1200,38 @@ bool handle(const Link& l, const std::vector<uint8_t>& m) {
             std::lock_guard<std::mutex> sl(g_scan.lock);
             update_cursor_locked(int(l.slot));
         }
+#endif
+        break;
+    }
+    case SGPU_CMD_SCANOUT_WINDOW: {
+        const auto* p = as<sgpu_scanout_window>(m);
+        if (!p || p->index >= HWGPU_SCANOUT_BUFFERS) return reply(l, *hdr, VGPU_RESP_ERR_INVALID_PARAMETER);
+        if (!g_scanout_ok) return reply(l, *hdr, VGPU_RESP_ERR_UNSPEC);
+        if (!p->resource_id) {
+            __atomic_store_n(&hwgpu_chan_ctl(l.chan)->scanout_active, 0u, __ATOMIC_RELEASE);
+#ifdef __ANDROID__
+            {
+                std::lock_guard<std::mutex> sl(g_scan.lock);
+                hide_overlay_locked(int(l.slot));
+            }
+#endif
+            scan_hide(int(l.slot));
+            break;
+        }
+#ifdef __ANDROID__
+        auto it = g_ahb.find(p->resource_id);
+        if (it == g_ahb.end()) {
+            void* ahb = stream_renderer_resource_get_ahb(p->resource_id);
+            if (!ahb) return reply(l, *hdr, VGPU_RESP_ERR_INVALID_RESOURCE_ID);
+            it = g_ahb.emplace(p->resource_id, ahb).first;
+        }
+        auto* ahb = static_cast<AHardwareBuffer*>(it->second);
+        AHardwareBuffer_Desc d{};
+        AHardwareBuffer_describe(ahb, &d);
+        const int vsync = ((p->flags & SGPU_SCANOUT_VSYNC) || hwgpu_host_vsync()) ? 1 : 0;
+        hwgpu_host_show_window_buffer(l.slot, ahb, d.width, d.height, p->x, p->y, p->cw, p->ch, p->crop, vsync);
+        // Mark this swapchain index released so the guest's ring can reuse it after the next frame.
+        __atomic_store_n(&hwgpu_chan_ctl(l.chan)->scanout_free[p->index], p->seq, __ATOMIC_RELEASE);
 #endif
         break;
     }
@@ -1170,6 +1290,30 @@ bool start_hwd3d(uint32_t i, uint32_t gen, const uint8_t* first, size_t len) {
     return true;
 }
 
+// Other renderers, each in its own library loaded on the first channel that speaks it: GPU PhysX's decoder
+// (physx/) and Gladio's OpenGL server (host/gladio/, packaged by the app).
+constexpr uint32_t kHwPhysxMagic = 0x58594850u;  // "PHYX", physx/wire/hwphysx_wire.h
+constexpr uint32_t kGladioMagic = 0x4F444C47u;   // "GLDO", gpu/host/gladio/glclient.h
+hwd3d_serve_fn load_serve(const char* lib_name, const char* symbol) {
+    void* lib = dlopen(lib_name, RTLD_NOW | RTLD_LOCAL);
+    auto fn = lib ? reinterpret_cast<hwd3d_serve_fn>(dlsym(lib, symbol)) : nullptr;
+    if (!fn) LOG("no %s: %s", lib_name, dlerror());
+    return fn;
+}
+bool start_plugin(hwd3d_serve_fn serve, uint32_t i, uint32_t gen, const uint8_t* first, size_t len) {
+    if (!serve) return false;
+    std::vector<uint8_t> head(first, first + len);
+    g_hwd3d_threads++;
+    std::thread([serve, i, gen, head = std::move(head)] {
+        void* chan = chan_base(i);
+        serve(chan, i, gen, head.data(), head.size());
+        hwgpu_ctl* c = hwgpu_chan_ctl(chan);
+        if (hwgpu_alive(c, gen)) __atomic_store_n(&c->host_state, HWGPU_HOST_IDLE, __ATOMIC_RELEASE);
+        g_hwd3d_threads--;
+    }).detach();
+    return true;
+}
+
 // Serves one request on a channel when one has started arriving. Returns true when it did.
 bool serve_one(uint32_t i) {
     void* chan = chan_base(i);
@@ -1216,6 +1360,14 @@ bool serve_one(uint32_t i) {
         // Not sgpu: an HwD3D program (include/hw_d3d.h). Its channel gets a thread of its own.
         ok = start_hwd3d(i, gen, prefix, sizeof(prefix));
         if (ok) s.hwd3d = true;
+    } else if (ok && word1 == kHwPhysxMagic) {
+        static const hwd3d_serve_fn physx = load_serve("libhwphysx.so", "hwphysx_serve");
+        ok = start_plugin(physx, i, gen, prefix, sizeof(prefix));
+        if (ok) s.hwd3d = true;  // its own thread serves it, as an HwD3D channel's does
+    } else if (ok && word1 == kGladioMagic) {
+        static const hwd3d_serve_fn gladio = load_serve("libgladio.so", "gladio_serve");
+        ok = start_plugin(gladio, i, gen, prefix, sizeof(prefix));
+        if (ok) s.hwd3d = true;
     } else if (ok) {
         memcpy(&len, prefix, sizeof(len));
         ok = len >= sizeof(vgpu_hdr) && len <= kMaxMessage;
@@ -1238,6 +1390,7 @@ bool serve_one(uint32_t i) {
 }
 
 void serve_loop() {
+    pthread_setname_np(pthread_self(), "hwgpu-serve");
     hwgpu_ring_hdr* h = hwgpu_hdr(g_window);
     uint32_t misses = 0;
     // Requests come in bursts while a program draws, each one waiting on the last answer. For
@@ -1245,6 +1398,7 @@ void serve_loop() {
     // after that it sleeps with growing pauses, so a phone's cores are not kept busy (and hot) for
     // nothing. Sleeps are as asked, not rounded up by timer slack.
     prctl(PR_SET_TIMERSLACK, 1);
+    bool tight_slack = true;
     uint64_t last = 0;
     while (g_run.load(std::memory_order_relaxed)) {
         __atomic_add_fetch(&h->host_tick, 1, __ATOMIC_RELAXED);
@@ -1259,54 +1413,164 @@ void serve_loop() {
             if (__atomic_load_n(&c->guest_state, __ATOMIC_ACQUIRE) != HWGPU_CONNECTED ||
                 !__atomic_load_n(&c->scanout_active, __ATOMIC_ACQUIRE)) {
                 scan_hide(gs);
-            } else if (__atomic_load_n(&c->cursor_seq, __ATOMIC_ACQUIRE) != g_scan.cursor_last_seq) {
+            } else if (__atomic_load_n(&c->cursor_seq, __ATOMIC_ACQUIRE) != g_scan.cursor_last_seq.load(std::memory_order_acquire)) {
 #ifdef __ANDROID__
                 std::lock_guard<std::mutex> sl(g_scan.lock);
                 update_cursor_locked(gs);
 #endif
             }
         }
+        if (g_role == 0 && __atomic_load_n(
+                &reinterpret_cast<const hwgpu_vsync*>(g_window + HWGPU_VSYNC_OFF)->calibrate, __ATOMIC_ACQUIRE))
+            wake_vsync_looper();
         if (busy) {
+            if (!tight_slack) {
+                prctl(PR_SET_TIMERSLACK, 1);
+                tight_slack = true;
+            }
             misses = 0;
             last = now_ns();
         } else if (open && now_ns() - last < 200000ull) {
             sched_yield();
         } else if (open) {
+            if (misses >= 250 && tight_slack) {
+                prctl(PR_SET_TIMERSLACK, 1000000);
+                tight_slack = false;
+            }
             hwgpu_backoff(&misses);
         } else {
-            hwgpu_pause(2000);  // nobody has the GPU open
+            if (tight_slack) {
+                prctl(PR_SET_TIMERSLACK, 1000000);
+                tight_slack = false;
+            }
+            hwgpu_pause(8000);  // nobody has the GPU open
         }
     }
 }
 
 }  // namespace
 
+extern "C" const char* hwgpu_host_current_program(void) {
+    return g_current_program.c_str();
+}
+
+// Called by gfxstream (gfxstream.patch) on a context's render thread before it creates any Vulkan device.
+extern "C" __attribute__((visibility("default"))) void hwgpu_host_adopt_context(uint32_t ctx) {
+    std::lock_guard<std::mutex> g(g_context_programs_lock);
+    auto it = g_context_programs.find(ctx);
+    g_current_program = it == g_context_programs.end() ? std::string() : it->second;
+}
+
+extern "C" void hwgpu_host_set_current_program(const char* path) {
+    g_current_program = path ? path : "";
+}
+
 extern "C" void gfxstream_set_host_memory_allocator(void* (*alloc)(size_t, size_t), int (*release)(void*));
 
-// The first Vulkan device's name, asked of the phone's own driver, for the adapter's name in Windows.
-void gpu_name(char* out, size_t size) {
+// The GPU this renderer draws with, asked of the same Vulkan it loads (the driver wrapper named by
+// ANDROID_EMU_VK_LOADER_PATH, so the driver chosen in the app; else the phone's own): its name for the ring
+// header, and for hw_header's gpu_* block (include/hw_abi.h), which Windows shows as the adapter's chip.
+// Only the games renderer writes the block (hh): one writer, and its driver is the one games get.
+void gpu_info(char* out, size_t size, hw_header* hh, bool games);
+namespace {
+const char* vendor_name(uint32_t id) {
+    switch (id) {
+    case 0x13B5: return "ARM";
+    case 0x5143: return "Qualcomm";
+    case 0x1010: return "Imagination Technologies";
+    case 0x144D: return "Samsung";
+    case 0x19E5: return "Huawei";
+    case 0x10DE: return "NVIDIA";
+    case 0x1002: return "AMD";
+    case 0x8086: return "Intel";
+    case 0x14E4: return "Broadcom";
+    case 0x10005: return "Mesa";
+    default: return "";
+    }
+}
+}  // namespace
+
+void gpu_info(char* out, size_t size, hw_header* hh, bool games) {
     snprintf(out, size, "Phone GPU");
 #ifdef __ANDROID__
-    void* lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+    void* lib = nullptr;
+    if (const char* wrapper = getenv("ANDROID_EMU_VK_LOADER_PATH")) lib = dlopen(wrapper, RTLD_NOW | RTLD_LOCAL);
+    if (!lib) lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
     if (!lib) return;
-    auto create = reinterpret_cast<PFN_vkCreateInstance>(dlsym(lib, "vkCreateInstance"));
+    // The wrappers are ICDs: vk_icdGetInstanceProcAddr only, as DXVK takes them (hwd3d/dxvk-android.patch).
     auto get = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(lib, "vkGetInstanceProcAddr"));
-    if (!create || !get) return;
-    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "hwgpu", 1, "hwgpu", 1, VK_API_VERSION_1_0};
+    if (!get) get = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(lib, "vk_icdGetInstanceProcAddr"));
+    auto create = reinterpret_cast<PFN_vkCreateInstance>(dlsym(lib, "vkCreateInstance"));
+    if (!create && get) create = reinterpret_cast<PFN_vkCreateInstance>(get(nullptr, "vkCreateInstance"));
+    if (!create || !get) {
+        if (hh) LOG("GPU for Windows: no Vulkan entry in %s", getenv("ANDROID_EMU_VK_LOADER_PATH") ?: "libvulkan.so");
+        return;
+    }
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "hwgpu", 1, "hwgpu", 1, VK_API_VERSION_1_1};
     VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &app};
     VkInstance inst = nullptr;
-    if (create(&ci, nullptr, &inst) != VK_SUCCESS || !inst) return;
+    VkResult vr = create(&ci, nullptr, &inst);
+    if (vr != VK_SUCCESS || !inst) {
+        if (hh) LOG("GPU for Windows: vkCreateInstance %d", int(vr));
+        return;
+    }
     auto enumerate = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(get(inst, "vkEnumeratePhysicalDevices"));
     auto props = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(get(inst, "vkGetPhysicalDeviceProperties"));
+    auto props2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(get(inst, "vkGetPhysicalDeviceProperties2"));
+    auto mem = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(get(inst, "vkGetPhysicalDeviceMemoryProperties"));
     auto destroy = reinterpret_cast<PFN_vkDestroyInstance>(get(inst, "vkDestroyInstance"));
     uint32_t n = 1;
     VkPhysicalDevice dev = nullptr;
-    if (enumerate && props && enumerate(inst, &n, &dev) >= 0 && n >= 1 && dev) {
+    VkResult er = enumerate ? enumerate(inst, &n, &dev) : VK_ERROR_INITIALIZATION_FAILED;
+    if (hh && (er < 0 || !n || !dev || !props)) LOG("GPU for Windows: no device (%d, %u)", int(er), n);
+    if (props && er >= 0 && n >= 1 && dev) {
         VkPhysicalDeviceProperties p{};
         props(dev, &p);
         snprintf(out, size, "%s", p.deviceName);
+        VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        if (props2 && p.apiVersion >= VK_API_VERSION_1_2) {
+            VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drv};
+            props2(dev, &p2);
+        }
+        // The memory Windows is told the GPU may use. The phone has no memory of the GPU's own: its device-local
+        // heap is the phone's RAM, shared with Android, the Windows machine and every app. A quarter of the
+        // phone's RAM, never more than that heap, in whole 256 MiB: on a 12 GB phone about 2.75 GiB. Larger
+        // invites Android's low-memory killer on the games renderer; smaller makes games pick lower textures.
+        uint64_t heap = 0;
+        if (mem) {
+            VkPhysicalDeviceMemoryProperties mp{};
+            mem(dev, &mp);
+            for (uint32_t i = 0; i < mp.memoryHeapCount; i++)
+                if (mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) heap = std::max<uint64_t>(heap, mp.memoryHeaps[i].size);
+        }
+        uint64_t ram = uint64_t(sysconf(_SC_PHYS_PAGES)) * uint64_t(sysconf(_SC_PAGESIZE));
+        uint64_t budget = ram / 4;
+        if (heap && heap < budget) budget = heap;
+        budget &= ~((uint64_t(256) << 20) - 1);
+        if (hh && games) {
+            __atomic_store_n(&hh->gpu_magic, 0u, __ATOMIC_RELEASE);
+            hh->gpu_vendor_id = p.vendorID;
+            hh->gpu_device_id = p.deviceID;
+            hh->gpu_driver_version = p.driverVersion;
+            hh->gpu_api_version = p.apiVersion;
+            hh->gpu_memory_bytes = budget;
+            snprintf(hh->gpu_name, sizeof hh->gpu_name, "%s", p.deviceName);
+            snprintf(hh->gpu_maker, sizeof hh->gpu_maker, "%s", vendor_name(p.vendorID));
+            if (drv.driverName[0])
+                snprintf(hh->gpu_driver, sizeof hh->gpu_driver, "%s %s", drv.driverName, drv.driverInfo);
+            else
+                snprintf(hh->gpu_driver, sizeof hh->gpu_driver, "driver 0x%08x", p.driverVersion);
+            hh->gpu_seq++;
+            __atomic_store_n(&hh->gpu_magic, HW_GPU_MAGIC, __ATOMIC_RELEASE);
+            LOG("GPU for Windows: %s (%s), vendor 0x%x device 0x%x, %s, memory %llu MiB (heap %llu MiB, RAM %llu MiB)",
+                hh->gpu_name, hh->gpu_maker, p.vendorID, p.deviceID, hh->gpu_driver, (unsigned long long)(budget >> 20),
+                (unsigned long long)(heap >> 20), (unsigned long long)(ram >> 20));
+        }
     }
     if (destroy) destroy(inst, nullptr);
+#else
+    (void)hh;
+    (void)games;
 #endif
 }
 
@@ -1317,6 +1581,7 @@ std::mutex g_pointer_lock;
 ASurfaceControl* g_pointer_layer = nullptr;  // the app's layer over the desktop and every game
 AHardwareBuffer* g_pointer_ahb = nullptr;
 std::thread g_pointer_thread;
+std::thread g_games_watch_thread;
 uint32_t g_pointer_seq = 0, g_pointer_shape = 0;
 bool g_pointer_shown = false, g_pointer_fresh = true;
 
@@ -1379,11 +1644,15 @@ void pointer_apply_locked(const hwgpu_pointer* p) {
 
 // Follows the driver's pointer block: every 2 ms while it moves, slower when it rests.
 void pointer_loop() {
+    pthread_setname_np(pthread_self(), "hwgpu-pointer");
     auto* p = reinterpret_cast<const hwgpu_pointer*>(g_window + HWGPU_POINTER_OFF);
     uint32_t idle = 0;
     while (g_run.load(std::memory_order_relaxed)) {
         uint32_t seq = __atomic_load_n(&p->seq, __ATOMIC_ACQUIRE);
         if (__atomic_load_n(&p->magic, __ATOMIC_ACQUIRE) == HWGPU_POINTER_MAGIC && seq != g_pointer_seq) {
+            // Desktop input should raise the scanout rate while it is being used. DWM can also
+            // submit idle desktop buffers, so those buffers must not keep the high-rate vote alive.
+            note_frame_activity();
             std::lock_guard<std::mutex> l(g_pointer_lock);
             g_pointer_seq = seq;
             uint32_t shape = __atomic_load_n(&p->shape_seq, __ATOMIC_ACQUIRE);
@@ -1393,10 +1662,41 @@ void pointer_loop() {
             }
             pointer_apply_locked(p);
             idle = 0;
-        } else if (idle < 500) {
+        } else if (idle < 1000) {
             idle++;
         }
-        usleep(idle < 500 ? 2000 : 8000);
+        usleep(idle < 500 ? 2000 : idle < 1000 ? 8000 : 20000);
+    }
+}
+
+// In the games process (g_role == 1), serve_loop does not run. Poll the active game/overlay slot's
+// cursor_seq and scanout_active so cursor motion stays smooth between frames and focus loss hides layers.
+void games_watch_loop() {
+    pthread_setname_np(pthread_self(), "hwgpu-cursor");
+    while (g_run.load(std::memory_order_relaxed)) {
+        int gs = g_game_scanout_slot.load(std::memory_order_acquire);
+        int os = g_overlay_slot.load(std::memory_order_acquire);
+        int slot = gs >= 0 ? gs : os;
+        if (slot >= 0 && slot < int(HWGPU_CHANNELS) && g_window) {
+            hwgpu_ctl* c = hwgpu_chan_ctl(chan_base(uint32_t(slot)));
+            if (__atomic_load_n(&c->guest_state, __ATOMIC_ACQUIRE) != HWGPU_CONNECTED ||
+                !__atomic_load_n(&c->scanout_active, __ATOMIC_ACQUIRE)) {
+                if (gs == slot) {
+                    scan_hide(slot);
+                } else {
+                    std::lock_guard<std::mutex> sl(g_scan.lock);
+                    hide_overlay_locked(slot);
+                    update_cursor_locked(-1);
+                }
+            } else if (__atomic_load_n(&c->cursor_seq, __ATOMIC_ACQUIRE) !=
+                       g_scan.cursor_last_seq.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> sl(g_scan.lock);
+                update_cursor_locked(slot);
+            }
+            usleep(4000);
+        } else {
+            usleep(16000);
+        }
     }
 }
 }  // namespace
@@ -1406,6 +1706,10 @@ void pointer_loop() {
 // ---- the phone's refreshes, for Windows (hwgpu_ring.h, struct hwgpu_vsync) ----
 namespace {
 std::thread g_vsync_thread;
+std::mutex g_vsync_lock;
+ALooper* g_vsync_looper = nullptr;
+std::atomic<bool> g_vsync_armed{false};
+std::atomic<uint64_t> g_last_frame_ns{0};
 
 inline uint64_t counter() {
     uint64_t v;
@@ -1433,6 +1737,78 @@ uint64_t ns_to_ticks(int64_t ns, uint64_t freq) {
     return c - uint64_t(__int128(now - ns) * freq / 1000000000ll);
 }
 
+void wake_vsync_looper() {
+    std::lock_guard<std::mutex> l(g_vsync_lock);
+    if (g_vsync_looper) ALooper_wake(g_vsync_looper);
+}
+
+void note_frame_activity() {
+    g_last_frame_ns.store(now_ns(), std::memory_order_release);
+    if (!g_vsync_armed.load(std::memory_order_acquire)) wake_vsync_looper();
+}
+
+void note_desktop_frame_activity() {
+    if (g_role != 0) return;
+    static std::mutex lock;
+    static uint64_t window_start = 0;
+    static uint32_t count = 0;
+    const uint64_t now = now_ns();
+    bool active;
+    {
+        std::lock_guard<std::mutex> l(lock);
+        if (!window_start || now - window_start > 250000000ull) {
+            window_start = now;
+            count = 1;
+        } else if (count < 3) {
+            ++count;
+        }
+        active = count >= 3;
+    }
+    if (active) note_frame_activity();
+}
+
+bool vsync_should_run(const hwgpu_vsync* v) {
+    if (__atomic_load_n(&v->count, __ATOMIC_ACQUIRE) < 30) return true;
+    if (g_game_scanout_slot.load(std::memory_order_relaxed) >= 0 ||
+        g_overlay_slot.load(std::memory_order_relaxed) >= 0 ||
+        __atomic_load_n(&v->calibrate, __ATOMIC_ACQUIRE) != 0)
+        return true;
+    for (uint32_t i = 0; i < HWGPU_CHANNELS; ++i) {
+        const hwgpu_ctl* c = hwgpu_chan_ctl(chan_base(i));
+        if (__atomic_load_n(&c->guest_state, __ATOMIC_ACQUIRE) == HWGPU_CONNECTED &&
+            __atomic_load_n(&c->scanout_active, __ATOMIC_ACQUIRE) != 0)
+            return true;
+    }
+    const uint64_t last_frame = g_last_frame_ns.load(std::memory_order_relaxed);
+    if (last_frame && now_ns() - last_frame < 1000000000ull) return true;
+    std::lock_guard<std::mutex> l(g_scan.lock);
+    return g_remote_hole;
+}
+
+void relax_scanout_frame_rate() {
+    std::lock_guard<std::mutex> l(g_scan.lock);
+    if (g_role != 0 || !g_scan.layer || !g_scan.rate_boosted) return;
+    ASurfaceTransaction* t = ASurfaceTransaction_create();
+    ASurfaceTransaction_setFrameRateWithChangeStrategy(
+        t, g_scan.layer, 0.0f, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT,
+        ANATIVEWINDOW_CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+    ASurfaceTransaction_apply(t);
+    ASurfaceTransaction_delete(t);
+    g_scan.rate_boosted = false;
+}
+
+void boost_scanout_frame_rate() {
+    std::lock_guard<std::mutex> l(g_scan.lock);
+    if (g_role != 0 || !g_scan.layer || g_scan.active_hz <= 0.0f || g_scan.rate_boosted) return;
+    ASurfaceTransaction* t = ASurfaceTransaction_create();
+    ASurfaceTransaction_setFrameRateWithChangeStrategy(
+        t, g_scan.layer, g_scan.active_hz, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT,
+        ANATIVEWINDOW_CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+    ASurfaceTransaction_apply(t);
+    ASurfaceTransaction_delete(t);
+    g_scan.rate_boosted = true;
+}
+
 void on_vsync(const AChoreographerFrameCallbackData* d, void* arg) {
     auto* st = static_cast<VsyncState*>(arg);
     hwgpu_vsync* v = st->v;
@@ -1456,31 +1832,58 @@ void on_vsync(const AChoreographerFrameCallbackData* d, void* arg) {
     if (present) v->next_present = ns_to_ticks(present, st->freq);
     if (deadline) v->next_deadline = ns_to_ticks(deadline, st->freq);
     __atomic_add_fetch(&v->seq, 1, __ATOMIC_ACQ_REL);  // even: stable
-    if (g_run.load(std::memory_order_relaxed)) AChoreographer_postVsyncCallback(AChoreographer_getInstance(), on_vsync, arg);
+    if (g_run.load(std::memory_order_relaxed) && vsync_should_run(v)) {
+        AChoreographer_postVsyncCallback(AChoreographer_getInstance(), on_vsync, arg);
+    } else {
+        g_vsync_armed.store(false, std::memory_order_release);
+        relax_scanout_frame_rate();
+        // Cover activity arriving just as this callback dropped the armed flag.
+        if (g_run.load(std::memory_order_relaxed) && vsync_should_run(v)) wake_vsync_looper();
+    }
 }
 
-// Answers Windows' clock questions: polls every 2 ms, and without sleeping for a second once asked.
+// Answers Windows' clock questions and runs choreographer callbacks only around startup/activity.
 void vsync_loop() {
-    ALooper_prepare(0);
+    pthread_setname_np(pthread_self(), "hwgpu-vsync");
+    ALooper* looper = ALooper_prepare(0);
+    {
+        std::lock_guard<std::mutex> l(g_vsync_lock);
+        g_vsync_looper = looper;
+    }
     VsyncState st{reinterpret_cast<hwgpu_vsync*>(g_window + HWGPU_VSYNC_OFF), counter_freq()};
     hwgpu_vsync* v = st.v;
     v->freq = uint32_t(st.freq);
     v->magic = HWGPU_VSYNC_MAGIC;
-    AChoreographer_postVsyncCallback(AChoreographer_getInstance(), on_vsync, &st);
+    g_vsync_armed.store(false, std::memory_order_release);
     while (g_run.load(std::memory_order_relaxed)) {
-        ALooper_pollOnce(2, nullptr, nullptr, nullptr);
+        bool should_run = vsync_should_run(v);
+        if (!g_vsync_armed.load(std::memory_order_acquire) && should_run) {
+            boost_scanout_frame_rate();
+            g_vsync_armed.store(true, std::memory_order_release);
+            AChoreographer_postVsyncCallback(AChoreographer_getInstance(), on_vsync, &st);
+        } else if (!g_vsync_armed.load(std::memory_order_acquire) && !should_run) {
+            relax_scanout_frame_rate();
+        }
+        ALooper_pollOnce(1000, nullptr, nullptr, nullptr);
         if (!__atomic_load_n(&v->calibrate, __ATOMIC_ACQUIRE)) continue;
         uint64_t until = counter() + st.freq;
-        while (counter() < until && g_run.load(std::memory_order_relaxed)) {
+        while (counter() < until && g_run.load(std::memory_order_relaxed) &&
+               __atomic_load_n(&v->calibrate, __ATOMIC_ACQUIRE) != 0) {
             uint32_t ask = __atomic_load_n(&v->ask, __ATOMIC_ACQUIRE);
             if (ask == __atomic_load_n(&v->answer, __ATOMIC_RELAXED)) continue;
             v->host_t = counter();
             __atomic_store_n(&v->answer, ask, __ATOMIC_RELEASE);
         }
-        __atomic_store_n(&v->calibrate, 0u, __ATOMIC_RELEASE);
+        if (counter() >= until) __atomic_store_n(&v->calibrate, 0u, __ATOMIC_RELEASE);
     }
     // The callback may still be queued: it sees g_run off and stops; the state outlives the looper.
     ALooper_pollOnce(50, nullptr, nullptr, nullptr);
+    g_vsync_armed.store(false, std::memory_order_release);
+    relax_scanout_frame_rate();
+    {
+        std::lock_guard<std::mutex> l(g_vsync_lock);
+        g_vsync_looper = nullptr;
+    }
 }
 }  // namespace
 #endif
@@ -1505,6 +1908,14 @@ int hwgpu_host_start(void* window, size_t window_bytes, void* heap, size_t heap_
     g_trace = getenv("HWGPU_TRACE") != nullptr;
     const char* role = getenv("HWGPU_ROLE");
     g_role = role && !strcmp(role, "games") ? 1 : 0;
+#ifdef __ANDROID__
+    g_vsync_armed.store(false, std::memory_order_release);
+    g_last_frame_ns.store(0, std::memory_order_release);
+#endif
+    // A renderer can die inside stream_renderer_init before it reaches the normal ring setup below.
+    // Clear the shared handoff flag first, so GuestDisplay does not park on a dead renderer's state.
+    if (g_role == 0)
+        __atomic_store_n(&hwgpu_hdr(window)->scanout_visible, 0u, __ATOMIC_RELEASE);
     if (heap && heap_bytes && !g_heap) {
         g_heap = static_cast<uint8_t*>(heap);
         g_heap_size = heap_bytes & ~(kHeapPage - 1);
@@ -1535,6 +1946,11 @@ int hwgpu_host_start(void* window, size_t window_bytes, void* heap, size_t heap_
             dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setBufferWithRelease"));
 #endif
         g_run = true;
+#ifdef __ANDROID__
+        g_games_watch_thread = std::thread(games_watch_loop);
+#endif
+        char name[64];
+        gpu_info(name, sizeof name, reinterpret_cast<hw_header*>(g_window), true);
         LOG("games process ready");
         return 0;
     }
@@ -1552,7 +1968,11 @@ int hwgpu_host_start(void* window, size_t window_bytes, void* heap, size_t heap_
             {STREAM_RENDERER_PARAM_WIN0_HEIGHT, height},
             // Host-visible memory from the shared heap (heap_alloc), imported with VK_EXT_external_memory_host.
             {STREAM_RENDERER_PARAM_RENDERER_FEATURES,
-             reinterpret_cast<uintptr_t>(g_heap ? "VulkanAllocateHostMemory:enabled" : "")},
+             // On kernel 6.6 and up gfxstream turns udmabuf (and with it ExternalBlob) on when /dev/udmabuf exists.
+             // An app may not open it, and gfxstream aborts: off, as on older kernels.
+             reinterpret_cast<uintptr_t>(g_heap
+                 ? "VulkanAllocateHostMemory:enabled,VulkanAllocateHostVisibleAsUdmabuf:disabled,ExternalBlob:disabled"
+                 : "VulkanAllocateHostVisibleAsUdmabuf:disabled,ExternalBlob:disabled")},
         };
         int err = stream_renderer_init(p, sizeof(p) / sizeof(p[0]));
         if (err) {
@@ -1635,8 +2055,9 @@ int hwgpu_host_start(void* window, size_t window_bytes, void* heap, size_t heap_
     __atomic_store_n(&h->epoch, (uint64_t(ts.tv_sec) << 32) ^ uint64_t(ts.tv_nsec) ^ (uint64_t(getpid()) << 16),
                      __ATOMIC_RELEASE);
     h->copy_to_guest = h->copy_from_guest = 0;
-    gpu_name(h->gpu_name, sizeof h->gpu_name);
+    gpu_info(h->gpu_name, sizeof h->gpu_name, nullptr, false);
     __atomic_store_n(&h->magic, HWGPU_MAGIC, __ATOMIC_RELEASE);
+    set_scanout_visible(false);
 
     g_run = true;
     g_thread = std::thread(serve_loop);
@@ -1662,6 +2083,8 @@ int hwgpu_host_set_layer(void* layer, int view_width, int view_height) {
     g_scan.has_shown = false;
     g_scan.inflight = false;
     g_scan.visible = false;
+    g_scan.rate_boosted = false;
+    set_scanout_visible(false);
     if (g_scan.cursor_layer) {
         ASurfaceControl_release(g_scan.cursor_layer);
         g_scan.cursor_layer = nullptr;
@@ -1671,6 +2094,7 @@ int hwgpu_host_set_layer(void* layer, int view_width, int view_height) {
         g_scan.overlay_layer = nullptr;
     }
     g_scan.overlay_visible = false;
+    g_scan.overlay_rate_boosted = false;
     g_overlay_slot.store(-1, std::memory_order_release);
     g_scan.cursor_visible = false;
     g_scan.cursor_buffer_dirty = true;
@@ -1775,6 +2199,108 @@ void hwgpu_host_heap_free(void* p) { heap_release(p); }
 
 int hwgpu_host_vsync(void) { return (g_scanout_flags.load() & HWGPU_SCANOUT_VSYNC) != 0; }
 
+static std::atomic<int> g_boost{1};
+void hwgpu_host_set_boost(int on) { g_boost.store(on ? 1 : 0); }
+int hwgpu_host_boost(void) { return g_boost.load(); }
+
+static std::atomic<int> g_pin{0};
+void hwgpu_host_set_pin(int on) { g_pin.store(on ? 1 : 0); }
+int hwgpu_host_pin(void) { return g_pin.load(); }
+
+static std::atomic<int> g_submit_pin{0};
+void hwgpu_host_set_submit_pin(int on) { g_submit_pin.store(on ? 1 : 0); }
+int hwgpu_host_submit_pin(void) { return g_submit_pin.load(); }
+
+static std::atomic<int> g_hud{0};
+void hwgpu_host_set_hud(int mode) { g_hud.store(mode ? 1 : 0, std::memory_order_release); }
+int hwgpu_host_hud(void) { return g_hud.load(std::memory_order_acquire); }
+
+static uint64_t g_pace_next_ns[HWGPU_CHANNELS]{};
+
+void hwgpu_host_pace_vsync(uint32_t slot, int force) {
+    if ((!force && !hwgpu_host_vsync()) || slot >= HWGPU_CHANNELS) {
+        if (slot < HWGPU_CHANNELS) g_pace_next_ns[slot] = 0;
+        return;
+    }
+    uint64_t period_ns = 16666667ull;
+    uint32_t hz_milli = 0;
+    float active_hz = 0.0f;
+    {
+        std::lock_guard<std::mutex> sl(g_scan.lock);
+        active_hz = g_scan.active_hz;
+    }
+    if (g_window) {
+        const auto* v = reinterpret_cast<const hwgpu_vsync*>(g_window + HWGPU_VSYNC_OFF);
+        hz_milli = __atomic_load_n(&v->hz_milli, __ATOMIC_RELAXED);
+    }
+    // Prefer the active display rate requested by the app (120 Hz normally, 60 Hz when capped),
+    // falling back to live Choreographer hz_milli so an idle desktop cannot pull games down to 60 Hz.
+    if (active_hz >= 24.0f && active_hz <= 240.0f)
+        period_ns = uint64_t(1e9 / double(active_hz));
+    else if (hz_milli >= 24000u && hz_milli <= 240000u)
+        period_ns = 1000000000000ull / hz_milli;
+    {
+        static uint64_t last_logged_period = 0;
+        if (last_logged_period != period_ns) {
+            last_logged_period = period_ns;
+            LOG("pace_vsync: slot %u force=%d vsync=%d active_hz=%.1f hz_milli=%u -> period %.2f ms",
+                slot, force, hwgpu_host_vsync(), active_hz, hz_milli, period_ns / 1e6);
+        }
+    }
+    uint64_t now = now_ns();
+    uint64_t target = g_pace_next_ns[slot];
+    if (target == 0 || now > target + period_ns * 2) {
+        g_pace_next_ns[slot] = now + period_ns;
+        return;
+    }
+    if (now < target) {
+        timespec ts{};
+        ts.tv_sec = time_t(target / 1000000000ull);
+        ts.tv_nsec = long(target % 1000000000ull);
+        while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {}
+    }
+    g_pace_next_ns[slot] = target + period_ns;
+}
+
+void hwgpu_host_set_frame_rate(float hz) {
+#ifdef __ANDROID__
+    const float requested_hz = std::max(0.0f, hz);
+    {
+        std::lock_guard<std::mutex> l(g_scan.lock);
+        g_scan.active_hz = requested_hz;
+        if (g_role == 0 && g_scan.layer) {
+            ASurfaceTransaction* t = ASurfaceTransaction_create();
+            ASurfaceTransaction_setFrameRateWithChangeStrategy(
+                t, g_scan.layer, requested_hz, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT,
+                ANATIVEWINDOW_CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+            ASurfaceTransaction_apply(t);
+            ASurfaceTransaction_delete(t);
+            g_scan.rate_boosted = requested_hz > 0.0f;
+        } else if (g_role == 1 && g_scan.layer && g_scan.visible) {
+            ASurfaceTransaction* t = ASurfaceTransaction_create();
+            ASurfaceTransaction_setFrameRateWithChangeStrategy(
+                t, g_scan.layer, requested_hz, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT,
+                ANATIVEWINDOW_CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+            ASurfaceTransaction_apply(t);
+            ASurfaceTransaction_delete(t);
+            g_scan.rate_boosted = requested_hz > 0.0f;
+        }
+        if (g_role == 1 && g_scan.overlay_layer && g_scan.overlay_visible) {
+            ASurfaceTransaction* t = ASurfaceTransaction_create();
+            ASurfaceTransaction_setFrameRateWithChangeStrategy(
+                t, g_scan.overlay_layer, requested_hz, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT,
+                ANATIVEWINDOW_CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+            ASurfaceTransaction_apply(t);
+            ASurfaceTransaction_delete(t);
+            g_scan.overlay_rate_boosted = requested_hz > 0.0f;
+        }
+    }
+    if (g_role == 0) note_frame_activity();
+#else
+    (void)hz;
+#endif
+}
+
 static void publish_scanout_flags();
 
 void hwgpu_host_set_vsync(int on) {
@@ -1839,6 +2365,7 @@ void hwgpu_host_show_buffer(void* ahb, uint32_t width, uint32_t height) {
         }
         scan_hide(gs);
     }
+    if (g_role == 0) note_desktop_frame_activity();
     AHardwareBuffer_acquire(static_cast<AHardwareBuffer*>(ahb));
     Frame f;
     f.ahb = ahb;
@@ -1859,9 +2386,33 @@ void hwgpu_host_show_buffer(void* ahb, uint32_t width, uint32_t height) {
 #endif
 }
 
+void hwgpu_host_note_game_present(uint32_t api) {
+    void* win = g_window;
+    if (!win) return;
+    auto* wh = reinterpret_cast<struct hw_header*>(win);
+    __atomic_store_n(&wh->game_presents_pad, api, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&wh->game_presents, 1u, __ATOMIC_RELAXED);
+}
+
 void hwgpu_host_show_game_buffer(uint32_t slot, uint32_t generation, void* ahb, uint32_t width, uint32_t height, int vsync) {
 #ifdef __ANDROID__
     if (!ahb || slot >= HWGPU_CHANNELS) return;
+    int view_w, view_h;
+    {
+        std::lock_guard<std::mutex> sl(g_scan.lock);
+        view_w = g_scan.view_w;
+        view_h = g_scan.view_h;
+    }
+    // FSR 1.0 up to the layer's size, when the FSR layer is on (fsr_show/fsr_show.cpp).
+    int fence = -1;
+    if (void* scaled = hwfsr_scale(ahb, width, height, uint32_t(view_w), uint32_t(view_h), &fence)) {
+        ahb = scaled;
+        width = uint32_t(view_w);
+        height = uint32_t(view_h);
+    }
+    if (vsync || hwgpu_host_vsync()) hwgpu_host_pace_vsync(slot, 1);
+    else hwgpu_host_pace_vsync(slot, 0);
+    note_frame_activity();
     {
         std::lock_guard<std::mutex> sl(g_scan.lock);
         hide_overlay_locked(-1);
@@ -1879,7 +2430,9 @@ void hwgpu_host_show_game_buffer(uint32_t slot, uint32_t generation, void* ahb, 
     f.index = HWGPU_SCANOUT_BUFFERS;  // not using scanout_free[]: libhwd3d manages its own ring
     f.width = width;
     f.height = height;
-    f.vsync = vsync != 0;
+    // Pacing is done above via hwgpu_host_pace_vsync(slot); keep mailbox on the layer so paced[] never piles up.
+    f.vsync = false;
+    f.fence = fence;
     scan_submit(f);
     {
         std::lock_guard<std::mutex> sl(g_scan.lock);
@@ -1890,11 +2443,49 @@ void hwgpu_host_show_game_buffer(uint32_t slot, uint32_t generation, void* ahb, 
 #endif
 }
 
+#ifdef __ANDROID__
+// Windows' screen mode, as the display driver last said (a game may have changed it), else the app's.
+static void guest_screen_size(uint32_t& w, uint32_t& h) {
+    w = h = 0;
+    if (!g_window) return;
+    auto* wh = reinterpret_cast<const struct hw_header*>(g_window);
+    auto* hp = reinterpret_cast<const hwgpu_pointer*>(g_window + HWGPU_POINTER_OFF);
+    bool mode = __atomic_load_n(&hp->magic, __ATOMIC_ACQUIRE) == HWGPU_POINTER_MAGIC && hp->screen_w && hp->screen_h;
+    w = mode ? hp->screen_w : wh->width;
+    h = mode ? hp->screen_h : wh->height;
+}
+#endif
+
 // A windowed program's frame: its own layer over the desktop, at the client rect (guest screen pixels).
 void hwgpu_host_show_window_buffer(uint32_t slot, void* ahb, uint32_t width, uint32_t height, int32_t x, int32_t y,
-                                   uint32_t cw, uint32_t ch, const uint32_t* crop) {
+                                   uint32_t cw, uint32_t ch, const uint32_t* crop, int vsync) {
 #ifdef __ANDROID__
     if (!ahb || slot >= HWGPU_CHANNELS || !width || !height) return;
+    hwgpu_host_pace_vsync(slot, vsync);
+    if (g_game_scanout_slot.load(std::memory_order_relaxed) == int(slot)) scan_hide(int(slot));
+    note_frame_activity();
+    // FSR for a window too: it is stretched like the desktop, from Windows' screen size to the view's.
+    uint32_t shown_w = width, shown_h = height;   // the size of the buffer handed to the layer
+    struct Fence { int fd = -1; ~Fence() { if (fd >= 0) close(fd); } } fence;
+    {
+        uint32_t sw, sh;
+        guest_screen_size(sw, sh);
+        int view_w, view_h;
+        {
+            std::lock_guard<std::mutex> sl(g_scan.lock);
+            view_w = g_scan.view_w;
+            view_h = g_scan.view_h;
+        }
+        if (sw && sh && view_w > 0 && view_h > 0) {
+            const uint32_t out_w = uint32_t(uint64_t(cw) * uint32_t(view_w) / sw);
+            const uint32_t out_h = uint32_t(uint64_t(ch) * uint32_t(view_h) / sh);
+            if (void* scaled = hwfsr_scale(ahb, width, height, out_w, out_h, &fence.fd)) {
+                ahb = scaled;
+                shown_w = out_w;
+                shown_h = out_h;
+            }
+        }
+    }
     std::lock_guard<std::mutex> sl(g_scan.lock);
     if (!g_scan.layer) return;
     if (!g_scan.overlay_layer)
@@ -1902,13 +2493,32 @@ void hwgpu_host_show_window_buffer(uint32_t slot, void* ahb, uint32_t width, uin
     if (!g_scan.overlay_layer) return;
     if (g_window) __atomic_store_n(&hwgpu_chan_ctl(chan_base(slot))->scanout_active, 1u, __ATOMIC_RELEASE);
     g_overlay_slot.store(int(slot), std::memory_order_release);
+    const int32_t geom[10] = {int32_t(width), int32_t(height), x, y, int32_t(cw), int32_t(ch),
+                              crop ? int32_t(crop[0]) : 0, crop ? int32_t(crop[1]) : 0,
+                              crop ? int32_t(crop[2]) : 0, crop ? int32_t(crop[3]) : 0};
+    const uint64_t now = now_ns();
+    // Uncapped >250 FPS presents exceed display refresh (60-120 Hz); coalescing SurfaceFlinger commits to <=250 Hz
+    // avoids synchronous Binder IPC stalls and Binder buffer exhaustion while keeping every geometry change instant.
+    if (!vsync && g_scan.overlay_visible && g_scan.last_overlay_apply_ns &&
+        !memcmp(g_scan.last_overlay_geom, geom, sizeof geom) &&
+        now - g_scan.last_overlay_apply_ns < 4000000ull) {
+        g_scan.frames++;
+        update_cursor_locked(int(slot));
+        return;
+    }
+    memcpy(g_scan.last_overlay_geom, geom, sizeof geom);
+    g_scan.last_overlay_apply_ns = now;
     ASurfaceTransaction* t = ASurfaceTransaction_create();
-    ASurfaceTransaction_setBuffer(t, g_scan.overlay_layer, static_cast<AHardwareBuffer*>(ahb), -1);
+    ASurfaceTransaction_setBuffer(t, g_scan.overlay_layer, static_cast<AHardwareBuffer*>(ahb), fence.fd);
+    fence.fd = -1;   // the transaction's now
     ASurfaceTransaction_setBufferTransparency(t, g_scan.overlay_layer, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
     ASurfaceTransaction_setPosition(t, g_scan.overlay_layer, x, y);
-    ASurfaceTransaction_setScale(t, g_scan.overlay_layer, float(cw) / float(width), float(ch) / float(height));
+    ASurfaceTransaction_setScale(t, g_scan.overlay_layer, float(cw) / float(shown_w), float(ch) / float(shown_h));
     if (crop && crop[2] > crop[0] && crop[3] > crop[1]) {
-        ARect cr{int32_t(crop[0]), int32_t(crop[1]), int32_t(crop[2]), int32_t(crop[3])};  // client pixels
+        // from the program's pixels to the shown buffer's
+        auto cx = [&](uint32_t v) { return int32_t(uint64_t(v) * shown_w / width); };
+        auto cy = [&](uint32_t v) { return int32_t(uint64_t(v) * shown_h / height); };
+        ARect cr{cx(crop[0]), cy(crop[1]), cx(crop[2]), cy(crop[3])};
         ASurfaceTransaction_setCrop(t, g_scan.overlay_layer, cr);
     }
     // Under the desktop, not over it: the desktop has a hole there (hwgpu_host_window_hole), so windows
@@ -1916,12 +2526,15 @@ void hwgpu_host_show_window_buffer(uint32_t slot, void* ahb, uint32_t width, uin
     // In the games process the layer's parent is the app's layer under the desktop, in screen pixels:
     // it is scaled like the desktop, from Windows' screen size to the view's.
     ASurfaceTransaction_setZOrder(t, g_scan.overlay_layer, g_under_layer ? 0 : -1);
+    if (g_scan.active_hz > 0.0f && !g_scan.overlay_rate_boosted) {
+        ASurfaceTransaction_setFrameRateWithChangeStrategy(
+            t, g_scan.overlay_layer, g_scan.active_hz, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT,
+            ANATIVEWINDOW_CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+        g_scan.overlay_rate_boosted = true;
+    }
     if (g_under_layer) {
-        // Windows' screen mode, as the display driver last said (a game may have changed it), else the app's.
-        auto* wh = reinterpret_cast<const struct hw_header*>(g_window);
-        auto* hp = reinterpret_cast<const hwgpu_pointer*>(g_window + HWGPU_POINTER_OFF);
-        bool mode = __atomic_load_n(&hp->magic, __ATOMIC_ACQUIRE) == HWGPU_POINTER_MAGIC && hp->screen_w && hp->screen_h;
-        uint32_t sw = mode ? hp->screen_w : wh->width, sh = mode ? hp->screen_h : wh->height;
+        uint32_t sw, sh;
+        guest_screen_size(sw, sh);
         if (sw && sh && g_scan.view_w > 0 && g_scan.view_h > 0)
             ASurfaceTransaction_setScale(t, g_under_layer, float(g_scan.view_w) / float(sw),
                                          float(g_scan.view_h) / float(sh));
@@ -1952,12 +2565,133 @@ void hwgpu_host_show_window_buffer(uint32_t slot, void* ahb, uint32_t width, uin
     g_scan.frames++;
     update_cursor_locked(int(slot));
 #else
-    (void)slot; (void)ahb; (void)width; (void)height; (void)x; (void)y; (void)cw; (void)ch; (void)crop;
+    (void)slot; (void)ahb; (void)width; (void)height; (void)x; (void)y; (void)cw; (void)ch; (void)crop; (void)vsync;
 #endif
 }
 
 // The part of the desktop a windowed program's own layer shows through, in guest screen pixels
 // (left, top, right, bottom). 0 when no program has a layer.
+int hwgpu_host_gladio_direct_available(void) {
+#ifdef __ANDROID__
+    std::lock_guard<std::mutex> sl(g_scan.lock);
+    // Gladio reuses its own buffers only after SurfaceFlinger releases them.
+    if (!g_scan.layer || !g_set_buffer_with_release) return 0;
+    if (!g_scan.overlay_layer)
+        g_scan.overlay_layer = ASurfaceControl_create(g_under_layer ? g_under_layer : g_scan.layer, "hyperwin-gladio-window");
+    return g_scan.overlay_layer != nullptr;
+#else
+    return 0;
+#endif
+}
+
+int hwgpu_host_show_gladio_buffer(uint32_t slot, uint32_t generation, uint32_t index, uint32_t seq,
+                                 void* ahb, uint32_t width, uint32_t height, int32_t x, int32_t y,
+                                 uint32_t cw, uint32_t ch, const uint32_t* crop, int vsync,
+                                 int acquire_fence_fd) {
+#ifdef __ANDROID__
+    if (!ahb || slot >= HWGPU_CHANNELS || index >= HWGPU_SCANOUT_BUFFERS || !width || !height || !cw || !ch) {
+        if (acquire_fence_fd >= 0) close(acquire_fence_fd);
+        return 0;
+    }
+    const bool crop_empty = !crop || (!crop[0] && !crop[1] && !crop[2] && !crop[3]);
+    if (x < -8192 || x > 8192 || y < -8192 || y > 8192 ||
+        (!crop_empty && !(crop[0] < crop[2] && crop[1] < crop[3] && crop[2] <= width && crop[3] <= height))) {
+        if (acquire_fence_fd >= 0) close(acquire_fence_fd);
+        return 0;
+    }
+    if (!g_window || __atomic_load_n(&hwgpu_chan_ctl(chan_base(slot))->generation, __ATOMIC_ACQUIRE) != generation) {
+        if (acquire_fence_fd >= 0) close(acquire_fence_fd);
+        return 0;
+    }
+    hwgpu_host_pace_vsync(slot, vsync);
+    if (g_game_scanout_slot.load(std::memory_order_relaxed) == int(slot)) scan_hide(int(slot));
+    note_frame_activity();
+    std::lock_guard<std::mutex> sl(g_scan.lock);
+    if (!g_scan.layer || !g_set_buffer_with_release) {
+        if (acquire_fence_fd >= 0) close(acquire_fence_fd);
+        return 0;
+    }
+    if (!g_scan.overlay_layer)
+        g_scan.overlay_layer = ASurfaceControl_create(g_under_layer ? g_under_layer : g_scan.layer, "hyperwin-gladio-window");
+    if (!g_scan.overlay_layer) {
+        if (acquire_fence_fd >= 0) close(acquire_fence_fd);
+        return 0;
+    }
+    ASurfaceTransaction* t = ASurfaceTransaction_create();
+    if (!t) {
+        if (acquire_fence_fd >= 0) close(acquire_fence_fd);
+        return 0;
+    }
+
+    if (g_window) __atomic_store_n(&hwgpu_chan_ctl(chan_base(slot))->scanout_active, 1u, __ATOMIC_RELEASE);
+    g_overlay_slot.store(int(slot), std::memory_order_release);
+    Frame frame{};
+    frame.ahb = ahb;
+    frame.slot = slot;
+    frame.generation = generation;
+    frame.index = index;
+    frame.seq = seq;
+    frame.width = width;
+    frame.height = height;
+    frame.vsync = vsync != 0;
+    AHardwareBuffer_acquire(static_cast<AHardwareBuffer*>(ahb));
+
+    g_set_buffer_with_release(t, g_scan.overlay_layer, static_cast<AHardwareBuffer*>(ahb), acquire_fence_fd,
+                              new Frame(frame), on_buffer_release);
+    ASurfaceTransaction_setBufferTransparency(t, g_scan.overlay_layer, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+    ASurfaceTransaction_setPosition(t, g_scan.overlay_layer, x, y);
+    ASurfaceTransaction_setScale(t, g_scan.overlay_layer, float(cw) / float(width), float(ch) / float(height));
+    if (crop && crop[2] > crop[0] && crop[3] > crop[1]) {
+        ARect cr{int32_t(crop[0]), int32_t(crop[1]), int32_t(crop[2]), int32_t(crop[3])};
+        ASurfaceTransaction_setCrop(t, g_scan.overlay_layer, cr);
+    }
+    ASurfaceTransaction_setZOrder(t, g_scan.overlay_layer, g_under_layer ? 0 : -1);
+    if (g_scan.active_hz > 0.0f && !g_scan.overlay_rate_boosted) {
+        ASurfaceTransaction_setFrameRateWithChangeStrategy(
+            t, g_scan.overlay_layer, g_scan.active_hz, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT,
+            ANATIVEWINDOW_CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+        g_scan.overlay_rate_boosted = true;
+    }
+    if (g_under_layer) {
+        auto* wh = reinterpret_cast<const struct hw_header*>(g_window);
+        auto* hp = reinterpret_cast<const hwgpu_pointer*>(g_window + HWGPU_POINTER_OFF);
+        bool mode = __atomic_load_n(&hp->magic, __ATOMIC_ACQUIRE) == HWGPU_POINTER_MAGIC && hp->screen_w && hp->screen_h;
+        uint32_t sw = mode ? hp->screen_w : wh->width, sh = mode ? hp->screen_h : wh->height;
+        if (sw && sh && g_scan.view_w > 0 && g_scan.view_h > 0)
+            ASurfaceTransaction_setScale(t, g_under_layer, float(g_scan.view_w) / float(sw),
+                                         float(g_scan.view_h) / float(sh));
+    }
+    if (!g_scan.overlay_visible) ASurfaceTransaction_setVisibility(t, g_scan.overlay_layer, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+    ASurfaceTransaction_apply(t);
+    ASurfaceTransaction_delete(t);
+
+    const int32_t geom[10] = {int32_t(width), int32_t(height), x, y, int32_t(cw), int32_t(ch),
+                              crop ? int32_t(crop[0]) : 0, crop ? int32_t(crop[1]) : 0,
+                              crop ? int32_t(crop[2]) : 0, crop ? int32_t(crop[3]) : 0};
+    memcpy(g_scan.last_overlay_geom, geom, sizeof geom);
+    g_scan.last_overlay_apply_ns = now_ns();
+    g_scan.overlay_visible = true;
+    if (crop && crop[2] > crop[0] && crop[3] > crop[1]) {
+        const float sx = float(cw) / float(width), sy = float(ch) / float(height);
+        g_scan.hole[0] = x + int32_t(float(crop[0]) * sx);
+        g_scan.hole[1] = y + int32_t(float(crop[1]) * sy);
+        g_scan.hole[2] = x + int32_t(float(crop[2]) * sx);
+        g_scan.hole[3] = y + int32_t(float(crop[3]) * sy);
+    } else {
+        g_scan.hole[0] = x; g_scan.hole[1] = y; g_scan.hole[2] = x + int32_t(cw); g_scan.hole[3] = y + int32_t(ch);
+    }
+    tell_hole_locked();
+    g_scan.frames++;
+    update_cursor_locked(int(slot));
+    return 1;
+#else
+    (void)slot; (void)generation; (void)index; (void)seq; (void)ahb; (void)width; (void)height;
+    (void)x; (void)y; (void)cw; (void)ch; (void)crop; (void)vsync;
+    (void)acquire_fence_fd;
+    return 0;
+#endif
+}
+
 int hwgpu_host_window_hole(int32_t* out) {
 #ifdef __ANDROID__
     std::lock_guard<std::mutex> sl(g_scan.lock);
@@ -1971,6 +2705,9 @@ int hwgpu_host_window_hole(int32_t* out) {
 }
 
 void hwgpu_host_hide_game_buffer(uint32_t slot) {
+    // The program gave the screen back (something is over it): take its picture off now, so Windows' frame shows.
+    if (g_game_scanout_slot.load(std::memory_order_acquire) == int(slot)) LOG("channel %u: screen given back", slot);
+    scan_hide(int(slot));
     if (slot < HWGPU_CHANNELS && g_window) {
         hwgpu_ctl* c = hwgpu_chan_ctl(chan_base(slot));
         __atomic_store_n(&c->scanout_active, 0u, __ATOMIC_RELEASE);
@@ -2021,7 +2758,15 @@ uint64_t hwgpu_host_scanout_frames(void) {
 
 void hwgpu_host_stop(void) {
     if (!g_run.exchange(false)) return;
-    if (g_role == 1) return;  // its threads end with their channels; the rings are the desktop's
+#ifdef __ANDROID__
+    wake_vsync_looper();
+#endif
+    if (g_role == 1) {
+#ifdef __ANDROID__
+        if (g_games_watch_thread.joinable()) g_games_watch_thread.join();
+#endif
+        return;  // its threads end with their channels; the rings are the desktop's
+    }
     g_thread.join();
 #ifdef __ANDROID__
     if (g_pointer_thread.joinable()) g_pointer_thread.join();
@@ -2032,6 +2777,7 @@ void hwgpu_host_stop(void) {
         if (g_slots[i].hwd3d) __atomic_store_n(&hwgpu_chan_ctl(chan_base(i))->host_state, HWGPU_HOST_IDLE, __ATOMIC_RELEASE);
     while (g_hwd3d_threads.load()) hwgpu_pause(1000);
     for (auto& s : g_slots) drop_slot(s);
+    set_scanout_visible(false);
     __atomic_store_n(&hwgpu_hdr(g_window)->magic, 0, __ATOMIC_RELEASE);
 }
 
@@ -2072,13 +2818,16 @@ int hwgpu_host_adopt(uint32_t slot, uint32_t generation, const char* exe, const 
         LOG("channel %u: served in the games process from here on", slot);
         adopt(chan, slot, generation, e.c_str(), f.c_str());
         hwgpu_ctl* cc = hwgpu_chan_ctl(chan);
+        // Only touch slot-keyed layers if this slot has not been claimed by a newer client.
+        if (__atomic_load_n(&cc->generation, __ATOMIC_ACQUIRE) == generation) {
 #ifdef __ANDROID__
-        {
-            std::lock_guard<std::mutex> sl(g_scan.lock);
-            hide_overlay_locked(int(slot));
-        }
+            {
+                std::lock_guard<std::mutex> sl(g_scan.lock);
+                hide_overlay_locked(int(slot));
+            }
 #endif
-        scan_hide(int(slot));
+            scan_hide(int(slot));
+        }
         if (hwgpu_alive(cc, generation)) __atomic_store_n(&cc->host_state, HWGPU_HOST_IDLE, __ATOMIC_RELEASE);
         g_hwd3d_threads--;
     }).detach();
@@ -2098,13 +2847,33 @@ void hwgpu_host_games_died(void) {
 }
 
 void hwgpu_host_set_hole(int on, int32_t left, int32_t top, int32_t right, int32_t bottom) {
-    std::lock_guard<std::mutex> sl(g_scan.lock);
-    g_remote_hole = on != 0;
-    if (on) {
-        g_scan.hole[0] = left; g_scan.hole[1] = top; g_scan.hole[2] = right; g_scan.hole[3] = bottom;
-    } else if (!g_scan.overlay_visible) {
-        memset(g_scan.hole, 0, sizeof g_scan.hole);
+    {
+        std::lock_guard<std::mutex> sl(g_scan.lock);
+        static int32_t told[5];
+        const int32_t now[5] = {on != 0, left, top, right, bottom};
+        if (memcmp(told, now, sizeof now)) {
+            memcpy(told, now, sizeof now);
+            LOG("hole: set_hole %s %d,%d,%d,%d", on ? "on" : "off", left, top, right, bottom);
+        }
+        const bool was_remote = g_remote_hole;
+        g_remote_hole = on != 0;
+        if (on) {
+            g_scan.hole[0] = left; g_scan.hole[1] = top; g_scan.hole[2] = right; g_scan.hole[3] = bottom;
+        } else if (!g_scan.overlay_visible) {
+            memset(g_scan.hole, 0, sizeof g_scan.hole);
+#ifdef __ANDROID__
+            if (was_remote && g_role == 0 && g_scan.layer && g_scan.visible) {
+                ASurfaceTransaction* t = ASurfaceTransaction_create();
+                ASurfaceTransaction_setBufferTransparency(t, g_scan.layer, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+                ASurfaceTransaction_apply(t);
+                ASurfaceTransaction_delete(t);
+            }
+#endif
+        }
     }
+#ifdef __ANDROID__
+    if (on && g_role == 0) wake_vsync_looper();
+#endif
 }
 
 void hwgpu_host_set_under_layer(void* layer) {

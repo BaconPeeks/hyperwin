@@ -63,6 +63,7 @@ _Static_assert(HWF_OFF + HWF_BYTES <= 0x6000000u, "file slots end below the GPU 
 #define HWF_DIR        1u
 #define HWF_REPLACE    2u
 #define HWF_OPEN_WRITE 4u  /* the Windows handle was opened for writing */
+#define HWF_TRUE_NAME  8u  /* HWF_STAT: also give the name as it is stored, in data (length) */
 
 /* info.kind */
 #define HWF_KIND_FILE 0u
@@ -72,6 +73,7 @@ _Static_assert(HWF_OFF + HWF_BYTES <= 0x6000000u, "file slots end below the GPU 
 #define HWF_VOL_PRIMARY   1u
 #define HWF_VOL_REMOVABLE 2u
 #define HWF_VOL_READONLY  4u
+#define HWF_VOL_FAST      8u  /* a folder in the app's own storage: drive F:, "Fast". Nothing outside it is reachable. */
 
 struct hwf_info {
     uint32_t kind;

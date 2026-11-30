@@ -44,6 +44,64 @@ object AvfPlan {
 
     fun validFrame(width: Int, height: Int) =
         width in 640..4096 && height in 480..2304 && 0x1000000L + 2L * width * height * 4 <= 0x7f00000L
+
+    fun setFrameSize(width: Int, height: Int) {
+        if (!validFrame(width, height)) return
+        frameWidth = width
+        frameHeight = height
+    }
+
+    /** Shapes a machine's screen can have: this phone's own, then the usual ones. */
+    val SHAPES = listOf("phone", "16:9", "16:10", "4:3")
+
+    /** A shape as width to height; the phone's is its screen in pixels. */
+    fun shapeRatio(aspect: String): Pair<Int, Int> = when (aspect) {
+        "16:9" -> 16 to 9
+        "16:10" -> 16 to 10
+        "4:3" -> 4 to 3
+        else -> nativeScreen()
+    }
+
+    /** The shape of a size: the phone's when within 1 %, else the nearest of the others. */
+    fun shapeOf(width: Int, height: Int): String {
+        val r = width.toDouble() / height
+        fun ratio(s: String) = shapeRatio(s).let { it.first.toDouble() / it.second }
+        if (kotlin.math.abs(r / ratio("phone") - 1) <= 0.01) return "phone"
+        return SHAPES.drop(1).minBy { kotlin.math.abs(r - ratio(it)) }
+    }
+
+    private val MODE_HEIGHTS = intArrayOf(480, 540, 600, 720, 768, 900, 1080, 1200, 1440, 1600, 2160)
+
+    /**
+     * The sizes Windows offers for a shape, smallest first: the usual heights up to the phone's own, the phone's
+     * height itself, and [keep] (a machine's size from before shapes existed). Widths are whole multiples of 8,
+     * of 2 for the phone's shape.
+     */
+    fun modeList(aspect: String, keep: Pair<Int, Int>? = null): List<Pair<Int, Int>> {
+        val (sw, sh) = shapeRatio(aspect)
+        val top = nativeScreen().second
+        val step = if (aspect == "phone") 2 else 8
+        val made = (MODE_HEIGHTS.filter { it <= top } + top).map { h -> h * sw / sh / step * step to h }
+        return (made + listOfNotNull(keep))
+            .filter { (w, h) -> validFrame(w, h) && w % 2 == 0 && h % 2 == 0 }
+            .distinct().sortedBy { it.first * it.second }.take(16)
+    }
+
+    /** Of a shape's sizes, the one nearest in area to [width] x [height]. */
+    fun nearestMode(aspect: String, width: Int, height: Int): Pair<Int, Int> =
+        modeList(aspect).minBy { kotlin.math.abs(it.first.toLong() * it.second - width.toLong() * height) }
+
+    /** Writes a machine's sizes and the rate into the window (hw_abi.h, mode block). */
+    fun writeModes(buffer: ByteBuffer, aspect: String, size: Pair<Int, Int>, refreshHz: Int) {
+        val list = modeList(aspect, size)
+        val (sw, sh) = shapeRatio(aspect)
+        WindowBridge.nativeSetModes(buffer, refreshHz, sw, sh, list.indexOf(size).coerceAtLeast(0),
+            list.map { it.first }.toIntArray(), list.map { it.second }.toIntArray())
+        val b = buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN)
+        android.util.Log.i("HyperWin", "screen modes: magic 0x%x, %d Hz, shape %s, default %d, %s".format(
+            b.getInt(2848), b.getShort(2852).toInt(), aspect, b.getShort(2856).toInt(),
+            (0 until b.getShort(2854).toInt()).joinToString(" ") { "${b.getShort(2864 + 4 * it)}x${b.getShort(2866 + 4 * it)}" }))
+    }
     /** Keep the ring inside UEFI conventional RAM, with room below its top boundary. */
     const val WINDOW_PA = RAM_BASE_PA + (WINDOWS_MEMORY_MIB - WINDOW_SIZE_MIB - WINDOW_GUARD_BELOW_TOP_MIB).toLong() * 1024 * 1024
     const val HEAP_PA = WINDOW_PA - HEAP_SIZE.toLong()
@@ -73,7 +131,9 @@ object AvfPlan {
         seed: ByteArray,
         width: Int = FRAME_WIDTH,
         height: Int = FRAME_HEIGHT,
-        matchHostTopology: Boolean = false,
+        cpuCount: Int = 1,
+        aspect: String = "",
+        refreshHz: Int = 60,
     ): SharedWindow {
         val shm = SharedMemory.create("hyperwin", WINDOW_SIZE)
         val map = shm.mapReadWrite().order(ByteOrder.LITTLE_ENDIAN)
@@ -91,11 +151,15 @@ object AvfPlan {
             android.os.Build.MANUFACTURER, android.os.Build.MODEL,
             soc.firstOrNull().orEmpty(), soc.joinToString(" "),
         )
-        if (matchHostTopology && topo != null && topo.maxMhz.size > 1) {
-            WindowBridge.nativeConfigureCpuTopology(map, topo.maxMhz, topo.minMhz, topo.capacity, topo.effClass)
+        if (cpuCount > 1) {
+            if (topo != null && topo.maxMhz.size > 1) {
+                WindowBridge.nativeConfigureCpuTopology(map, topo.maxMhz, topo.minMhz, topo.capacity, topo.effClass)
+            }
+            WindowBridge.nativeSetCpuMask(map, cpuEnableMask(cpuCount, topo))
         }
         val native = nativeScreen()
         WindowBridge.nativeSetScreen(map, frameWidth, frameHeight, native.first, native.second, false)
+        if (aspect.isNotEmpty()) writeModes(map, aspect, frameWidth to frameHeight, refreshHz)
         val pfd = fdOf(shm)
         val link = runCatching { Os.readlink("/proc/self/fd/${pfd.fd}") }.getOrDefault("?")
         // Zero until the renderer hands parts of it out; pages are only real once touched.
@@ -168,6 +232,27 @@ object AvfPlan {
             tiers.indexOf(capacity[i] to maxMhz[i]).coerceIn(0, 255).toByte()
         }
         return HostCpuTopology(maxMhz, minMhz, capacity, effClass)
+    }
+
+    /**
+     * Bitmask of host CPUs to expose to Windows when [cpuCount] is between 2 and hostCores - 1.
+     * Always keeps CPU 0 (UEFI BSP), then picks the fastest remaining cores (big/mid first) so
+     * Windows gets high performance while leaving the remaining cores free for Android/HyperWin.
+     * Returns 0 when all host cores should be enabled.
+     */
+    fun cpuEnableMask(cpuCount: Int, topo: HostCpuTopology?): Long {
+        val hostCores = (topo?.maxMhz?.size ?: Runtime.getRuntime().availableProcessors()).coerceIn(1, 64)
+        if (cpuCount <= 1 || cpuCount >= hostCores) return 0L
+        var mask = 1L // CPU 0 (BSP) is always enabled
+        val rest = (1 until hostCores).sortedWith(
+            compareByDescending<Int> { topo?.effClass?.getOrNull(it)?.toInt()?.and(0xFF) ?: 0 }
+                .thenByDescending { topo?.maxMhz?.getOrNull(it) ?: 0 }
+                .thenByDescending { it },
+        )
+        for (i in 0 until (cpuCount - 1).coerceAtMost(rest.size)) {
+            mask = mask or (1L shl rest[i])
+        }
+        return mask
     }
 
     /** Top clock of the phone's fastest core, in MHz. */
@@ -286,6 +371,7 @@ object AvfPlan {
                 if (closed) return
                 closed = true
                 FileShare.stop()   // its threads read the window
+                BatteryBridge.stop()   // it writes the window
                 UsbBridge.stop()   // and so do the USB workers
                 GuestAudio.stop()  // so do its streams
                 runCatching { SharedMemory.unmap(buffer) }

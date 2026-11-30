@@ -1,0 +1,3 @@
+LIBRARY hwtriton_umd
+EXPORTS
+  OpenAdapter10_2

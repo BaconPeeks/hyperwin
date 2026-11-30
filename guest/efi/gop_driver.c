@@ -1,4 +1,5 @@
 #include "hw_abi.h"
+#include "boot_logo.h"   /* built by tools/efi/boot_logo.py: the launcher icon as RGB */
 
 typedef uint64_t (*efi_install_protocol)(void **handle, const void *guid, uint32_t interface_type, void *interface);
 typedef uint64_t (*efi_allocate_pool)(uint32_t type, uint64_t size, void **out);
@@ -106,6 +107,35 @@ static void copy_text(char *dst, const char *src, uint32_t size)
     dst[i] = 0;
 }
 
+/* The firmware's own name ("DroidVM", "edk2-gunyah ...", an OEM string with its address) is what Windows shows as
+ * the BIOS. HyperWin is the firmware the machine runs as, so its name and the app's version go there, and the date
+ * these boot files were built, in the form SMBIOS asks for. The credit to edk2-gunyah stays in the README and the
+ * app's licences. tools/efi/build-avf-compat.sh passes the version and date. */
+#ifndef HYPERWIN_VERSION
+#define HYPERWIN_VERSION "dev"
+#endif
+#ifndef HYPERWIN_DATE
+#define HYPERWIN_DATE "01/01/2026"
+#endif
+
+static void apply_firmware_name(struct smbios_protocol *s)
+{
+    uint16_t handle = 0xfffe;
+    uint8_t type = 0, *r, vendor, version, date;
+    if (!s->get_next(s, &handle, &type, &r, 0) && r) {
+        vendor = r[0x04];
+        version = r[0x05];
+        date = r[0x08];
+        set_string(s, handle, vendor, "HyperWin");
+        set_string(s, handle, version, "HyperWin " HYPERWIN_VERSION);
+        set_string(s, handle, date, HYPERWIN_DATE);
+    }
+    handle = 0xfffe;
+    type = 11;
+    if (!s->get_next(s, &handle, &type, &r, 0) && r && r[0x04] >= 1)
+        set_string(s, handle, 1, "HyperWin " HYPERWIN_VERSION);   /* OEM string 1: the firmware's address */
+}
+
 static void apply_identity(void *bs, const struct hw_header *h)
 {
     efi_locate_protocol locate = *(efi_locate_protocol *)((uint8_t *)bs + 24 + 37 * 8);
@@ -118,6 +148,7 @@ static void apply_identity(void *bs, const struct hw_header *h)
     copy_text(cpu_maker, h->cpu_maker, sizeof cpu_maker);
     copy_text(cpu_name, h->cpu_name, sizeof cpu_name);
     if (locate(&smbios_guid, 0, (void **)&s) || !s) return;
+    apply_firmware_name(s);
     for (type = 1; type <= 4; type++) {
         uint16_t handle = 0xfffe;                  /* "first record" */
         uint8_t *r, a, b, c = 0;
@@ -140,6 +171,119 @@ static void apply_identity(void *bs, const struct hw_header *h)
             set_string(s, handle, c, model);
         }
     }
+}
+
+/* ---- the boot logo (docs/BOOT-LOGO-PLAN.md) ----
+ * The launcher icon, a fifth of the screen's height, centred left to right with its centre a third of the way down,
+ * where Windows expects a firmware logo. A BGRT table tells Windows' boot manager it is there and gives it a copy as a
+ * 24-bit bitmap; Windows then keeps it and draws only its spinning dots under it. */
+static uint8_t *logo_bmp;               /* the BMP file BGRT points at, or 0 */
+static uint32_t logo_x, logo_y, logo_s;
+
+/* The source sampled at (u, v) in 16.16 fixed point, bilinear: one colour channel. */
+static uint8_t logo_sample(uint64_t u, uint64_t v, uint32_t ch)
+{
+    uint32_t n = HYPERWIN_LOGO_SIZE, x0 = (uint32_t)(u >> 16), y0 = (uint32_t)(v >> 16), x1, y1, fx = u & 0xffff, fy = v & 0xffff;
+    if (x0 >= n - 1) { x0 = n - 1; fx = 0; }
+    if (y0 >= n - 1) { y0 = n - 1; fy = 0; }
+    x1 = x0 + 1 < n ? x0 + 1 : x0;
+    y1 = y0 + 1 < n ? y0 + 1 : y0;
+    uint64_t a = HyperwinLogo[(y0 * n + x0) * 3 + ch], b = HyperwinLogo[(y0 * n + x1) * 3 + ch];
+    uint64_t c = HyperwinLogo[(y1 * n + x0) * 3 + ch], d = HyperwinLogo[(y1 * n + x1) * 3 + ch];
+    uint64_t top = a * (65536 - fx) + b * fx, bottom = c * (65536 - fx) + d * fx;
+    return (uint8_t)((top * (65536 - fy) + bottom * fy) >> 32);
+}
+
+/* The bitmap at the screen's size, as a BMP file in boot-services memory (what BGRT points at). */
+static void logo_build(void)
+{
+    efi_allocate_pool allocate = *(efi_allocate_pool *)((uint8_t *)boot_services + 24 + 5 * 8);
+    uint32_t s = mode_info.height / 5, row, total, x, y;
+    if (s > mode_info.width * 2 / 5) s = mode_info.width * 2 / 5;
+    if (s > HYPERWIN_LOGO_SIZE) s = HYPERWIN_LOGO_SIZE;
+    if (s < 48) return;
+    row = (s * 3 + 3) & ~3u;
+    total = 54 + row * s;
+    if (allocate(4 /* EfiBootServicesData */, total, (void **)&logo_bmp) || !logo_bmp) { logo_bmp = 0; return; }
+    for (x = 0; x < total; x++) logo_bmp[x] = 0;
+    logo_bmp[0] = 'B'; logo_bmp[1] = 'M';
+    *(uint32_t *)(void *)(logo_bmp + 2) = total;
+    *(uint32_t *)(void *)(logo_bmp + 10) = 54;           /* pixels after the two headers */
+    *(uint32_t *)(void *)(logo_bmp + 14) = 40;           /* BITMAPINFOHEADER */
+    *(int32_t *)(void *)(logo_bmp + 18) = (int32_t)s;
+    *(int32_t *)(void *)(logo_bmp + 22) = (int32_t)s;    /* positive: rows bottom first */
+    *(uint16_t *)(void *)(logo_bmp + 26) = 1;
+    *(uint16_t *)(void *)(logo_bmp + 28) = 24;
+    *(uint32_t *)(void *)(logo_bmp + 34) = row * s;
+    for (y = 0; y < s; y++) {
+        uint8_t *dst = logo_bmp + 54 + (uint64_t)(s - 1 - y) * row;
+        uint64_t v = ((uint64_t)y * HYPERWIN_LOGO_SIZE << 16) / s;
+        for (x = 0; x < s; x++) {
+            uint64_t u = ((uint64_t)x * HYPERWIN_LOGO_SIZE << 16) / s;
+            dst[x * 3] = logo_sample(u, v, 2);               /* BMP rows are blue, green, red */
+            dst[x * 3 + 1] = logo_sample(u, v, 1);
+            dst[x * 3 + 2] = logo_sample(u, v, 0);
+        }
+    }
+    logo_s = s;
+    logo_x = (mode_info.width - s) / 2;
+    logo_y = mode_info.height / 3 > s / 2 ? mode_info.height / 3 - s / 2 : 0;
+}
+
+/* The logo into the frame where BGRT says it is (after a clear too: Windows trusts the screen to still show it). */
+static void logo_paint(void)
+{
+    struct gop_pixel *fb = (struct gop_pixel *)mode.frame_buffer_base;
+    uint32_t row = (logo_s * 3 + 3) & ~3u, x, y;
+    if (!logo_bmp || !fb) return;
+    for (y = 0; y < logo_s; y++) {
+        const uint8_t *src = logo_bmp + 54 + (uint64_t)(logo_s - 1 - y) * row;
+        struct gop_pixel *dst = fb + (uint64_t)(logo_y + y) * FB_WIDTH + logo_x;
+        for (x = 0; x < logo_s; x++) {
+            dst[x].blue = src[x * 3];
+            dst[x].green = src[x * 3 + 1];
+            dst[x].red = src[x * 3 + 2];
+            dst[x].reserved = 0;
+        }
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+
+/* BGRT (ACPI 6.x, 5.2.23) through the firmware's ACPI table protocol, which adds it to the XSDT. */
+#pragma pack(push, 1)
+struct acpi_bgrt {
+    char signature[4];
+    uint32_t length;
+    uint8_t revision, checksum;
+    char oem_id[6], oem_table_id[8];
+    uint32_t oem_revision, creator_id, creator_revision;
+    uint16_t version;
+    uint8_t status, image_type;
+    uint64_t image_address;
+    uint32_t image_x, image_y;
+};
+#pragma pack(pop)
+_Static_assert(sizeof(struct acpi_bgrt) == 56, "BGRT is 56 bytes");
+static const struct efi_guid acpi_table_protocol_guid = {
+    0xffe06bdd, 0x6107, 0x46a6, {0x7b, 0xb2, 0x5a, 0x9c, 0x7e, 0xc5, 0x27, 0x5c}
+};
+typedef uint64_t (*acpi_install_table)(void *self, const void *table, uint64_t size, uint64_t *key);
+
+static uint64_t logo_install_bgrt(void)
+{
+    efi_locate_protocol locate = *(efi_locate_protocol *)((uint8_t *)boot_services + 24 + 37 * 8);
+    void *acpi = 0;
+    uint64_t key = 0;
+    uint8_t sum = 0;
+    uint32_t i;
+    struct acpi_bgrt t = {{'B', 'G', 'R', 'T'}, sizeof t, 1, 0, {'H', 'Y', 'P', 'W', 'I', 'N'},
+                          {'H', 'Y', 'P', 'E', 'R', 'W', 'I', 'N'}, 1, 0x4e575948 /* "HYWN" */, 1, 1, 1 /* shown */, 0 /* BMP */,
+                          (uint64_t)logo_bmp, logo_x, logo_y};
+    if (!logo_bmp) return EFI_UNSUPPORTED;
+    for (i = 0; i < sizeof t; i++) sum += ((const uint8_t *)&t)[i];
+    t.checksum = (uint8_t)-sum;
+    if (locate(&acpi_table_protocol_guid, 0, &acpi) || !acpi) return EFI_UNSUPPORTED;
+    return (*(acpi_install_table *)acpi)(acpi, &t, sizeof t, &key);
 }
 
 static uint64_t query_mode(struct gop_protocol *self, uint32_t requested, uint64_t *size, struct gop_info **info)
@@ -174,6 +318,7 @@ static uint64_t set_mode(struct gop_protocol *self, uint32_t requested)
         frame[i * 4u + 3u] = 0;
     }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    logo_paint();
     return 0;
 }
 
@@ -249,6 +394,9 @@ uint64_t GopDriverEntry(void *image, void *system)
     mode.size_of_info = sizeof(mode_info);
     mode.frame_buffer_base = (uint64_t)h + hw_frame_off(h, __atomic_load_n(&h->front, __ATOMIC_ACQUIRE));
     mode.frame_buffer_size = (uint64_t)h->stride * h->height;
+    logo_build();
+    logo_paint();
+    output(logo_install_bgrt() == 0 ? "boot logo shown, BGRT installed\r\n" : "boot logo: no BGRT\r\n");
     memory_path.start = mode.frame_buffer_base;
     memory_path.end = mode.frame_buffer_base + mode.frame_buffer_size - 1;
     /* Publish a discoverable display handle with its own memory-mapped path.

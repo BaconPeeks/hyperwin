@@ -23,6 +23,8 @@
 #include <string.h>
 
 #include <algorithm>
+#include <map>
+#include <set>
 #include <chrono>
 #include <set>
 #include <string>
@@ -107,6 +109,79 @@ struct ImgInfo {
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
     bool drawn = false;
 };
+
+// Per draw, averaged over the capture's draws: how much of each kind of work its vertex and fragment shaders hold
+// (static instruction counts, loops counted once), and which float rules they ask for.
+static void print_shader_stats(const std::unordered_map<uint64_t, std::vector<uint32_t>>& code,
+                               const std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>>& stages,
+                               const std::unordered_map<uint64_t, uint64_t>& draws) {
+    static const char* kKinds[] = {"instructions", "fmul", "fadd/fsub", "fdiv", "dot", "vector/composite", "image sample",
+                                   "ext math", "normalize", "pow/exp/log", "sqrt", "fract/floor", "mix/clamp/min/max",
+                                   "float arithmetic with NoContraction", "float arithmetic", "branches", "discard"};
+    constexpr int N = sizeof kKinds / sizeof *kKinds;
+    for (int stage = 0; stage < 2; stage++) {
+        double sum[N] = {};
+        uint64_t total = 0, modules_seen = 0, relaxed = 0, float16 = 0;
+        std::map<uint32_t, uint64_t> modes;
+        std::set<uint64_t> seen;
+        for (const auto& d : draws) {
+            auto st = stages.find(d.first);
+            if (st == stages.end()) continue;
+            const uint64_t mid = stage ? st->second.second : st->second.first;
+            auto it = code.find(mid);
+            if (it == code.end() || it->second.size() < 5) continue;
+            const std::vector<uint32_t>& w = it->second;
+            double n[N] = {};
+            std::set<uint32_t> nc, arith;
+            bool rel = false, f16 = false;
+            std::set<uint32_t> mm;
+            for (size_t i = 5; i < w.size();) {
+                const uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+                if (!len || i + len > w.size()) break;
+                if (op == 71 && len >= 3 && w[i + 2] == 42) nc.insert(w[i + 1]);        // OpDecorate NoContraction
+                if (op == 71 && len >= 3 && w[i + 2] == 0) rel = true;                   // RelaxedPrecision
+                if (op == 22 && len >= 3 && w[i + 2] == 16) f16 = true;                  // OpTypeFloat 16
+                if (op == 16 && len >= 3 && w[i + 2] >= 4459 && w[i + 2] <= 4463) mm.insert(w[i + 2]);
+                n[0]++;
+                const bool fa = op == 129 || op == 131 || op == 133 || op == 136 || op == 142 || op == 143 || op == 145 || op == 148;
+                if (fa && len >= 3) arith.insert(w[i + 2]);
+                if (op == 133 || op == 142 || op == 143) n[1]++;
+                if (op == 129 || op == 131) n[2]++;
+                if (op == 136) n[3]++;
+                if (op == 148) n[4]++;
+                if (op >= 79 && op <= 82) n[5]++;
+                if (op >= 87 && op <= 97) n[6]++;
+                if (op == 12 && len >= 5) {
+                    const uint32_t f = w[i + 4];
+                    n[7]++;
+                    if (f == 69) n[8]++;
+                    if (f >= 26 && f <= 30) n[9]++;
+                    if (f == 31 || f == 32) n[10]++;
+                    if (f == 8 || f == 10) n[11]++;
+                    if (f == 37 || f == 40 || f == 43 || f == 46) n[12]++;
+                }
+                if (op == 250 || op == 251) n[15]++;
+                if (op == 252 || op == 5380) n[16]++;
+                i += len;
+            }
+            for (uint32_t id : arith) n[13] += nc.count(id);
+            n[14] = double(arith.size());
+            for (int k = 0; k < N; k++) sum[k] += n[k] * double(d.second);
+            total += d.second;
+            if (seen.insert(mid).second) {
+                modules_seen++;
+                relaxed += rel;
+                float16 += f16;
+                for (uint32_t m : mm) modes[m]++;
+            }
+        }
+        printf("vkreplay: STATS %s shaders: %llu draws, %llu modules, %llu with RelaxedPrecision, %llu with 16-bit floats\n",
+               stage ? "fragment" : "vertex", (unsigned long long)total, (unsigned long long)modules_seen,
+               (unsigned long long)relaxed, (unsigned long long)float16);
+        for (const auto& m : modes) printf("vkreplay: STATS   float execution mode %u in %llu modules\n", m.first, (unsigned long long)m.second);
+        for (int k = 0; k < N; k++) printf("vkreplay: STATS   %-36s %.1f per draw\n", kKinds[k], total ? sum[k] / double(total) : 0.0);
+    }
+}
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -404,16 +479,30 @@ int main(int argc, char** argv) {
     std::unordered_map<uint64_t, VkDescriptorSet> dsets;
     std::unordered_map<uint64_t, VkQueryPool> qpools;
 
+    // Uploads and readbacks get their own command buffer: `cmd` holds the captured submit being recorded.
+    VkCommandBuffer once_cmd = VK_NULL_HANDLE;
+    pfn_vkAllocateCommandBuffers(dev, &cbai, &once_cmd);
+    // VKREPLAY_LOOPS=n: keep each submit's command buffer and, after the pictures are saved, run them all again n
+    // times, to time the frames without pipeline creation, uploads and recording. The pictures come from the first run.
+    const int loops = getenv("VKREPLAY_LOOPS") ? atoi(getenv("VKREPLAY_LOOPS")) : 0;
+    std::vector<VkCommandBuffer> kept;
+    double first_run_ms = 0, pipeline_ms = 0;
+    uint64_t color_load = 0, color_pass = 0, depth_load = 0, depth_store = 0;
+    std::unordered_map<uint64_t, std::vector<VkAttachmentDescription>> rp_atts;
+    auto ms_since = [](std::chrono::steady_clock::time_point t) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+    };
+
     auto run_oneshot = [&](auto&& fn) {
-        pfn_vkResetCommandBuffer(cmd, 0);
+        pfn_vkResetCommandBuffer(once_cmd, 0);
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        pfn_vkBeginCommandBuffer(cmd, &bi);
-        fn(cmd);
-        pfn_vkEndCommandBuffer(cmd);
+        pfn_vkBeginCommandBuffer(once_cmd, &bi);
+        fn(once_cmd);
+        pfn_vkEndCommandBuffer(once_cmd);
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1;
-        si.pCommandBuffers = &cmd;
+        si.pCommandBuffers = &once_cmd;
         pfn_vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
         pfn_vkQueueWaitIdle(queue);
     };
@@ -455,6 +544,14 @@ int main(int argc, char** argv) {
     }
 
     uint32_t n_submits = 0, n_draws = 0, n_draws_skipped = 0, n_rps = 0, n_pipe_fail = 0;
+    // VKREPLAY_STATS: what the capture's shaders do, weighted by the draws that use them, as text only (the shaders are
+    // the game's and stay in the capture). For sizing the synthetic shaders of icd/frameprobe.cpp.
+    const bool stats = getenv("VKREPLAY_STATS") != nullptr;
+    std::unordered_map<uint64_t, std::vector<uint32_t>> code_of;
+    std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> stages_of;  // pipeline -> vertex, fragment module
+    std::unordered_map<uint64_t, uint64_t> draws_of;                         // pipeline -> draws
+    uint64_t bound_gfx = 0;
+    std::map<std::pair<uint64_t, uint64_t>, uint64_t> barrier_kinds;  // (source stages, destination stages) -> barriers
     uint32_t max_submit = getenv("VKREPLAY_MAX_SUBMIT") ? uint32_t(atoi(getenv("VKREPLAY_MAX_SUBMIT"))) : 0u;
     uint32_t max_rp = getenv("VKREPLAY_MAX_RP") ? uint32_t(atoi(getenv("VKREPLAY_MAX_RP"))) : 0u;
     bool in_submit = false;
@@ -639,6 +736,7 @@ int main(int argc, char** argv) {
             ci.codeSize = sz; ci.pCode = code.data();
             VkShaderModule m = VK_NULL_HANDLE;
             if (pfn_vkCreateShaderModule(dev, &ci, nullptr, &m) == VK_SUCCESS) shaders[id] = m;
+            if (stats) code_of[id] = code;
             break;
         }
         case REC_CREATE_DSL: {
@@ -710,7 +808,7 @@ int main(int argc, char** argv) {
             ci.subpassCount = sc; ci.pSubpasses = subs.data();
             ci.dependencyCount = dc; ci.pDependencies = deps.data();
             VkRenderPass rp = VK_NULL_HANDLE;
-            if (pfn_vkCreateRenderPass(dev, &ci, nullptr, &rp) == VK_SUCCESS) rps[id] = rp;
+            if (pfn_vkCreateRenderPass(dev, &ci, nullptr, &rp) == VK_SUCCESS) rps[id] = rp, rp_atts[id] = atts;
             break;
         }
         case REC_CREATE_FRAMEBUFFER: {
@@ -727,7 +825,12 @@ int main(int argc, char** argv) {
             ci.renderPass = rps[rpid]; ci.attachmentCount = vc; ci.pAttachments = vs.data();
             ci.width = w; ci.height = h; ci.layers = layers;
             VkFramebuffer fb = VK_NULL_HANDLE;
-            if (ci.renderPass && pfn_vkCreateFramebuffer(dev, &ci, nullptr, &fb) == VK_SUCCESS) {
+            bool whole = ci.renderPass != VK_NULL_HANDLE;
+            for (VkImageView v : vs) whole = whole && v != VK_NULL_HANDLE;
+            if (!whole)  // the driver reads through a missing view and dies
+                fprintf(stderr, "vkreplay: framebuffer %llu skipped (render pass %s, %u attachments, one missing)\n",
+                        (unsigned long long)id, ci.renderPass ? "ok" : "missing", vc);
+            if (whole && pfn_vkCreateFramebuffer(dev, &ci, nullptr, &fb) == VK_SUCCESS) {
                 fbs[id] = fb;
                 fb_imgs[id] = std::move(iids);
             }
@@ -748,7 +851,10 @@ int main(int argc, char** argv) {
                 stages[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
                 stages[i].flags = r.u32();
                 stages[i].stage = VkShaderStageFlagBits(r.u32());
-                stages[i].module = shaders[r.u64()];
+                const uint64_t mid = r.u64();
+                stages[i].module = shaders[mid];
+                if (stats && stages[i].stage == VK_SHADER_STAGE_VERTEX_BIT) stages_of[id].first = mid;
+                if (stats && stages[i].stage == VK_SHADER_STAGE_FRAGMENT_BIT) stages_of[id].second = mid;
                 if (!stages[i].module) mods_ok = false;
                 names[i] = r.str();
                 stages[i].pName = names[i].c_str();
@@ -842,7 +948,9 @@ int main(int argc, char** argv) {
             ci.subpass = r.u32();
             VkPipeline pipe = VK_NULL_HANDLE;
             if (mods_ok && ci.layout && ci.renderPass) {
+                const auto t = std::chrono::steady_clock::now();
                 VkResult pr = pfn_vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, nullptr, &pipe);
+                pipeline_ms += ms_since(t);
                 if (pr == VK_SUCCESS && pipe) pipes[id] = pipe;
                 else n_pipe_fail++;
             }
@@ -940,9 +1048,10 @@ int main(int argc, char** argv) {
             break;
         }
         case REC_SUBMIT_BEGIN: {
-            pfn_vkResetCommandBuffer(cmd, 0);
+            if (loops) pfn_vkAllocateCommandBuffers(dev, &cbai, &cmd);
+            else pfn_vkResetCommandBuffer(cmd, 0);
             VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            bi.flags = loops ? 0 : VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             pfn_vkBeginCommandBuffer(cmd, &bi);
             in_submit = true;
             in_rp = false;
@@ -958,8 +1067,11 @@ int main(int argc, char** argv) {
                 VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
                 si.commandBufferCount = 1;
                 si.pCommandBuffers = &cmd;
+                const auto t = std::chrono::steady_clock::now();
                 pfn_vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
                 pfn_vkQueueWaitIdle(queue);
+                first_run_ms += ms_since(t);
+                if (loops) kept.push_back(cmd);
                 in_submit = false;
                 if (max_submit && n_submits >= max_submit) goto done_replay;
             }
@@ -979,6 +1091,15 @@ int main(int argc, char** argv) {
                 pfn_vkCmdBeginRenderPass(cmd, &bi, contents);
                 in_rp = true;
                 n_rps++;
+                for (const VkAttachmentDescription& a : rp_atts[rpid]) {
+                    if (is_depth_fmt(a.format)) {
+                        depth_load += a.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
+                        depth_store += a.storeOp == VK_ATTACHMENT_STORE_OP_STORE;
+                    } else {
+                        color_pass++;
+                        color_load += a.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
+                    }
+                }
                 for (uint64_t iid : fb_imgs[fbid]) {
                     if (imgs.count(iid) && !is_depth_fmt(imgs[iid].ci.format)) imgs[iid].drawn = true;
                 }
@@ -1006,6 +1127,7 @@ int main(int argc, char** argv) {
             break;
         case REC_CMD_BIND_PIPE: {
             auto bp = VkPipelineBindPoint(r.u32()); uint64_t pid = r.u64();
+            if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS) bound_gfx = pid;
             if (in_submit && pipes.count(pid) && pipes[pid]) {
                 pfn_vkCmdBindPipeline(cmd, bp, pipes[pid]);
                 if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS) gfx_pipe_bound = true;
@@ -1079,13 +1201,13 @@ int main(int argc, char** argv) {
         case REC_CMD_SET_STENCIL_WRITE: { uint32_t f = r.u32(), v = r.u32(); if (in_submit) pfn_vkCmdSetStencilWriteMask(cmd, f, v); break; }
         case REC_CMD_DRAW: {
             uint32_t a = r.u32(), b = r.u32(), c = r.u32(), d = r.u32();
-            if (in_submit && in_rp && gfx_pipe_bound) { pfn_vkCmdDraw(cmd, a, b, c, d); n_draws++; }
+            if (in_submit && in_rp && gfx_pipe_bound) { pfn_vkCmdDraw(cmd, a, b, c, d); n_draws++; if (stats) draws_of[bound_gfx]++; }
             else n_draws_skipped++;
             break;
         }
         case REC_CMD_DRAW_INDEXED: {
             uint32_t a = r.u32(), b = r.u32(), c = r.u32(); int32_t d = r.i32(); uint32_t e = r.u32();
-            if (in_submit && in_rp && gfx_pipe_bound) { pfn_vkCmdDrawIndexed(cmd, a, b, c, d, e); n_draws++; }
+            if (in_submit && in_rp && gfx_pipe_bound) { pfn_vkCmdDrawIndexed(cmd, a, b, c, d, e); n_draws++; if (stats) draws_of[bound_gfx]++; }
             else n_draws_skipped++;
             break;
         }
@@ -1165,6 +1287,7 @@ int main(int argc, char** argv) {
         }
         case REC_CMD_BARRIER: {
             uint32_t ss = r.u32(), ds = r.u32(), df = r.u32();
+            if (stats && in_submit) barrier_kinds[{ss, ds}]++;
             uint32_t mc = r.u32(); std::vector<VkMemoryBarrier> mb(mc); for (uint32_t i = 0; i < mc; i++) mb[i] = r.pod<VkMemoryBarrier>();
             uint32_t bc = r.u32(); std::vector<VkBufferMemoryBarrier> bb;
             for (uint32_t i = 0; i < bc; i++) {
@@ -1310,5 +1433,31 @@ done_replay:
     double secs = std::chrono::duration<double>(t1 - t0).count();
     printf("vkreplay: DONE in %.2fs (%u submits, %u renderpasses, %u draws, %u pipeline_fails, %d RTs dumped)\n",
            secs, n_submits, n_rps, n_draws, n_pipe_fail, rt_idx);
+    printf("vkreplay: attachments: %llu colour (%llu loaded), %llu depth loads, %llu depth stores\n",
+           (unsigned long long)color_pass, (unsigned long long)color_load, (unsigned long long)depth_load,
+           (unsigned long long)depth_store);
+    if (stats) print_shader_stats(code_of, stages_of, draws_of);
+    if (stats)
+        for (const auto& k : barrier_kinds)
+            printf("vkreplay: STATS barrier source stages 0x%llx destination 0x%llx: %llu\n", (unsigned long long)k.first.first,
+                   (unsigned long long)k.first.second, (unsigned long long)k.second);
+    printf("vkreplay: TIME pipelines %.1f ms, first run of the submits %.2f ms\n", pipeline_ms, first_run_ms);
+    if (loops && !kept.empty()) {
+        std::vector<double> t;
+        for (int k = 0; k < loops; k++) {
+            const auto t0k = std::chrono::steady_clock::now();
+            for (VkCommandBuffer& cb : kept) {
+                VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                si.commandBufferCount = 1;
+                si.pCommandBuffers = &cb;
+                if (pfn_vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) { printf("vkreplay: loop submit failed\n"); return 1; }
+            }
+            if (pfn_vkQueueWaitIdle(queue) != VK_SUCCESS) { printf("vkreplay: device lost in loop %d\n", k); return 1; }
+            t.push_back(ms_since(t0k));
+        }
+        std::sort(t.begin(), t.end());
+        printf("vkreplay: TIME warm, %d loops of %zu submits: median %.2f ms, best %.2f ms, worst %.2f ms\n", loops, kept.size(),
+               t[t.size() / 2], t.front(), t.back());
+    }
     return 0;
 }

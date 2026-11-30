@@ -4,6 +4,7 @@
 #include "packfat.h"
 #include "bcd_testsign.h"
 #include "ring.h"
+#include "hwgpu_ring.h"
 
 static struct hw_tpm tpm;
 static int ready;
@@ -88,6 +89,15 @@ Java_dev_hyperwin_app_WindowBridge_nativeConfigureCpuTopology(
     if (effv) (*env)->ReleaseByteArrayElements(env, eff_class, effv, JNI_ABORT);
 }
 
+JNIEXPORT void JNICALL
+Java_dev_hyperwin_app_WindowBridge_nativeSetCpuMask(JNIEnv *env, jclass cls, jobject buffer, jlong mask)
+{
+    struct hw_header *h = (*env)->GetDirectBufferAddress(env, buffer);
+    (void)cls;
+    if (!ready || !h) return;
+    h->cpu_enable_mask = (uint64_t)mask;
+}
+
 /* The Windows screen size for the indirect display (hw_abi.h): the size chosen in the app and the phone's
  * own. ask != 0 means Windows is running and should switch to it now. */
 JNIEXPORT void JNICALL
@@ -102,6 +112,35 @@ Java_dev_hyperwin_app_WindowBridge_nativeSetScreen(JNIEnv *env, jclass cls, jobj
     h->screen_want_width = (uint32_t)width;
     __atomic_store_n(&h->screen_want_height, (uint32_t)height, __ATOMIC_RELEASE);
     if (ask) __atomic_add_fetch(&h->screen_seq, 1, __ATOMIC_RELEASE);
+}
+
+/* The screen modes Windows is offered (hw_abi.h, mode block): the shape's sizes and the phone's rate. The
+ * display driver reads them when it starts. The magic goes last, so a half-written block is never taken. */
+JNIEXPORT void JNICALL
+Java_dev_hyperwin_app_WindowBridge_nativeSetModes(JNIEnv *env, jclass cls, jobject buffer, jint refresh_hz,
+                                                  jint shape_w, jint shape_h, jint default_index,
+                                                  jintArray widths, jintArray heights)
+{
+    struct hw_header *h = (*env)->GetDirectBufferAddress(env, buffer);
+    (void)cls;
+    if (!h || !widths || !heights) return;
+    jsize n = (*env)->GetArrayLength(env, widths);
+    if (n != (*env)->GetArrayLength(env, heights) || n < 1 || n > (jsize)HW_MODE_MAX) return;
+    jint w[HW_MODE_MAX], ht[HW_MODE_MAX];
+    (*env)->GetIntArrayRegion(env, widths, 0, n, w);
+    (*env)->GetIntArrayRegion(env, heights, 0, n, ht);
+    __atomic_store_n(&h->mode_magic, 0u, __ATOMIC_RELEASE);
+    h->mode_refresh_hz = (uint16_t)refresh_hz;
+    h->mode_count = (uint16_t)n;
+    h->mode_default = (uint16_t)default_index;
+    h->mode_shape_w = (uint16_t)shape_w;
+    h->mode_shape_h = (uint16_t)shape_h;
+    h->mode_reserved = 0;
+    for (jsize i = 0; i < (jsize)HW_MODE_MAX; i++) {
+        h->modes[i].w = i < n ? (uint16_t)w[i] : 0;
+        h->modes[i].h = i < n ? (uint16_t)ht[i] : 0;
+    }
+    __atomic_store_n(&h->mode_magic, HW_MODE_MAGIC, __ATOMIC_RELEASE);
 }
 
 JNIEXPORT jint JNICALL
@@ -234,11 +273,15 @@ JNIEXPORT jint JNICALL
 Java_dev_hyperwin_app_WindowBridge_nativePresent(JNIEnv *env, jclass cls, jobject windowBuffer)
 {
     struct hw_header *h = (*env)->GetDirectBufferAddress(env, windowBuffer);
+    jlong window_bytes = (*env)->GetDirectBufferCapacity(env, windowBuffer);
     ANativeWindow_Buffer out;
     const uint8_t *src;
     uint32_t bytes, front, y, row, first, last;
     int rc = -1;
     (void)cls;
+    if (h && window_bytes >= (jlong)HW_WINDOW_SIZE && hwgpu_ring_valid(h) &&
+        __atomic_load_n(&hwgpu_hdr(h)->scanout_visible, __ATOMIC_ACQUIRE) != 0)
+        return 0;
     if (!ready || !h || !hw_mode_ok(h)) return -1;
     front = __atomic_load_n(&h->front, __ATOMIC_ACQUIRE);
     if (front > 1 || (!(__atomic_load_n(&h->guest_flags, __ATOMIC_ACQUIRE) & HW_GUEST_GOP) &&
@@ -294,6 +337,26 @@ Java_dev_hyperwin_app_WindowBridge_nativePresent(JNIEnv *env, jclass cls, jobjec
 out:
     pthread_mutex_unlock(&present_lock);
     return rc;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_dev_hyperwin_app_WindowBridge_nativeScanoutVisible(JNIEnv *env, jclass cls, jobject windowBuffer)
+{
+    void *buffer = (*env)->GetDirectBufferAddress(env, windowBuffer);
+    jlong capacity = (*env)->GetDirectBufferCapacity(env, windowBuffer);
+    (void)cls;
+    return buffer && capacity >= (jlong)HW_WINDOW_SIZE && hwgpu_ring_valid(buffer) &&
+           __atomic_load_n(&hwgpu_hdr(buffer)->scanout_visible, __ATOMIC_ACQUIRE) != 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_dev_hyperwin_app_WindowBridge_nativeClearScanoutVisible(JNIEnv *env, jclass cls, jobject windowBuffer)
+{
+    void *buffer = (*env)->GetDirectBufferAddress(env, windowBuffer);
+    jlong capacity = (*env)->GetDirectBufferCapacity(env, windowBuffer);
+    (void)cls;
+    if (buffer && capacity >= (jlong)HW_WINDOW_SIZE && hwgpu_ring_valid(buffer))
+        __atomic_store_n(&hwgpu_hdr(buffer)->scanout_visible, 0u, __ATOMIC_RELEASE);
 }
 
 JNIEXPORT jint JNICALL

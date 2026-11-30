@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds the Windows Vulkan driver: Mesa's gfxstream encoder with the HyperWin ring backend
-# (windows.patch), plus vktest.exe, SweetCider's triangle check, to run inside Windows. The driver
+# (windows.patch). If SweetCider's sibling repo is present, also builds its vktest.exe checks. The driver
 # is ARM64X (gpu/guest/arm64x): ARM64 apps and x64 apps under emulation both load it.
 #   gpu/guest/mesa/build.sh [workdir]
 # Output in gpu/work/out/: vulkan_hwgpu.dll, vulkan_hwgpu.json, the same as _x86 for 32-bit programs, vktest.exe.
@@ -20,7 +20,8 @@ if [ ! -d "$SRC/.git" ]; then
   git -C "$SRC" apply "$HERE/windows.patch"
 fi
 mkdir -p "$SRC/src/gfxstream/guest/platform/windows/hwgpu"
-cp "$ROOT/gpu/include/"{hwgpu_ring.h,hwgpu_ioctl.h,sgpu_proto.h} "$ROOT/include/"{hw_wddm.h,hww_user.h} "$SRC/src/gfxstream/guest/platform/windows/hwgpu/"
+cp "$ROOT/gpu/include/"{hwgpu_ring.h,hwgpu_ioctl.h,sgpu_proto.h} "$ROOT/include/hw_wddm.h" "$SRC/src/gfxstream/guest/platform/windows/hwgpu/"
+cp "$HERE/hww_user_dual.h" "$SRC/src/gfxstream/guest/platform/windows/hwgpu/hww_user.h"
 
 "$HERE/../arm64x/cross.sh" "$WORK/arm64x.ini"
 # --gc-sections and vk_util.c's SPIR-V helpers: see the vulkan/meson.build hunk in windows.patch.
@@ -78,13 +79,15 @@ cat > "$WORK/shim/dlfcn.h" <<'H'
 #define dlerror() "LoadLibrary failed"
 H
 VKTEST=$ROOT/../sweetcider-gpu/tools/gfxstream-guest/vktest
-"$T/aarch64-w64-mingw32-clang" -std=c11 -O1 -I"$WORK/shim" -I"$SRC/include" -I"$VKTEST" \
-  -o "$OUT/vktest.exe" "$VKTEST/vktest.c"
-# The same check as an x64 program, which Windows runs under emulation: it loads the ARM64EC half
-# of the driver.
-"$T/x86_64-w64-mingw32-clang" -std=c11 -O1 -I"$WORK/shim" -I"$SRC/include" -I"$VKTEST" \
-  -o "$OUT/vktest-x64.exe" "$VKTEST/vktest.c"
-# And as a 32-bit program, through the 32-bit loader and VulkanDriverNameWow.
-"$T/i686-w64-mingw32-clang" -std=c11 -O1 -I"$WORK/shim" -I"$SRC/include" -I"$VKTEST" \
-  -o "$OUT/vktest-x86.exe" "$VKTEST/vktest.c"
+if [ -f "$VKTEST/vktest.c" ]; then
+  "$T/aarch64-w64-mingw32-clang" -std=c11 -O1 -I"$WORK/shim" -I"$SRC/include" -I"$VKTEST" \
+    -o "$OUT/vktest.exe" "$VKTEST/vktest.c"
+  # The same check as an x64 program, which Windows runs under emulation: it loads the ARM64EC half
+  # of the driver.
+  "$T/x86_64-w64-mingw32-clang" -std=c11 -O1 -I"$WORK/shim" -I"$SRC/include" -I"$VKTEST" \
+    -o "$OUT/vktest-x64.exe" "$VKTEST/vktest.c"
+  # And as a 32-bit program, through the 32-bit loader and VulkanDriverNameWow.
+  "$T/i686-w64-mingw32-clang" -std=c11 -O1 -I"$WORK/shim" -I"$SRC/include" -I"$VKTEST" \
+    -o "$OUT/vktest-x86.exe" "$VKTEST/vktest.c"
+fi
 ls -la "$OUT"

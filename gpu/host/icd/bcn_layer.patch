@@ -215,3 +215,38 @@ index 4a7ded1..84b2051 100755
      PFN_vkGetPhysicalDeviceSparseImageFormatProperties
          GetPhysicalDeviceSparseImageFormatProperties;
      PFN_vkGetPhysicalDeviceProperties GetPhysicalDeviceProperties;
+
+diff --git a/src/command_buffer.cpp b/src/command_buffer.cpp
+index 766f85a..69a5761 100755
+--- a/src/command_buffer.cpp
++++ b/src/command_buffer.cpp
+@@ -85,8 +85,14 @@ BCnLayer_CmdCopyBufferToImage(VkCommandBuffer commandBuffer,
+-	struct command_buffer *cb = get_command_buffer(commandBuffer);
+-	struct device *dev = cb->device;
+-	struct image *img = find_image(dstImage);
+-	struct buffer *buf = find_buffer(srcBuffer);
+-	VkFormat format = img->format;
+-	int texel_size = is_bc6(format) ? 8 : 4;
+-
+-	table = dev->table;
++	struct command_buffer *cb;
++	struct device *dev;
++	struct image *img;
++	struct buffer *buf;
++	{
++		scoped_lock l(global_lock);
++		cb = get_command_buffer(commandBuffer);
++		if (!cb || !cb->device)
++			return;
++		dev = cb->device;
++		table = dev->table;
++		img = find_image(dstImage);
++		buf = find_buffer(srcBuffer);
++	}
+@@ -94 +100 @@ BCnLayer_CmdCopyBufferToImage(VkCommandBuffer commandBuffer,
+-	if (!img || !buf || !is_supported_bcn_format(dev, format)) {
++	if (!img || !buf || !is_supported_bcn_format(dev, img->format)) {
+@@ -98,0 +105,3 @@ BCnLayer_CmdCopyBufferToImage(VkCommandBuffer commandBuffer,
++
++	VkFormat format = img->format;
++	int texel_size = is_bc6(format) ? 8 : 4;

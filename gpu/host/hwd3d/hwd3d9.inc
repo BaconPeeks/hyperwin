@@ -3,27 +3,51 @@
 // IDirect3DDevice9. Included by hwd3d.cpp. Every object is a handle into the channel's D9State table,
 // checked for its kind on every use.
 
+constexpr uint32_t kShadowKeep = 64u << 20;
+
 struct D9State {
     IDirect3D9Ex* d3d = nullptr;
     std::vector<IUnknown*> objs{nullptr};   // handle 0 stays empty
     std::vector<uint8_t> kinds{0};
     std::vector<uint32_t> levels{0};        // textures: their level count (subresource = face * levels + level)
     std::vector<uint32_t> owner{0};         // the device handle each object belongs to
+    // Buffers that stand in for the program's system-memory ones (lockable == HWD3D9_LOCKABLE_SHADOW): the driver sends,
+    // before every draw, the range that draw reads. They are made DYNAMIC | WRITEONLY so DXVK maps them directly: a
+    // copy into a GPU-only buffer has to end the render pass, and on the phone's GPU a render pass per draw is a GPU
+    // round trip per draw. A write never touches bytes an earlier draw may still read: a write that overlaps what was
+    // written since the buffer's last rename renames it (DISCARD), and the new name is first filled with the whole
+    // buffer as last written (shadow_copy), so it always equals the program's buffer, including vertices a draw reads
+    // beyond the range it declared. Bytes that did not change are not written at all.
+    std::vector<uint8_t> shadow{0};
+    std::vector<std::vector<uint8_t>> shadow_copy{{}};
+    std::vector<uint32_t> shadow_lo{0}, shadow_hi{0};   // written since the last rename (one span, conservative)
+    // Above kShadowKeep bytes there is no copy: such a buffer is renamed at its first write after each draw instead.
+    std::vector<uint64_t> shadow_epoch{0};
+    uint64_t draws = 1;
+    uint64_t shadow_renames = 0, shadow_writes = 0, shadow_same = 0;
     IDirect3DSurface9* read_tmp = nullptr;  // cached systemmem staging surface for HWD3D9_READ
     IDirect3DDevice9Ex* read_dev = nullptr;
     UINT read_w = 0, read_h = 0;
     D3DFORMAT read_fmt = D3DFMT_UNKNOWN;
+    struct Share {                          // HWD3D9_SHARE: a surface's shared buffer and the image over it
+        uint32_t res, sub, dev, id;         // on the device that owns the surface
+        Chan::ScanRingBuf img;
+    };
+    std::vector<Share> shares;
+    int collapse = -1, merge = -1;          // debug.hwd3d9.collapse and .merge, read at the first batch
 };
 
 enum { D9K_NONE, D9K_DEV, D9K_TEX, D9K_CUBE, D9K_VOL, D9K_SURF, D9K_VB, D9K_IB, D9K_VS, D9K_PS, D9K_DECL, D9K_QUERY };
 
 const Dxvk& chan_dxvk(Chan& c);
 PFN_vkGetInstanceProcAddr vk_gipa(bool desktop);
+void d9_idle(IDirect3DDevice9* dev);
+void d9_drop_shares(Chan& c, uint32_t dev, uint32_t res);
 
 IDirect3D9Ex* create_d3d9ex(Chan& c, UINT v) {
     const Dxvk& dx = chan_dxvk(c);
     if (!dx.create9ex) return nullptr;
-    dx.apply_program(c.exe, c.conf);
+    dx.apply_program(c.exe, c.conf, !c.is_desktop);
     IDirect3D9Ex* d = nullptr;
     return SUCCEEDED(dx.create9ex(v, &d)) ? d : nullptr;
 }
@@ -35,12 +59,20 @@ uint32_t d9_put(D9State& s, IUnknown* o, uint8_t kind, uint32_t dev, uint32_t le
             s.kinds[i] = kind;
             s.levels[i] = levels;
             s.owner[i] = dev;
+            s.shadow[i] = 0;
+            s.shadow_copy[i].clear();
+            s.shadow_copy[i].shrink_to_fit();
             return i;
         }
     s.objs.push_back(o);
     s.kinds.push_back(kind);
     s.levels.push_back(levels);
     s.owner.push_back(dev);
+    s.shadow.push_back(0);
+    s.shadow_epoch.push_back(0);
+    s.shadow_copy.emplace_back();
+    s.shadow_lo.push_back(0);
+    s.shadow_hi.push_back(0);
     return uint32_t(s.objs.size() - 1);
 }
 
@@ -49,14 +81,37 @@ template <class T> T* d9_get(D9State* s, uint32_t h, uint8_t kind) {
     return static_cast<T*>(s->objs[h]);
 }
 
+// The scanout ring's images and memory belong to the device that made them: free them while it still
+// lives. The last copy into them may still be on the GPU (BlitToVkImage only submits it), so wait first.
+void d9_free_scan_ring_of(Chan& c, IUnknown* o) {
+    if (c.scan_dev != static_cast<void*>(o)) return;
+    hwgpu_host_hide_game_buffer(c.slot);
+    auto* dev = static_cast<IDirect3DDevice9Ex*>(o);
+    IDirect3DQuery9* q = nullptr;
+    if (SUCCEEDED(dev->CreateQuery(D3DQUERYTYPE_EVENT, &q))) {
+        q->Issue(D3DISSUE_END);
+        int i = 0;
+        while (i < 2000 && q->GetData(nullptr, 0, D3DGETDATA_FLUSH) == S_FALSE) usleep(1000), i++;
+        if (i == 2000) LOG("channel %u: D3D9 scanout ring wait gave up after 2000 polls", c.slot);
+        q->Release();
+    }
+    c.free_scan_ring();
+}
+
 void d9_release(Chan& c) {
     D9State* s = c.d9;
     if (!s) return;
+    for (size_t i = 1; i < s->objs.size(); i++)
+        if (s->objs[i] && s->kinds[i] == D9K_DEV) d9_free_scan_ring_of(c, s->objs[i]);
     if (s->read_tmp) {
         s->read_tmp->Release();
         s->read_tmp = nullptr;
         s->read_dev = nullptr;
     }
+    // Each device's GPU work done before anything of it goes: work still queued may read what is released.
+    for (size_t i = 1; i < s->objs.size(); i++)
+        if (s->objs[i] && s->kinds[i] == D9K_DEV) d9_idle(static_cast<IDirect3DDevice9*>(s->objs[i]));
+    d9_drop_shares(c, 0, 0);
     // Everything but the devices first, then the devices, then Direct3D.
     for (int pass = 0; pass < 2; pass++)
         for (size_t i = 1; i < s->objs.size(); i++)
@@ -97,15 +152,23 @@ uint32_t d9_format_bits(IDirect3D9Ex* d3d, D3DFORMAT f) {
         return SUCCEEDED(d3d->CheckDeviceFormat(0, D3DDEVTYPE_HAL, disp, usage, t, f));
     };
     uint32_t b = 0;
-    if (ok(0, D3DRTYPE_TEXTURE)) b |= HWD3D9_FMT_TEXTURE | HWD3D9_FMT_PLAIN;
+    if (ok(0, D3DRTYPE_TEXTURE)) b |= HWD3D9_FMT_TEXTURE;
+    if (ok(0, D3DRTYPE_SURFACE)) b |= HWD3D9_FMT_PLAIN;
     if (ok(0, D3DRTYPE_CUBETEXTURE)) b |= HWD3D9_FMT_CUBE;
     if (ok(0, D3DRTYPE_VOLUMETEXTURE)) b |= HWD3D9_FMT_VOLUME;
-    if (ok(D3DUSAGE_RENDERTARGET, D3DRTYPE_TEXTURE) || ok(D3DUSAGE_RENDERTARGET, D3DRTYPE_SURFACE)) b |= HWD3D9_FMT_RT;
-    if (ok(D3DUSAGE_DEPTHSTENCIL, D3DRTYPE_SURFACE) || ok(D3DUSAGE_DEPTHSTENCIL, D3DRTYPE_TEXTURE)) b |= HWD3D9_FMT_DS;
+    // FORMATOP has one render-target flag that combines surface and texture use.
+    // Only expose it when both host resource types pass the D3D9 query.
+    if (ok(D3DUSAGE_RENDERTARGET, D3DRTYPE_TEXTURE) && ok(D3DUSAGE_RENDERTARGET, D3DRTYPE_SURFACE))
+        b |= HWD3D9_FMT_RT;
+    // D3D9 depth-stencil usage is advertised for surfaces; a texture query does
+    // not establish that the format can back the depth-stencil surface itself.
+    if (ok(D3DUSAGE_DEPTHSTENCIL, D3DRTYPE_SURFACE)) b |= HWD3D9_FMT_DS;
     if (ok(D3DUSAGE_QUERY_SRGBREAD, D3DRTYPE_TEXTURE)) b |= HWD3D9_FMT_SRGBREAD;
     if (ok(D3DUSAGE_QUERY_SRGBWRITE, D3DRTYPE_TEXTURE)) b |= HWD3D9_FMT_SRGBWRITE;
     if (ok(D3DUSAGE_QUERY_VERTEXTEXTURE, D3DRTYPE_TEXTURE)) b |= HWD3D9_FMT_VTX_TEX;
-    if (ok(D3DUSAGE_QUERY_POSTPIXELSHADER_BLENDING, D3DRTYPE_TEXTURE)) b |= HWD3D9_FMT_BLEND;
+    // DXVK checks COLOR_ATTACHMENT_BLEND only when this query is paired with render-target use.
+    // A query-only check merely proves that the format can be sampled and over-advertises FP16 blending.
+    if (ok(D3DUSAGE_RENDERTARGET | D3DUSAGE_QUERY_POSTPIXELSHADER_BLENDING, D3DRTYPE_TEXTURE)) b |= HWD3D9_FMT_BLEND;
     if (ok(D3DUSAGE_QUERY_FILTER, D3DRTYPE_TEXTURE)) b |= HWD3D9_FMT_FILTER;
     if (ok(D3DUSAGE_AUTOGENMIPMAP, D3DRTYPE_TEXTURE)) b |= HWD3D9_FMT_AUTOGEN;
     if (f == D3DFMT_X8R8G8B8 || f == D3DFMT_R5G6B5 || f == D3DFMT_X1R5G5B5 || f == D3DFMT_A2R10G10B10)
@@ -118,14 +181,23 @@ void d9_copy_rows(uint8_t* dst, uint32_t dpitch, const uint8_t* src, uint32_t sp
     for (uint32_t y = 0; y < rows; y++) memcpy(dst + size_t(y) * dpitch, src + size_t(y) * spitch, row);
 }
 
+bool d9_frames_probe_on() {
+    thread_local int cached = -1;
+    thread_local uint32_t checks = 0;
+    if (cached < 0 || (++checks & 4095u) == 0) {
+        char on[PROP_VALUE_MAX] = "";
+        __system_property_get("debug.hwd3d.frames", on);
+        cached = on[0] == '1' ? 1 : 0;
+    }
+    return cached != 0;
+}
+
 void d9_probe_up(Chan& c, IDirect3DDevice9Ex* dev, const char* what, uint32_t type, uint32_t count, uint32_t stride,
                  const void* v, uint64_t bytes) {
-    static std::atomic<uint32_t> n{0};
-    uint32_t k = n.fetch_add(1);
+    if (!d9_frames_probe_on()) return;
+    thread_local uint32_t n = 0;
+    uint32_t k = n++;
     if (k % 500 != 7) return;
-    char on[PROP_VALUE_MAX] = "";
-    __system_property_get("debug.hwd3d.frames", on);
-    if (on[0] != '1') return;
     float f[8] = {};
     memcpy(f, v, std::min<uint64_t>(bytes, sizeof f));
     IDirect3DVertexShader9* vs = nullptr;
@@ -151,12 +223,10 @@ void d9_probe_up(Chan& c, IDirect3DDevice9Ex* dev, const char* what, uint32_t ty
 
 // adb shell setprop debug.hwd3d.frames 1: now and then, what a draw is about to use.
 void d9_probe_draw(Chan& c, IDirect3DDevice9Ex* dev, const char* what, uint32_t type, uint32_t first, uint32_t count) {
-    static std::atomic<uint32_t> n{0};
-    uint32_t k = n.fetch_add(1);
+    if (!d9_frames_probe_on()) return;
+    thread_local uint32_t n = 0;
+    uint32_t k = n++;
     if (k % 500 != 7) return;
-    char on[PROP_VALUE_MAX] = "";
-    __system_property_get("debug.hwd3d.frames", on);
-    if (on[0] != '1') return;
     IDirect3DVertexBuffer9* vb = nullptr;
     UINT off = 0, stride = 0;
     dev->GetStreamSource(0, &vb, &off, &stride);
@@ -195,6 +265,274 @@ void d9_probe_draw(Chan& c, IDirect3DDevice9Ex* dev, const char* what, uint32_t 
     if (vs) vs->Release();
     if (ps) ps->Release();
     if (decl) decl->Release();
+}
+
+// An Android hardware buffer and the Vulkan image over it on a Direct3D 9 device's VkDevice, for GPU copies out of
+// that device's surfaces (dx.d9_blit_to_vkimage): the scanout ring's buffers and shared surfaces. `bgra` asks for the
+// surface's own byte order (5, BGRA_8888), else RGBA; without overlay use, then RGBA, when the first is refused.
+HRESULT d9_image(Chan& c, IDirect3DDevice9Ex* dev, uint32_t width, uint32_t height, bool bgra, uint64_t extra_usage,
+                 Chan::ScanRingBuf& b) {
+    const Dxvk& dx = chan_dxvk(c);
+    if (!dx.d9_get_vk_handles) return E_NOTIMPL;
+    VkInstance inst = VK_NULL_HANDLE;
+    VkPhysicalDevice phys = VK_NULL_HANDLE;
+    VkDevice vkd = VK_NULL_HANDLE;
+    dx.d9_get_vk_handles(dev, &inst, &phys, &vkd);
+    PFN_vkGetInstanceProcAddr gipa = vk_gipa(c.is_desktop);
+    auto gdpa = (gipa && inst) ? reinterpret_cast<PFN_vkGetDeviceProcAddr>(gipa(inst, "vkGetDeviceProcAddr")) : nullptr;
+#define VKF(name) auto name = (gdpa && vkd) ? reinterpret_cast<PFN_##name>(gdpa(vkd, #name)) : nullptr
+    VKF(vkGetAndroidHardwareBufferPropertiesANDROID);
+    VKF(vkCreateImage);
+    VKF(vkAllocateMemory);
+    VKF(vkBindImageMemory);
+    VKF(vkDestroyImage);
+    VKF(vkFreeMemory);
+#undef VKF
+    if (!vkGetAndroidHardwareBufferPropertiesANDROID || !vkCreateImage || !vkAllocateMemory || !vkBindImageMemory ||
+        !vkDestroyImage || !vkFreeMemory)
+        return E_NOTIMPL;
+    AHardwareBuffer_Desc ad{width, height, 1, bgra ? 5u : uint32_t(AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM),
+                            AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
+                                AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY | extra_usage,
+                            0, 0, 0};
+    if (AHardwareBuffer_allocate(&ad, &b.ahb) != 0) {
+        ad.usage &= ~uint64_t(AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY);
+        if (AHardwareBuffer_allocate(&ad, &b.ahb) != 0) {
+            ad.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;  // no BGRA here: a blit then
+            if (AHardwareBuffer_allocate(&ad, &b.ahb) != 0) return E_OUTOFMEMORY;
+        }
+    }
+    VkAndroidHardwareBufferFormatPropertiesANDROID fp{VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID};
+    VkAndroidHardwareBufferPropertiesANDROID props{VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID, &fp};
+    if (vkGetAndroidHardwareBufferPropertiesANDROID(vkd, b.ahb, &props) != VK_SUCCESS || fp.format == VK_FORMAT_UNDEFINED)
+        return E_FAIL;
+    VkExternalMemoryImageCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, nullptr,
+                                        VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &ext};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = fp.format;
+    ci.extent = {width, height, 1};
+    ci.mipLevels = 1;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vkCreateImage(vkd, &ci, nullptr, &b.vk_img) != VK_SUCCESS) return E_FAIL;
+    b.vk_dev = vkd;
+    b.vk_fmt = uint32_t(fp.format);
+    b.destroy_image = vkDestroyImage;
+    b.free_memory = vkFreeMemory;
+    VkImportAndroidHardwareBufferInfoANDROID imp{VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID, nullptr, b.ahb};
+    VkMemoryDedicatedAllocateInfo ded{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, &imp, b.vk_img, VK_NULL_HANDLE};
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &ded, props.allocationSize, 0};
+    while (ai.memoryTypeIndex < 32 && !(props.memoryTypeBits & (1u << ai.memoryTypeIndex))) ai.memoryTypeIndex++;
+    if (vkAllocateMemory(vkd, &ai, nullptr, &b.vk_mem) != VK_SUCCESS || vkBindImageMemory(vkd, b.vk_img, b.vk_mem, 0) != VK_SUCCESS)
+        return E_FAIL;
+    return S_OK;
+}
+
+void d9_free_image(Chan::ScanRingBuf& b) {
+    if (b.vk_img && b.destroy_image) b.destroy_image(b.vk_dev, b.vk_img, nullptr);
+    if (b.vk_mem && b.free_memory) b.free_memory(b.vk_dev, b.vk_mem, nullptr);
+    if (b.ahb) AHardwareBuffer_release(b.ahb);
+    b = Chan::ScanRingBuf{};
+}
+
+// Waits, at most 2 s, until a Direct3D 9 device's GPU work so far is done (a lost device answers at once).
+void d9_idle(IDirect3DDevice9* dev) {
+    IDirect3DQuery9* q = nullptr;
+    if (FAILED(dev->CreateQuery(D3DQUERYTYPE_EVENT, &q)) || !q) return;
+    q->Issue(D3DISSUE_END);
+    auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (q->GetData(nullptr, 0, D3DGETDATA_FLUSH) == S_FALSE && std::chrono::steady_clock::now() < until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    q->Release();
+}
+
+// Shared surfaces of a resource, or of every resource of a device (res 0), or all (dev 0, res 0): their images go
+// first (the device still lives), then their entries in the share table. Programs that opened one keep their own.
+void d9_drop_shares(Chan& c, uint32_t dev, uint32_t res) {
+    D9State* s = c.d9;
+    if (!s) return;
+    for (auto it = s->shares.begin(); it != s->shares.end();) {
+        if ((dev && it->dev != dev) || (res && it->res != res)) { ++it; continue; }
+        if (dev || res) {
+            auto* d = d9_get<IDirect3DDevice9Ex>(s, it->dev, D9K_DEV);
+            if (d) d9_idle(d);
+        }
+        d9_free_image(it->img);
+        drop_d9_share(it->id);
+        it = s->shares.erase(it);
+    }
+}
+
+// Ring messages and the calls inside them, counted per frame end (read-back, share copy, present): logged every 600
+// frames, so a game's frame can be seen to be so many messages.
+thread_local uint64_t d9_messages, d9_batched, d9_frames, d9_dropped, d9_merged;
+void d9_count_frame(uint32_t slot) {
+    if (++d9_frames < 600) return;
+    LOG("channel %u: Direct3D 9 per frame: %.0f ring messages, %.0f calls packed in batches, %.1f of them dropped as set again "
+        "before use, %.1f merged into a neighbouring constant set", slot, double(d9_messages) / d9_frames,
+        double(d9_batched) / d9_frames, double(d9_dropped) / d9_frames, double(d9_merged) / d9_frames);
+    d9_messages = d9_batched = d9_frames = d9_dropped = d9_merged = 0;
+}
+
+// Two things done to a batch before DXVK sees it, so they work with any DXVK: it gets ordinary Direct3D 9 calls,
+// fewer of them. Read once per channel, so at a game's start.
+//   debug.hwd3d9.collapse (d9_drop_superseded): of a state set more than once before anything reads it, only the last.
+//   debug.hwd3d9.merge (D9Merge): neighbouring shader constant sets with no other call between them, as one.
+struct D9Rec {
+    hwd3d_call call;
+    const uint8_t* body;
+    uint32_t len;
+    bool drop;
+};
+
+bool d9_prop_on(const char* name) {
+#ifdef __ANDROID__
+    char v[PROP_VALUE_MAX] = "";
+    __system_property_get(name, v);
+    return strcmp(v, "0") != 0;
+#else
+    (void)name;
+    return true;
+#endif
+}
+
+// Walks the batch backwards: a set whose key a later one already has, with no consumer between, is marked dropped.
+// The surviving calls keep their order. A batch holds only the methods umd9.inc's send() gathers; every other call
+// ends the batch on the guest, so its end is a consumer too. Anything not named here is a consumer: a draw, a clear,
+// a write into a resource (it may be bound), a render target (it resets the viewport), lights, clip planes, ...
+// Kept although they look repeated, because the earlier set does something a later value does not undo:
+//   RS POINTSIZE, ADAPTIVETESS_X/Y: vendor codes (resolve depth now, alpha to coverage, depth bounds) - consumers.
+//   SS MIPMAPLODBIAS: the codes GET4/GET1 latch Fetch4 on and off.
+//   STREAM with no buffer: DXVK keeps the old offset and stride, so the set before it stays.
+//   SET_VS / SET_PS with constants of that stage set after it: DXVK decides at the constant set, by the shader then
+//   bound, whether to upload again.
+void d9_drop_superseded(std::vector<D9Rec>& recs) {
+    using Key = std::array<uint32_t, 3>;  // fallback for rare out-of-range states (transforms, etc.)
+    thread_local std::vector<Key> extra;
+    uint32_t cur_dev = 0;
+    uint64_t rs_mask[4] = {};
+    uint64_t tss_mask[8] = {};
+    uint16_t ss_mask[21] = {};
+    uint32_t tex_mask = 0;
+    uint16_t stream_mask = 0;
+    uint32_t single_mask = 0;  // bit 0:INDICES 1:VIEWPORT 2:SCISSOR 3:SET_VS 4:SET_PS 5:SET_DECL
+    bool any = false;
+    auto clear_all = [&] {
+        if (!any) return;
+        memset(rs_mask, 0, sizeof rs_mask);
+        memset(tss_mask, 0, sizeof tss_mask);
+        memset(ss_mask, 0, sizeof ss_mask);
+        tex_mask = 0;
+        stream_mask = 0;
+        single_mask = 0;
+        extra.clear();
+        any = false;
+    };
+    auto sampler_idx = [](uint32_t st) -> int {
+        return st < 16 ? int(st) : (st >= 257 && st <= 260) ? int(16 + st - 257) : st == 256 ? 20 : -1;
+    };
+    extra.clear();
+    for (auto it = recs.rbegin(); it != recs.rend(); ++it) {
+        if (any && it->call.object != cur_dev) clear_all();
+        const uint32_t m = it->call.method;
+        uint32_t a = 0, b = 0;
+        if (it->len >= 4) memcpy(&a, it->body, 4);
+        if (it->len >= 8) memcpy(&b, it->body + 4, 4);
+        switch (m) {
+        case HWD3D9_RS:
+            if (a == D3DRS_POINTSIZE || a == D3DRS_ADAPTIVETESS_X || a == D3DRS_ADAPTIVETESS_Y) {
+                clear_all();
+                continue;
+            }
+            if (a < 256) {
+                uint64_t bit = 1ull << (a & 63);
+                if (rs_mask[a >> 6] & bit) it->drop = true;
+                else { rs_mask[a >> 6] |= bit; cur_dev = it->call.object; any = true; }
+                continue;
+            }
+            break;
+        case HWD3D9_SS:
+            if (b == D3DSAMP_MIPMAPLODBIAS) continue;
+            if (int si = sampler_idx(a); si >= 0 && b < 16) {
+                uint16_t bit = uint16_t(1u << b);
+                if (ss_mask[si] & bit) it->drop = true;
+                else { ss_mask[si] |= bit; cur_dev = it->call.object; any = true; }
+                continue;
+            }
+            break;
+        case HWD3D9_TSS:
+            if (a < 8 && b < 64) {
+                uint64_t bit = 1ull << b;
+                if (tss_mask[a] & bit) it->drop = true;
+                else { tss_mask[a] |= bit; cur_dev = it->call.object; any = true; }
+                continue;
+            }
+            break;
+        case HWD3D9_TEXTURE:
+            if (int si = sampler_idx(a); si >= 0) {
+                uint32_t bit = 1u << si;
+                if (tex_mask & bit) it->drop = true;
+                else { tex_mask |= bit; cur_dev = it->call.object; any = true; }
+                continue;
+            }
+            break;
+        case HWD3D9_STREAM:
+            if (a < 16) {
+                uint16_t bit = uint16_t(1u << a);
+                if (stream_mask & bit) it->drop = true;
+                else if (b) { stream_mask |= bit; cur_dev = it->call.object; any = true; }
+                continue;
+            }
+            break;
+        case HWD3D9_INDICES:  case HWD3D9_VIEWPORT: case HWD3D9_SCISSOR:
+        case HWD3D9_SET_VS:   case HWD3D9_SET_PS:   case HWD3D9_SET_DECL: {
+            uint32_t bit = m == HWD3D9_INDICES ? 1u : m == HWD3D9_VIEWPORT ? 2u : m == HWD3D9_SCISSOR ? 4u
+                         : m == HWD3D9_SET_VS ? 8u : m == HWD3D9_SET_PS ? 16u : 32u;
+            if (single_mask & bit) it->drop = true;
+            else { single_mask |= bit; cur_dev = it->call.object; any = true; }
+            continue;
+        }
+        case HWD3D9_VS_F: case HWD3D9_VS_I: case HWD3D9_VS_B:
+            single_mask &= ~8u;
+            continue;
+        case HWD3D9_PS_F: case HWD3D9_PS_I: case HWD3D9_PS_B:
+            single_mask &= ~16u;
+            continue;
+        case HWD3D9_TRANSFORM:
+            break;
+        default:
+            clear_all();
+            continue;
+        }
+        const uint32_t which = (m == HWD3D9_SS || m == HWD3D9_TSS) ? (a << 8 | b) : a;
+        const Key key{it->call.object, m, which};
+        if (std::find(extra.begin(), extra.end(), key) != extra.end()) it->drop = true;
+        else if (!(m == HWD3D9_STREAM && !b)) { extra.push_back(key); cur_dev = it->call.object; any = true; }
+    }
+}
+
+// One pending register range for each of VS/PS F/I/B. 256 registers is the most any of them has, and the cap.
+struct D9Merge {
+    static constexpr uint32_t kMax = 256;
+    uint32_t object = 0, first = 0, count = 0;
+    uint32_t data[kMax * 4];
+};
+
+HRESULT d9_set_constants(IDirect3DDevice9Ex* dev, uint32_t m, uint32_t first, const void* v, uint32_t count) {
+    switch (m) {
+    case HWD3D9_VS_F: return dev->SetVertexShaderConstantF(first, static_cast<const float*>(v), count);
+    case HWD3D9_VS_I: return dev->SetVertexShaderConstantI(first, static_cast<const int*>(v), count);
+    case HWD3D9_VS_B: return dev->SetVertexShaderConstantB(first, static_cast<const BOOL*>(v), count);
+    case HWD3D9_PS_F: return dev->SetPixelShaderConstantF(first, static_cast<const float*>(v), count);
+    case HWD3D9_PS_I: return dev->SetPixelShaderConstantI(first, static_cast<const int*>(v), count);
+    default: return dev->SetPixelShaderConstantB(first, static_cast<const BOOL*>(v), count);
+    }
 }
 
 int32_t d9_call(Chan& c, const hwd3d_call& call, Rd& r, Wr& w) {
@@ -240,9 +578,103 @@ int32_t d9_call(Chan& c, const hwd3d_call& call, Rd& r, Wr& w) {
             s->read_tmp = nullptr;
             s->read_dev = nullptr;
         }
+        if (s->kinds[h] == D9K_DEV) d9_free_scan_ring_of(c, s->objs[h]);
+        if (s->kinds[h] == D9K_DEV) d9_drop_shares(c, h, 0);
+        else d9_drop_shares(c, 0, h);
         s->objs[h]->Release();
         s->objs[h] = nullptr;
         s->kinds[h] = D9K_NONE;
+        return 0;
+    }
+    if (m == HWD3D9_BATCH) {
+        // State sets and a draw, packed by the driver (umd9.inc): applied in order, less what d9_drop_superseded
+        // and D9Merge take out.
+        thread_local std::vector<D9Rec> recs;
+        thread_local D9Merge merge[6];  // by method, from HWD3D9_VS_F
+        recs.clear();
+        while (r.ok && r.p < r.end) {
+            D9Rec rec{};
+            rec.call.object = r.u32();
+            rec.call.method = r.u32();
+            rec.len = r.u32();
+            if (!r.ok || (rec.len & 3) || uint64_t(r.end - r.p) < rec.len || rec.call.method == HWD3D9_BATCH) return E_INVALIDARG;
+            rec.body = r.p;
+            r.p += rec.len;
+            recs.push_back(rec);
+        }
+        if (s->collapse < 0) {
+            s->collapse = d9_prop_on("debug.hwd3d9.collapse");
+            s->merge = d9_prop_on("debug.hwd3d9.merge");
+            LOG("channel %u: Direct3D 9 batches: repeated sets %s, constant sets %s", c.slot, s->collapse ? "dropped" : "kept",
+                s->merge ? "merged" : "as sent");
+        }
+        if (s->collapse) d9_drop_superseded(recs);
+        auto failed = [&](uint32_t method, int32_t st) {
+            if (st >= 0 || method >= 256) return;
+            static std::atomic<uint32_t> fails[256];
+            uint32_t k = fails[method].fetch_add(1);
+            if (k < 8 || k % 1000 == 0)
+                LOG("channel %u: Direct3D 9 call %u (batched) failed with 0x%08x (%u times)", c.slot, method, unsigned(st), k + 1);
+        };
+        auto flush = [&](uint32_t i) {
+            D9Merge& g = merge[i];
+            if (!g.count) return;
+            if (auto* dev = d9_get<IDirect3DDevice9Ex>(s, g.object, D9K_DEV))
+                failed(HWD3D9_VS_F + i, d9_set_constants(dev, HWD3D9_VS_F + i, g.first, g.data, g.count));
+            g.count = 0;
+        };
+        auto flush_all = [&] {
+            for (uint32_t i = 0; i < 6; i++) flush(i);
+        };
+        for (const D9Rec& rec : recs) {
+            if (rec.drop) {  // state sets only: none of them holds staged data to account for
+                d9_dropped++;
+                continue;
+            }
+            const uint32_t method = rec.call.method;
+            Rd sub = r;
+            sub.ok = true;
+            sub.p = rec.body;
+            sub.end = rec.body + rec.len;
+            sub.stage_end = 0;
+            sub.staged = 0;
+            bool held = false;
+            if (s->merge && !sub.d9grab && method >= HWD3D9_VS_F && method <= HWD3D9_PS_B) {  // a frame sample wants each call
+                Rd peek = sub;
+                const uint32_t first = peek.u32(), count = peek.u32();
+                const uint32_t i = method - HWD3D9_VS_F, w4 = (method == HWD3D9_VS_B || method == HWD3D9_PS_B) ? 1 : 4;
+                uint64_t n = 0;
+                const void* v = peek.arr(4, &n);
+                if (peek.ok && v && count && count <= D9Merge::kMax && first < 0x10000 && n >= uint64_t(count) * w4) {
+                    D9Merge& g = merge[i];
+                    const uint32_t lo = std::min(g.first, first), hi = std::max(g.first + g.count, first + count);
+                    if (g.count && g.object == rec.call.object && first <= g.first + g.count && first + count >= g.first &&
+                        hi - lo <= D9Merge::kMax) {  // touching or overlapping: one range, the later values on top
+                        if (lo < g.first) memmove(g.data + (g.first - lo) * w4, g.data, size_t(g.count) * w4 * 4);
+                        memcpy(g.data + (first - lo) * w4, v, size_t(count) * w4 * 4);
+                        g.first = lo;
+                        g.count = hi - lo;
+                        d9_merged++;
+                    } else {
+                        flush(i);
+                        g.object = rec.call.object;
+                        g.first = first;
+                        g.count = count;
+                        memcpy(g.data, v, size_t(count) * w4 * 4);
+                    }
+                    sub = peek;
+                    held = true;
+                }
+            }
+            if (!held) {
+                flush_all();  // constants keep their place against every other call
+                failed(method, d9_call(c, rec.call, sub, w));
+            }
+            r.stage_end = std::max(r.stage_end, sub.stage_end);
+            r.staged += sub.staged;
+        }
+        flush_all();
+        d9_batched += recs.size();
         return 0;
     }
     // Everything else is a call on a device.
@@ -310,14 +742,16 @@ int32_t d9_call(Chan& c, const hwd3d_call& call, Rd& r, Wr& w) {
         }
         case HWD3D9_VB: {
             IDirect3DVertexBuffer9* t = nullptr;
-            hr = dev->CreateVertexBuffer(d.width, d.usage, d.fvf, pool, &t, nullptr);
+            hr = dev->CreateVertexBuffer(d.width, d.lockable == HWD3D9_LOCKABLE_SHADOW ? d.usage | D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY : d.usage,
+                                         d.fvf, pool, &t, nullptr);
             o = t;
             kind = D9K_VB;
             break;
         }
         case HWD3D9_IB: {
             IDirect3DIndexBuffer9* t = nullptr;
-            hr = dev->CreateIndexBuffer(d.width, d.usage, D3DFORMAT(d.format), pool, &t, nullptr);
+            hr = dev->CreateIndexBuffer(d.width, d.lockable == HWD3D9_LOCKABLE_SHADOW ? d.usage | D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY : d.usage,
+                                        D3DFORMAT(d.format), pool, &t, nullptr);
             o = t;
             kind = D9K_IB;
             break;
@@ -327,7 +761,16 @@ int32_t d9_call(Chan& c, const hwd3d_call& call, Rd& r, Wr& w) {
             LOG("channel %u: Direct3D 9 resource kind %u format %u %ux%u: 0x%x", c.slot, d.kind, d.format, d.width, d.height, unsigned(hr));
             return FAILED(hr) ? hr : E_FAIL;
         }
-        w.u32(d9_put(*s, o, kind, devh, d.levels));
+        uint32_t nh = d9_put(*s, o, kind, devh, d.levels);
+        if ((kind == D9K_VB || kind == D9K_IB) && d.lockable == HWD3D9_LOCKABLE_SHADOW) {
+            s->shadow[nh] = 1;
+            s->shadow_epoch[nh] = 0;
+            s->shadow_lo[nh] = s->shadow_hi[nh] = 0;
+            if (d.width <= kShadowKeep) s->shadow_copy[nh].assign(d.width, 0);
+            static int said = 0;
+            if (said++ < 8) LOG("channel %u: Direct3D 9 system-memory %s buffer stands in as %u, %u bytes", c.slot, kind == D9K_VB ? "vertex" : "index", nh, d.width);
+        }
+        w.u32(nh);
         return 0;
     }
     case HWD3D9_RS: {
@@ -358,6 +801,7 @@ int32_t d9_call(Chan& c, const hwd3d_call& call, Rd& r, Wr& w) {
     case HWD3D9_DRAW: {
         uint32_t t = r.u32(), start = r.u32(), n = r.u32();
         d9_probe_draw(c, dev, "draw", t, start, n);
+        s->draws++;
         return dev->DrawPrimitive(D3DPRIMITIVETYPE(t), start, n);
     }
     case HWD3D9_DRAW_IDX: {
@@ -365,6 +809,7 @@ int32_t d9_call(Chan& c, const hwd3d_call& call, Rd& r, Wr& w) {
         int32_t base = int32_t(r.u32());
         uint32_t mn = r.u32(), nv = r.u32(), start = r.u32(), n = r.u32();
         d9_probe_draw(c, dev, "indexed draw", t, uint32_t(base), n);
+        s->draws++;
         return dev->DrawIndexedPrimitive(D3DPRIMITIVETYPE(t), base, mn, nv, start, n);
     }
     case HWD3D9_DRAW_UP: {
@@ -508,10 +953,46 @@ int32_t d9_call(Chan& c, const hwd3d_call& call, Rd& r, Wr& w) {
         if (k == D9K_VB || k == D9K_IB) {
             uint32_t off = bx.valid ? bx.left : 0;
             void* p = nullptr;
-            HRESULT hr = k == D9K_VB ? static_cast<IDirect3DVertexBuffer9*>(s->objs[h])->Lock(off, UINT(n), &p, D3DLOCK_NOOVERWRITE)
-                                     : static_cast<IDirect3DIndexBuffer9*>(s->objs[h])->Lock(off, UINT(n), &p, D3DLOCK_NOOVERWRITE);
+            DWORD fl = D3DLOCK_NOOVERWRITE;
+            uint32_t loff = off;
+            UINT lsize = UINT(n);
+            const uint8_t* src = data;
+            if (s->shadow[h]) {
+                std::vector<uint8_t>& keep = s->shadow_copy[h];
+                s->shadow_writes++;
+                if (!keep.empty()) {
+                    if (off >= keep.size()) return S_OK;
+                    n = std::min<uint64_t>(n, keep.size() - off);
+                    lsize = UINT(n);
+                    // The buffer already holds these bytes (it always equals keep): nothing to do.
+                    if (s->shadow_hi[h] && !memcmp(keep.data() + off, data, size_t(n))) { s->shadow_same++; return S_OK; }
+                    memcpy(keep.data() + off, data, size_t(n));
+                    uint32_t end = off + uint32_t(n);
+                    if (!s->shadow_hi[h] || (off < s->shadow_hi[h] && end > s->shadow_lo[h])) {
+                        fl = D3DLOCK_DISCARD;   // overlaps bytes a recorded draw may read: a new name, filled whole
+                        loff = 0;
+                        lsize = UINT(keep.size());
+                        src = keep.data();
+                        s->shadow_lo[h] = off;
+                        s->shadow_hi[h] = end;
+                        s->shadow_renames++;
+                    } else {
+                        s->shadow_lo[h] = std::min(s->shadow_lo[h], off);
+                        s->shadow_hi[h] = std::max(s->shadow_hi[h], end);
+                    }
+                } else if (s->shadow_epoch[h] != s->draws) {
+                    fl = D3DLOCK_DISCARD;       // too big to copy: a new name at the first write after each draw
+                    s->shadow_epoch[h] = s->draws;
+                    s->shadow_renames++;
+                }
+                if ((s->shadow_writes & 0xffff) == 0)
+                    LOG("channel %u: Direct3D 9 stand-in buffers: %llu writes, %llu unchanged, %llu renames", c.slot,
+                        (unsigned long long)s->shadow_writes, (unsigned long long)s->shadow_same, (unsigned long long)s->shadow_renames);
+            }
+            HRESULT hr = k == D9K_VB ? static_cast<IDirect3DVertexBuffer9*>(s->objs[h])->Lock(loff, lsize, &p, fl)
+                                     : static_cast<IDirect3DIndexBuffer9*>(s->objs[h])->Lock(loff, lsize, &p, fl);
             if (FAILED(hr)) return hr;
-            memcpy(p, data, size_t(n));
+            memcpy(p, src, lsize);
             return k == D9K_VB ? static_cast<IDirect3DVertexBuffer9*>(s->objs[h])->Unlock() : static_cast<IDirect3DIndexBuffer9*>(s->objs[h])->Unlock();
         }
         if (k == D9K_VOL) {
@@ -565,6 +1046,9 @@ int32_t d9_call(Chan& c, const hwd3d_call& call, Rd& r, Wr& w) {
         return hr;
     }
     case HWD3D9_READ: {
+        boost::frame();
+        if (!c.is_desktop) hwgpu_host_pace_vsync(c.slot, 0);
+        d9_count_frame(c.slot);
         uint32_t h = r.u32(), raw_sub = r.u32();
         {
             static std::atomic<uint32_t> n{0};
@@ -608,7 +1092,8 @@ int32_t d9_call(Chan& c, const hwd3d_call& call, Rd& r, Wr& w) {
         D3DSURFACE_DESC sd;
         sf->GetDesc(&sd);
         D3DLOCKED_RECT lr;
-        HRESULT hr = sf->LockRect(&lr, nullptr, D3DLOCK_READONLY);
+        const bool is_default_rt = (sd.Pool == D3DPOOL_DEFAULT && (sd.Usage & D3DUSAGE_RENDERTARGET));
+        HRESULT hr = is_default_rt ? E_FAIL : sf->LockRect(&lr, nullptr, D3DLOCK_READONLY);
         IDirect3DSurface9* locked = sf;
         if (FAILED(hr)) {
             // A render target: copied into a cached system-memory staging surface first.
@@ -632,6 +1117,7 @@ int32_t d9_call(Chan& c, const hwd3d_call& call, Rd& r, Wr& w) {
             // Block-compressed formats are rows of 4x4 blocks.
             bool bc = sd.Format == D3DFMT_DXT1 || sd.Format == D3DFMT_DXT2 || sd.Format == D3DFMT_DXT3 || sd.Format == D3DFMT_DXT4 ||
                       sd.Format == D3DFMT_DXT5;
+            if (!c.is_desktop && !bc && sd.Width >= 320) hwgpu_host_note_game_present(9);
             uint32_t rows = bc ? (sd.Height + 3) / 4 : sd.Height;
             uint32_t total = uint32_t(lr.Pitch) * rows;
             // adb shell setprop debug.hwd3d.frames 1: says now and then how much of a frame read back is not black.
@@ -784,7 +1270,56 @@ int32_t d9_call(Chan& c, const hwd3d_call& call, Rd& r, Wr& w) {
         w.put(buf, size);
         return hr;
     }
+    case HWD3D9_SHARE: {
+        // A surface other programs open (on hwtriton: the swap chain's buffer DWM composes). Its pixels stay in
+        // the Direct3D 9 surface; HWD3D9_SHARE_COPY puts each frame into the shared buffer on this device's GPU.
+        uint32_t h = r.u32(), sub = r.u32();
+        if (!r.ok) return E_INVALIDARG;
+        IDirect3DSurface9* sf = d9_surface(s, h, sub);
+        if (!sf) return E_INVALIDARG;
+        D3DSURFACE_DESC sd{};
+        sf->GetDesc(&sd);
+        sf->Release();
+        if (!chan_dxvk(c).d9_blit_to_vkimage || !sd.Width || !sd.Height) return E_NOTIMPL;
+        D9State::Share sh{h, sub, devh, 0, {}};
+        // RGBA, as D3D11's shared surfaces are on the phone (the screen reads its buffers as RGBA): the copy into it
+        // is a blit, which converts.
+        HRESULT hr = d9_image(c, dev, sd.Width, sd.Height, false, 0, sh.img);
+        if (FAILED(hr)) {
+            d9_free_image(sh.img);
+            LOG("channel %u: no shared buffer for Direct3D 9 surface %u (%ux%u): 0x%x", c.slot, h, sd.Width, sd.Height, unsigned(hr));
+            return hr;
+        }
+        sh.id = register_d9_share(c.slot, sh.img.ahb, sd.Width, sd.Height);
+        s->shares.push_back(sh);
+        LOG("channel %u: Direct3D 9 surface %u shared as %u, %ux%u format %u", c.slot, h, sh.id, sd.Width, sd.Height, unsigned(sd.Format));
+        w.u32(sh.id);
+        return 0;
+    }
+    case HWD3D9_SHARE_COPY: {
+        boost::frame();
+        d9_count_frame(c.slot);
+        uint32_t h = r.u32(), sub = r.u32();
+        if (!r.ok) return E_INVALIDARG;
+        D9State::Share* sh = nullptr;
+        for (auto& x : s->shares)
+            if (x.res == h && x.sub == sub && x.dev == devh) sh = &x;
+        IDirect3DSurface9* sf = sh ? d9_surface(s, h, sub) : nullptr;
+        if (!sf) return E_INVALIDARG;
+        D3DSURFACE_DESC sd{};
+        sf->GetDesc(&sd);
+        if (!c.is_desktop) chan_dxvk(c).sync_hud(hud_mode_for_program(c));
+        HRESULT hr = chan_dxvk(c).d9_blit_to_vkimage(dev, sf, sh->img.vk_img, sh->img.vk_fmt, sd.Width, sd.Height);
+        sf->Release();
+        // The copy is only submitted: done before Windows hands the buffer on.
+        if (SUCCEEDED(hr)) d9_idle(dev);
+        c.presents++;
+        if (!c.is_desktop) hwgpu_host_note_game_present(9);
+        return hr;
+    }
     case HWD3D9_PRESENT: {
+        boost::frame();
+        d9_count_frame(c.slot);
         uint32_t sh = r.u32(), raw_sub = r.u32();
         {
             static std::atomic<uint32_t> n{0};
@@ -792,13 +1327,15 @@ int32_t d9_call(Chan& c, const hwd3d_call& call, Rd& r, Wr& w) {
             if (k < 3 || k % 50 == 0) LOG("channel %u: d9 present request #%u surface %u sub 0x%x", c.slot, k, sh, raw_sub);
         }
         if (!sh) {
+            c.drop_pending_scan();
             hwgpu_host_hide_game_buffer(c.slot);
             return 0;
         }
         const bool overlay = (raw_sub & 0x80000000u) != 0;
-        uint32_t ssub = raw_sub & ~0x80000000u;
+        const bool app_vsync = (raw_sub & 0x40000000u) != 0;
+        uint32_t ssub = raw_sub & 0x3FFFFFFFu;
         int32_t ov_x = 0, ov_y = 0;
-        uint32_t ov_w = 0, ov_h = 0, ov_crop[4] = {0, 0, 0, 0};
+        uint32_t ov_w = 0, ov_h = 0, ov_crop[4] = {0, 0, 0, 0}, fif_seq = 0;
         if (overlay) {
             ov_x = int32_t(r.u32());
             ov_y = int32_t(r.u32());
@@ -809,6 +1346,7 @@ int32_t d9_call(Chan& c, const hwd3d_call& call, Rd& r, Wr& w) {
             ov_crop[2] = r.u32();
             ov_crop[3] = r.u32();
         }
+        if (r.end - r.p >= 4) fif_seq = r.u32() & 0x7FFFFFFFu;
         IDirect3DSurface9* sf = d9_surface(s, sh, ssub);
         if (!sf) return E_INVALIDARG;
         D3DSURFACE_DESC sd{};
@@ -824,100 +1362,32 @@ int32_t d9_call(Chan& c, const hwd3d_call& call, Rd& r, Wr& w) {
         }
         if (c.scan_dev != dev || c.scan_w != sd.Width || c.scan_h != sd.Height || !c.scan_ring[0].vk_img) {
             c.free_scan_ring();
-            VkInstance inst = VK_NULL_HANDLE;
-            VkPhysicalDevice phys = VK_NULL_HANDLE;
-            VkDevice vkd = VK_NULL_HANDLE;
-            dx.d9_get_vk_handles(dev, &inst, &phys, &vkd);
-            PFN_vkGetInstanceProcAddr gipa = vk_gipa(c.is_desktop);
-            auto gdpa = (gipa && inst) ? reinterpret_cast<PFN_vkGetDeviceProcAddr>(gipa(inst, "vkGetDeviceProcAddr")) : nullptr;
-#define VKF(name) auto name = (gdpa && vkd) ? reinterpret_cast<PFN_##name>(gdpa(vkd, #name)) : nullptr
-            VKF(vkGetAndroidHardwareBufferPropertiesANDROID);
-            VKF(vkCreateImage);
-            VKF(vkAllocateMemory);
-            VKF(vkBindImageMemory);
-            VKF(vkDestroyImage);
-            VKF(vkFreeMemory);
-#undef VKF
-            if (!vkGetAndroidHardwareBufferPropertiesANDROID || !vkCreateImage || !vkAllocateMemory ||
-                !vkBindImageMemory || !vkDestroyImage || !vkFreeMemory) {
-                sf->Release();
-                return E_NOTIMPL;
-            }
             static const bool custom_driver = getenv("HWGPU_VK_DRIVER") && *getenv("HWGPU_VK_DRIVER");
-            for (int i = 0; i < 3; i++) {
-                // The backbuffer's own byte order where it is BGRA (A8R8G8B8, X8R8G8B8), so DXVK copies
-                // instead of blitting: a blit into this buffer lost the device on Mali. 5 is BGRA_8888.
-                const bool bgra = sd.Format == D3DFMT_A8R8G8B8 || sd.Format == D3DFMT_X8R8G8B8;
-                AHardwareBuffer_Desc ad{sd.Width, sd.Height, 1, bgra ? 5u : uint32_t(AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM),
-                                        AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
-                                            AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY |
-                                            (!c.is_desktop && custom_driver ? AHARDWAREBUFFER_USAGE_CPU_READ_RARELY : 0),
-                                        0, 0, 0};
-                if (AHardwareBuffer_allocate(&ad, &c.scan_ring[i].ahb) != 0) {
-                    ad.usage &= ~uint64_t(AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY);
-                    if (AHardwareBuffer_allocate(&ad, &c.scan_ring[i].ahb) != 0) {
-                        ad.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;  // no BGRA here: a blit then
-                        if (AHardwareBuffer_allocate(&ad, &c.scan_ring[i].ahb) == 0) goto allocated;
-                        c.free_scan_ring();
-                        sf->Release();
-                        return E_OUTOFMEMORY;
-                    }
-                }
-            allocated:
-                VkAndroidHardwareBufferFormatPropertiesANDROID fp{VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID};
-                VkAndroidHardwareBufferPropertiesANDROID props{VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID, &fp};
-                if (vkGetAndroidHardwareBufferPropertiesANDROID(vkd, c.scan_ring[i].ahb, &props) != VK_SUCCESS ||
-                    fp.format == VK_FORMAT_UNDEFINED) {
+            // The backbuffer's own byte order where it is BGRA (A8R8G8B8, X8R8G8B8), so DXVK copies
+            // instead of blitting: a blit into this buffer lost the device on Mali.
+            const bool bgra = sd.Format == D3DFMT_A8R8G8B8 || sd.Format == D3DFMT_X8R8G8B8;
+            for (int i = 0; i < Chan::kScanRingSize; i++) {
+                HRESULT ih = d9_image(c, dev, sd.Width, sd.Height, bgra,
+                                      !c.is_desktop && custom_driver ? AHARDWAREBUFFER_USAGE_CPU_READ_RARELY : 0, c.scan_ring[i]);
+                if (FAILED(ih)) {
                     c.free_scan_ring();
                     sf->Release();
-                    return E_FAIL;
+                    return ih;
                 }
-                VkExternalMemoryImageCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, nullptr,
-                                                    VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
-                VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &ext};
-                ci.imageType = VK_IMAGE_TYPE_2D;
-                ci.format = fp.format;
-                ci.extent = {sd.Width, sd.Height, 1};
-                ci.mipLevels = 1;
-                ci.arrayLayers = 1;
-                ci.samples = VK_SAMPLE_COUNT_1_BIT;
-                ci.tiling = VK_IMAGE_TILING_OPTIMAL;
-                ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                           VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-                ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-                ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-                if (vkCreateImage(vkd, &ci, nullptr, &c.scan_ring[i].vk_img) != VK_SUCCESS) {
-                    c.free_scan_ring();
-                    sf->Release();
-                    return E_FAIL;
-                }
-                c.scan_ring[i].vk_dev = vkd;
-                c.scan_ring[i].vk_fmt = uint32_t(fp.format);
-                c.scan_ring[i].destroy_image = vkDestroyImage;
-                c.scan_ring[i].free_memory = vkFreeMemory;
-                VkImportAndroidHardwareBufferInfoANDROID imp{VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID,
-                                                             nullptr, c.scan_ring[i].ahb};
-                VkMemoryDedicatedAllocateInfo ded{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, &imp,
-                                                  c.scan_ring[i].vk_img, VK_NULL_HANDLE};
-                VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &ded, props.allocationSize, 0};
-                while (ai.memoryTypeIndex < 32 && !(props.memoryTypeBits & (1u << ai.memoryTypeIndex))) ai.memoryTypeIndex++;
-                if (vkAllocateMemory(vkd, &ai, nullptr, &c.scan_ring[i].vk_mem) != VK_SUCCESS ||
-                    vkBindImageMemory(vkd, c.scan_ring[i].vk_img, c.scan_ring[i].vk_mem, 0) != VK_SUCCESS) {
-                    c.free_scan_ring();
-                    sf->Release();
-                    return E_FAIL;
-                }
+                dev->CreateQuery(D3DQUERYTYPE_EVENT, &c.scan_ring[i].q9);
             }
             c.scan_dev = dev;
             c.scan_w = sd.Width;
             c.scan_h = sd.Height;
-            LOG("channel %u: fullscreen D3D9 scanout ring %ux%u ready", c.slot, sd.Width, sd.Height);
+            LOG("channel %u: fullscreen D3D9 scanout ring %ux%u ready (%d buffers)", c.slot, sd.Width, sd.Height, Chan::kScanRingSize);
         }
-        auto& buf = c.scan_ring[c.scan_idx++ % 3];
+        const int cur_idx = int(c.scan_idx++ % Chan::kScanRingSize);
+        auto& buf = c.scan_ring[cur_idx];
         // adb shell setprop debug.hwd3d.scantest 1: no copy into the buffer (it shows as it is);
         // 2: the copy, but the buffer is not shown. For telling which half faults.
         char scantest[PROP_VALUE_MAX] = "";
         __system_property_get("debug.hwd3d.scantest", scantest);
+        if (!c.is_desktop) dx.sync_hud(hud_mode_for_program(c));
         HRESULT hr = scantest[0] == '1' ? S_OK : dx.d9_blit_to_vkimage(dev, sf, buf.vk_img, buf.vk_fmt, sd.Width, sd.Height);
         if (scantest[0] == '2') {
             sf->Release();
@@ -925,9 +1395,34 @@ int32_t d9_call(Chan& c, const hwd3d_call& call, Rd& r, Wr& w) {
         }
         sf->Release();
         if (SUCCEEDED(hr)) {
-            if (overlay) hwgpu_host_show_window_buffer(c.slot, buf.ahb, sd.Width, sd.Height, ov_x, ov_y, ov_w, ov_h, ov_crop);
-            else hwgpu_host_show_game_buffer(c.slot, c.generation, buf.ahb, sd.Width, sd.Height, hwgpu_host_vsync());
+            const int want_vsync = (app_vsync || hwgpu_host_vsync()) ? 1 : 0;
+            if (buf.q9) {
+                buf.q9->Issue(D3DISSUE_END);
+                buf.q9->GetData(nullptr, 0, D3DGETDATA_FLUSH);
+                Chan::PendingScan ps{};
+                ps.slot_idx = cur_idx;
+                ps.is_d9 = true;
+                ps.overlay = overlay;
+                ps.w = sd.Width;
+                ps.h = sd.Height;
+                ps.ov_x = ov_x;
+                ps.ov_y = ov_y;
+                ps.ov_w = ov_w;
+                ps.ov_h = ov_h;
+                memcpy(ps.ov_crop, ov_crop, sizeof ov_crop);
+                ps.want_vsync = want_vsync;
+                ps.submit_ns = now_ns();
+                c.enqueue_pending_scan(ps);
+            } else {
+                if (overlay) hwgpu_host_show_window_buffer(c.slot, buf.ahb, sd.Width, sd.Height, ov_x, ov_y, ov_w, ov_h, ov_crop, want_vsync);
+                else hwgpu_host_show_game_buffer(c.slot, c.generation, buf.ahb, sd.Width, sd.Height, want_vsync);
+            }
+            if (fif_seq && c.stage && c.stage_size > HWD3D_STAGING_DATA + HWD3D_QUERY_PAGE) {
+                auto* fpage = reinterpret_cast<hwd3d_query_slot*>(c.stage + c.stage_size - HWD3D_QUERY_PAGE);
+                __atomic_store_n(&fpage[HWD3D_QUERY_SLOTS - 1].seq, fif_seq, __ATOMIC_RELEASE);
+            }
             c.presents++;
+            if (!c.is_desktop) hwgpu_host_note_game_present(9);
         }
         return hr;
     }

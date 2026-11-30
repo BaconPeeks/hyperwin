@@ -58,7 +58,7 @@ struct hwgpu_ring_hdr {
     uint32_t tx_bytes;
     uint32_t rx_bytes;
     uint32_t host_tick;  /* the phone bumps it while its server runs */
-    uint32_t reserved;
+    uint32_t scanout_visible;
     /* phone: a value that differs for every renderer process. The WDDM adapter sees it change
      * when a driver swap restarts the renderer, and resets (wddm/README.md). */
     uint64_t epoch;
@@ -289,8 +289,15 @@ static inline void hwgpu_pause(unsigned us) { usleep(us); }
  * every 300 us. *misses resets on every transfer. */
 static inline void hwgpu_backoff(uint32_t *misses)
 {
-    if (*misses < 200) ++*misses;
-    hwgpu_pause(*misses < 20 ? 50 : *misses < 200 ? 100 : 300);
+    if (*misses < 400) ++*misses;
+    unsigned us = *misses < 20  ? 50
+                : *misses < 100 ? 100
+                : *misses < 250 ? 300
+                : *misses < 300 ? 1000
+                : *misses < 340 ? 2000
+                : *misses < 380 ? 4000
+                                : 8000;
+    hwgpu_pause(us);
 }
 
 /* Both sides: the channel is still the connection this side opened. */
@@ -318,6 +325,80 @@ static inline int hwgpu_write_all(void *chan, uint32_t generation, int to_phone,
         misses = 0;
         p += n;
         bytes -= n;
+    }
+    __atomic_fetch_add(to_phone ? &c->submits_to_phone : &c->submits_to_guest, 1, __ATOMIC_RELAXED);
+    return 1;
+}
+
+/* A single framed command often has a length prefix, fixed header, and payload. Publish them in
+ * order as one submit so the host sees the same byte stream with fewer ring notifications. The
+ * caller must serialize writers for this channel across the entire call. */
+struct hwgpu_iovec {
+    const void *base;
+    size_t len;
+};
+
+static inline int hwgpu_writev_all(void *chan, uint32_t generation, int to_phone,
+                                   const struct hwgpu_iovec *iov, size_t count)
+{
+    if (count && !iov) return 0;
+    struct hwgpu_ctl *c = hwgpu_chan_ctl(chan);
+    uint8_t *data = to_phone ? hwgpu_tx(chan) : hwgpu_rx(chan);
+    uint32_t cap = to_phone ? HWGPU_TX_BYTES : HWGPU_RX_BYTES;
+    uint64_t *head = to_phone ? &c->tx_head : &c->rx_head;
+    uint64_t *tail = to_phone ? &c->tx_tail : &c->rx_tail;
+
+    size_t total = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (iov[i].len && !iov[i].base) return 0;
+        if (iov[i].len > (size_t)-1 - total) return 0;
+        total += iov[i].len;
+    }
+    if (!total) return 1;
+
+    /* Most commands fit in the available space. Copy every part first and publish one head update
+     * so the consumer never wakes on a length prefix or partial request. */
+    if (!hwgpu_alive(c, generation)) return 0;
+    const uint64_t h = __atomic_load_n(head, __ATOMIC_RELAXED);
+    const uint64_t used = h - __atomic_load_n(tail, __ATOMIC_ACQUIRE);
+#if defined(__i386__) || defined(__x86_64__)
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+    if (used <= cap && total <= cap - used) {
+        uint64_t at_head = h;
+        for (size_t i = 0; i < count; ++i) {
+            const uint8_t *p = (const uint8_t *)iov[i].base;
+            size_t bytes = iov[i].len;
+            while (bytes) {
+                size_t at = (size_t)(at_head % cap);
+                size_t n = bytes < cap - at ? bytes : cap - at;
+                __builtin_memcpy(data + at, p, n);
+                at_head += n;
+                p += n;
+                bytes -= n;
+            }
+        }
+#if defined(__i386__) || defined(__x86_64__)
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+        __atomic_store_n(head, h + total, __ATOMIC_RELEASE);
+        __atomic_fetch_add(to_phone ? &c->submits_to_phone : &c->submits_to_guest, 1, __ATOMIC_RELAXED);
+        return 1;
+    }
+
+    /* Large commands or a busy ring stream in pieces, still without interleaving another producer. */
+    uint32_t misses = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const uint8_t *p = (const uint8_t *)iov[i].base;
+        size_t bytes = iov[i].len;
+        while (bytes) {
+            if (!hwgpu_alive(c, generation)) return 0;
+            size_t n = hwgpu_write_some(data, cap, head, tail, p, bytes);
+            if (!n) { hwgpu_backoff(&misses); continue; }
+            misses = 0;
+            p += n;
+            bytes -= n;
+        }
     }
     __atomic_fetch_add(to_phone ? &c->submits_to_phone : &c->submits_to_guest, 1, __ATOMIC_RELAXED);
     return 1;
@@ -355,13 +436,12 @@ static inline int hwgpu_read_all(void *chan, uint32_t generation, int from_phone
  *      Alt-Tab, touch keyboard, or dialog covers the game while its render thread is paused,
  *      scanout_active drops to 0 within ~32 ms and the phone restores the DWM desktop at once. */
 
-static inline int hwgpu_window_fills_screen(HWND wnd)
+/* Nothing is drawn over this window and it covers its monitor, with or without the focus. */
+static inline int hwgpu_window_covers_screen(HWND wnd)
 {
     if (!wnd || !IsWindow(wnd) || !IsWindowVisible(wnd) || IsIconic(wnd)) return 0;
     HWND root = GetAncestor(wnd, GA_ROOT);
     if (!root) root = wnd;
-    HWND fg = GetForegroundWindow();
-    if (!fg || (fg != wnd && fg != root)) return 0;
     MONITORINFO mi;
     memset(&mi, 0, sizeof(mi));
     mi.cbSize = sizeof(mi);
@@ -386,6 +466,12 @@ static inline int hwgpu_window_fills_screen(HWND wnd)
         DWORD cloaked = 0;
         if (get_attr && SUCCEEDED(get_attr(w, 14 /* DWMWA_CLOAKED */, &cloaked, sizeof(cloaked))) && cloaked)
             continue;
+        /* "D3DProxyWindow" is Windows' own stand-in over a full-screen Direct3D 9 program: part of it, not a popup. */
+        DWORD owner = 0, own = 0;
+        char cls[16];
+        GetWindowThreadProcessId(w, &owner);
+        GetWindowThreadProcessId(root, &own);
+        if (owner == own && GetClassNameA(w, cls, sizeof(cls)) && !strcmp(cls, "D3DProxyWindow")) continue;
         RECT wr, both;
         if (GetWindowRect(w, &wr) && IntersectRect(&both, &wr, &mi.rcMonitor)) {
             /* Ignore zero-area or transparent tool helper windows owned by the game itself that
@@ -401,6 +487,14 @@ static inline int hwgpu_window_fills_screen(HWND wnd)
         }
     }
     return 1;
+}
+
+static inline int hwgpu_window_fills_screen(HWND wnd)
+{
+    HWND root = wnd ? GetAncestor(wnd, GA_ROOT) : NULL;
+    HWND fg = GetForegroundWindow();
+    if (!fg || (fg != wnd && fg != root)) return 0;
+    return hwgpu_window_covers_screen(wnd);
 }
 
 /* A windowed program whose client area is showing: the phone may show its frames on a layer of their
@@ -542,7 +636,9 @@ static inline int hwgpu_extract_cursor_rgba(HCURSOR hcur, uint32_t *out_w, uint3
                     uint32_t c = cbuf[y * src_w + x];
                     uint32_t m = ii.hbmMask ? mbuf[y * src_w + x] : 0;
                     uint32_t a = has_alpha ? (c >> 24) : ((m & 0xFFFFFFu) == 0 ? 0xFFu : ((c & 0xFFFFFFu) ? 0xFFu : 0x00u));
-                    uint32_t r = (c >> 16) & 0xFFu, g = (c >> 8) & 0xFFu, b = c & 0xFFu;
+                    uint32_t r = ((c >> 16) & 0xFFu) * a / 255u;
+                    uint32_t g = ((c >> 8) & 0xFFu) * a / 255u;
+                    uint32_t b = (c & 0xFFu) * a / 255u;
                     rgba[y * cw + x] = r | (g << 8) | (b << 16) | (a << 24);
                 }
             }
@@ -574,6 +670,11 @@ static HWND volatile g_hwgpu_watch_wnd;
 static HANDLE g_hwgpu_watch_thread;
 static HCURSOR g_hwgpu_last_hcursor;
 
+static inline void hwgpu_reset_cursor_shape_cache(void)
+{
+    g_hwgpu_last_hcursor = NULL;
+}
+
 static inline void hwgpu_publish_cursor_pos(struct hwgpu_ctl *ctl, HWND wnd, CURSORINFO *out_ci)
 {
     CURSORINFO ci;
@@ -586,7 +687,9 @@ static inline void hwgpu_publish_cursor_pos(struct hwgpu_ctl *ctl, HWND wnd, CUR
     mi.cbSize = sizeof(mi);
     int32_t cx = 0, cy = 0;
     uint32_t mw = 0, mh = 0;
-    if (wnd && GetMonitorInfoA(MonitorFromWindow(wnd, MONITOR_DEFAULTTONEAREST), &mi)) {
+    HMONITOR hmon = wnd ? MonitorFromWindow(wnd, MONITOR_DEFAULTTONEAREST)
+                        : MonitorFromPoint(ci.ptScreenPos, MONITOR_DEFAULTTOPRIMARY);
+    if (hmon && GetMonitorInfoA(hmon, &mi)) {
         cx = (int32_t)(ci.ptScreenPos.x - mi.rcMonitor.left);
         cy = (int32_t)(ci.ptScreenPos.y - mi.rcMonitor.top);
         mw = (uint32_t)(mi.rcMonitor.right - mi.rcMonitor.left);
@@ -603,6 +706,20 @@ static inline void hwgpu_publish_cursor_pos(struct hwgpu_ctl *ctl, HWND wnd, CUR
     }
 }
 
+static inline int hwgpu_primary_window_ok(HWND wnd)
+{
+    if (!wnd) return 1;
+    if (!IsWindow(wnd) || !IsWindowVisible(wnd) || IsIconic(wnd)) return 0;
+    HWND fg = GetForegroundWindow();
+    if (fg) {
+        DWORD fg_pid = 0, w_pid = 0;
+        GetWindowThreadProcessId(fg, &fg_pid);
+        GetWindowThreadProcessId(wnd, &w_pid);
+        if (fg_pid && w_pid && fg_pid != w_pid) return 0;
+    }
+    return 1;
+}
+
 static DWORD WINAPI hwgpu_fullscreen_watch_proc(LPVOID param)
 {
     (void)param;
@@ -611,20 +728,26 @@ static DWORD WINAPI hwgpu_fullscreen_watch_proc(LPVOID param)
         hwgpu_pause(16000);
         struct hwgpu_ctl *ctl = g_hwgpu_watch_ctl;
         HWND wnd = g_hwgpu_watch_wnd;
-        if (!ctl || !wnd) {
+        int mode = g_hwgpu_watch_overlay;
+        if (!ctl || (!wnd && mode != 2)) {
             unfocused = 0;
             continue;
         }
-        if (g_hwgpu_watch_overlay ? hwgpu_window_overlay_ok(wnd, NULL, NULL) : hwgpu_window_fills_screen(wnd)) {
+        int active = (mode == 3) ? hwgpu_window_covers_screen(wnd) /* direct flip */
+                     : (mode == 2) ? hwgpu_primary_window_ok(wnd)
+                                 : (mode == 1 ? hwgpu_window_overlay_ok(wnd, NULL, NULL)
+                                              : hwgpu_window_fills_screen(wnd));
+        if (active) {
             unfocused = 0;
             hwgpu_publish_cursor_pos(ctl, wnd, NULL);
         } else if (++unfocused >= 2) {
             /* Covered by another window or lost focus while not presenting: drop scanout at once. */
             g_hwgpu_watch_wnd = NULL;
+            g_hwgpu_watch_ctl = NULL;
             __atomic_store_n(&ctl->cursor_visible, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&ctl->scanout_active, 0u, __ATOMIC_RELEASE);
             __atomic_add_fetch(&ctl->cursor_seq, 1u, __ATOMIC_RELEASE);
-            InvalidateRect(wnd, NULL, FALSE);
+            if (wnd) InvalidateRect(wnd, NULL, FALSE);
             unfocused = 0;
         }
     }
@@ -635,7 +758,7 @@ static inline void hwgpu_update_cursor_ex(
     struct hwgpu_ctl *ctl, HWND wnd,
     void (*send_shape)(uint32_t w, uint32_t h, int32_t hx, int32_t hy, const uint32_t *rgba), int overlay)
 {
-    if (!ctl || !wnd) return;
+    if (!ctl || (!wnd && overlay != 2)) return;
     g_hwgpu_watch_overlay = overlay;
     __atomic_store_n(&ctl->scanout_active, 1u, __ATOMIC_RELEASE);
     g_hwgpu_watch_ctl = ctl;
@@ -666,6 +789,7 @@ static inline void hwgpu_update_fullscreen_cursor(
 static inline void hwgpu_stop_fullscreen_watch(struct hwgpu_ctl *ctl)
 {
     g_hwgpu_watch_wnd = NULL;
+    g_hwgpu_watch_ctl = NULL;
     if (ctl) {
         __atomic_store_n(&ctl->cursor_visible, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&ctl->scanout_active, 0u, __ATOMIC_RELEASE);

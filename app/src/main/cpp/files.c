@@ -11,6 +11,8 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
 #include <pthread.h>
 #include <sched.h>
 #include <semaphore.h>
@@ -25,10 +27,14 @@
 #include "hw_files.h"
 
 #define MAX_HANDLES 8192u
+#ifndef FS_CASEFOLD_FL
+#define FS_CASEFOLD_FL 0x40000000 /* a folder (and those made in it) matches names in any case */
+#endif
 
 struct share {
     uint32_t id;
     int case_insensitive;  /* 1 when the Android volume itself matches paths case-insensitively */
+    int fast;              /* HWF_VOL_FAST: a folder among the app's own files, which Windows must not leave */
     char root[512];
 };
 
@@ -594,6 +600,22 @@ static int probe_case_insensitive(const char *root)
     return ci;
 }
 
+/* Whether a folder matches names in any case by itself, after asking for that first with set. */
+static int casefolded(const char *dir, int set)
+{
+    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC), flags = 0;
+    if (fd < 0) return 0;
+    if (!ioctl(fd, FS_IOC_GETFLAGS, &flags) && set && !(flags & FS_CASEFOLD_FL)) {
+        flags |= FS_CASEFOLD_FL;
+        if (ioctl(fd, FS_IOC_SETFLAGS, &flags))
+            __android_log_print(ANDROID_LOG_INFO, "HyperWin", "%s: no any-case matching (errno %d)", dir, errno);
+    }
+    flags = 0;
+    ioctl(fd, FS_IOC_GETFLAGS, &flags);
+    close(fd);
+    return !!(flags & FS_CASEFOLD_FL);
+}
+
 static int volume_ci(uint32_t volume)
 {
     int ci = 0;
@@ -607,7 +629,7 @@ static int volume_ci(uint32_t volume)
     return ci;
 }
 
-static int resolve_for(uint32_t volume, const char *rel, char *out, size_t size, int creating)
+static int find_path(uint32_t volume, const char *rel, char *out, size_t size, int creating)
 {
     struct stat st;
     int err = resolve(volume, rel, out, size), rc;
@@ -631,6 +653,72 @@ static int resolve_for(uint32_t volume, const char *rel, char *out, size_t size,
         return 0;
     }
     return resolve_ci(volume, rel, out, size, creating);
+}
+
+static int volume_fast(uint32_t volume)
+{
+    int fast = 0;
+    pthread_mutex_lock(&share_lock);
+    for (uint32_t i = 0; i < HWF_VOLUMES; i++)
+        if (shares[i].id && shares[i].id == volume) {
+            fast = shares[i].fast;
+            break;
+        }
+    pthread_mutex_unlock(&share_lock);
+    return fast;
+}
+
+/* The Fast drive lies among the app's own files, so a path on it must stay below its folder: resolve() lets no
+ * "..", "." or "/" through, and here no part of the path below the folder may be a symbolic link. Windows has no
+ * way to make one; this covers one that got there otherwise. */
+static int contained(uint32_t volume, const char *path)
+{
+    char root[512], part[4096];
+    struct stat st;
+    if (volume_root(volume, root, sizeof root)) return ENODEV;
+    size_t n = strlen(root), len = strlen(path);
+    if (len >= sizeof part || strncmp(path, root, n) || (path[n] && path[n] != '/')) return EACCES;
+    memcpy(part, path, len + 1);
+    for (size_t i = n + 1; i <= len; i++) {
+        if (part[i] && part[i] != '/') continue;
+        char was = part[i];
+        part[i] = 0;
+        if (lstat(part, &st)) return errno == ENOENT || errno == ENOTDIR ? 0 : errno;
+        if (S_ISLNK(st.st_mode)) return EACCES;
+        part[i] = was;
+    }
+    return 0;
+}
+
+static int resolve_for(uint32_t volume, const char *rel, char *out, size_t size, int creating)
+{
+    int err = find_path(volume, rel, out, size, creating);
+    if (err || !volume_fast(volume)) return err;
+    return contained(volume, out);
+}
+
+/* The Fast drive's folder itself is not Windows's to create, remove or rename: its parent is the app's storage. */
+static int is_fast_root(uint32_t volume, const char *path)
+{
+    char root[512];
+    return volume_fast(volume) && !volume_root(volume, root, sizeof root) && !strcmp(path, root);
+}
+
+static void cache_drop(const char *path);
+
+/* The path a handle was opened by, to know which listing a write to it changes. */
+static int handle_path(uint64_t v, char *out, size_t size)
+{
+    uint32_t i = (uint32_t)v;
+    int found = 0;
+    pthread_mutex_lock(&handle_lock);
+    if ((uint32_t)(v >> 48) == (session & 0xffff) && i < MAX_HANDLES && handles[i].used &&
+        handles[i].gen == (uint16_t)(v >> 32) && handles[i].path) {
+        snprintf(out, size, "%s", handles[i].path);
+        found = 1;
+    }
+    pthread_mutex_unlock(&handle_lock);
+    return found;
 }
 
 static int do_open(struct hwf_slot *s, const char *path)
@@ -761,11 +849,21 @@ static size_t entry_need(size_t name_len)
     return (sizeof(struct hwf_entry) + name_len + 7u) & ~(size_t)7u;
 }
 
-static void cache_drop(void)
+/* Forgets the listings a change to path makes wrong: its folder's, and those of path and below if it was one.
+ * Names are compared without case, which at worst forgets too much. Others stay: a copy of many files reads the
+ * folder it copies from once, not once per file. */
+static void cache_drop(const char *path)
 {
+    size_t len = strlen(path);
+    const char *slash = strrchr(path, '/');
+    size_t parent = slash ? (size_t)(slash - path) : 0;
     pthread_mutex_lock(&list_cache.mu);
     for (uint32_t i = 0; i < LIST_CACHE_SLOTS; i++) {
         struct list_cache_entry *c = &list_cache.entries[i];
+        size_t n = strlen(c->path);
+        if (!n || !((n == parent && !strncasecmp(c->path, path, n)) ||
+                    (n >= len && !strncasecmp(c->path, path, len) && (!c->path[len] || c->path[len] == '/'))))
+            continue;
         free(c->data);
         c->data = NULL;
         c->len = 0;
@@ -936,6 +1034,15 @@ again:
     }
     start = mono_ms();
     i = 0;
+    /* Storage that answers is asked directly, as stat_at() does: a thread per entry cost far more than the stat. */
+    while (i < n && direct_ok() && mono_ms() - start < LIST_BUDGET_MS) {
+        if (names[i].d_type != DT_DIR) {
+            long t0 = now_ms();
+            names[i].stated = !fstatat(dfd, names[i].name, &names[i].st, stat_flags());
+            note_time(t0);
+        }
+        i++;
+    }
     while (i < n && mono_ms() - start < LIST_BUDGET_MS) {
         struct io_job *job[LIST_PARALLEL] = {0};
         pthread_t thread[LIST_PARALLEL];
@@ -1137,24 +1244,40 @@ static int serve(struct hwf_slot *s, uint8_t *data)
         if (rc < 0) return ETIMEDOUT;
         if (rc) return rc;
         to_info(&st, &s->info);
+        char root[512];
+        if ((s->flags & HWF_TRUE_NAME) && !volume_root(s->volume, root, sizeof root) && strcmp(path, root)) {
+            /* read from the folder: the name asked with may differ in case */
+            char *slash = strrchr(path, '/'), name[512];
+            size_t len = slash ? strlen(slash + 1) : 0;
+            if (len && len < sizeof name) {
+                *slash = 0;
+                if (!find_ci(path, slash + 1, len, name, sizeof name)) {
+                    memcpy(data, name, len);
+                    s->out_length = len;
+                }
+            }
+        }
         return 0;
     }
     case HWF_OPEN:
     case HWF_CREATE:
-        if (s->op == HWF_CREATE) cache_drop();
         if ((err = resolve_for(s->volume, s->path, path, sizeof path, s->op == HWF_CREATE))) return err;
-        return do_open(s, path);
+        if (s->op == HWF_CREATE && is_fast_root(s->volume, path)) return EACCES;
+        err = do_open(s, path);
+        if (s->op == HWF_CREATE) cache_drop(path);
+        return err;
     case HWF_CLOSE:
         return close_handle(s->handle);
     case HWF_READ:
         return do_read(s, data);
     case HWF_WRITE:
-        cache_drop();
-        return do_write(s, data);
+        err = do_write(s, data);
+        if (handle_path(s->handle, path, sizeof path)) cache_drop(path);
+        return err;
     case HWF_RESIZE:
-        cache_drop();
         if ((fd = get_fd(s->handle, 1, &err)) < 0) return err;
         if (ftruncate(fd, (off_t)s->offset)) return errno;
+        if (handle_path(s->handle, path, sizeof path)) cache_drop(path);
         return fstat_info(fd, &s->info);
     case HWF_FSTAT:
         if ((fd = get_fd(s->handle, 0, &err)) < 0) return err;
@@ -1167,15 +1290,20 @@ static int serve(struct hwf_slot *s, uint8_t *data)
         if ((err = resolve_for(s->volume, s->path, path, sizeof path, 0))) return err;
         return do_list(s, path, data);
     case HWF_REMOVE:
-        cache_drop();
         if ((err = resolve_for(s->volume, s->path, path, sizeof path, 0))) return err;
-        return do_remove(path, s->flags & HWF_DIR);
+        if (is_fast_root(s->volume, path)) return EACCES;
+        err = do_remove(path, s->flags & HWF_DIR);
+        cache_drop(path);
+        return err;
     case HWF_RENAME:
-        cache_drop();
         if ((err = resolve_for(s->volume, s->path, path, sizeof path, 0)) ||
             (err = resolve_for(s->volume, s->path2, path2, sizeof path2, 1)))
             return err;
-        return do_rename(s, path, path2);
+        if (is_fast_root(s->volume, path) || is_fast_root(s->volume, path2)) return EACCES;
+        err = do_rename(s, path, path2);
+        cache_drop(path);
+        cache_drop(path2);
+        return err;
     case HWF_TIMES: {
         if ((fd = get_fd(s->handle, 0, &err)) < 0) return err;
         struct timespec t[2] = {{0, UTIME_OMIT}, {0, UTIME_OMIT}};
@@ -1196,7 +1324,16 @@ static void *worker(void *arg)
     for (;;) {
         while (sem_wait(&wake[i]) && errno == EINTR) {}
         if (!running) break;
-        s->err = serve(s, hwf_data(region, i));
+        /* Served from a copy of the request: the slot is memory Windows can change at any moment, and a path
+         * must be the same when it is used as when it was checked. */
+        struct hwf_slot q = *s;
+        s->err = serve(&q, hwf_data(region, i));
+        s->more = q.more;
+        s->out_handle = q.out_handle;
+        s->out_length = q.out_length;
+        s->out_a = q.out_a;
+        s->out_b = q.out_b;
+        s->info = q.info;
         __atomic_store_n(&s->state, HWF_DONE, __ATOMIC_RELEASE);
     }
     return NULL;
@@ -1206,6 +1343,7 @@ static void *worker(void *arg)
 static void *watch(void *arg)
 {
     (void)arg;
+    pthread_setname_np(pthread_self(), "hw-files-watch");
     struct hwf_hdr *h = hwf_hdr(region);
     unsigned idle = 0;
     while (running) {
@@ -1225,7 +1363,9 @@ static void *watch(void *arg)
         if (idle < 4000) sched_yield();
         else if (idle < 6000) usleep(50);
         else if (idle < 8000) usleep(200);
-        else usleep(1000);
+        else if (idle < 8500) usleep(1000);
+        else if (idle < 9000) usleep(4000);
+        else usleep(10000);
     }
     return NULL;
 }
@@ -1271,6 +1411,17 @@ Java_dev_hyperwin_app_FileShare_nativeStop(JNIEnv *env, jclass cls)
     region = NULL;
 }
 
+/* Gives the Fast drive's folder the file system's own any-case matching, as shared storage has, so a name in
+ * another case costs no search. Only an empty folder can be given it; without it, resolve_ci() searches. */
+JNIEXPORT void JNICALL
+Java_dev_hyperwin_app_FileShare_nativeCasefold(JNIEnv *env, jclass cls, jstring dir)
+{
+    (void)cls;
+    const char *d = (*env)->GetStringUTFChars(env, dir, NULL);
+    casefolded(d, 1);
+    (*env)->ReleaseStringUTFChars(env, dir, d);
+}
+
 /* The volumes Windows should show: id (stable, nonzero), flags, label, phone path of its root. */
 JNIEXPORT void JNICALL
 Java_dev_hyperwin_app_FileShare_nativeSetVolumes(JNIEnv *env, jclass cls, jintArray ids, jintArray flags,
@@ -1296,7 +1447,8 @@ Java_dev_hyperwin_app_FileShare_nativeSetVolumes(JNIEnv *env, jclass cls, jintAr
         list[i].flags = (uint32_t)fl[i];
         strncpy(list[i].label, l, sizeof list[i].label - 1);
         strncpy(next[i].root, r, sizeof next[i].root - 1);
-        next[i].case_insensitive = probe_case_insensitive(next[i].root);
+        next[i].fast = !!(list[i].flags & HWF_VOL_FAST);
+        next[i].case_insensitive = next[i].fast ? casefolded(next[i].root, 0) : probe_case_insensitive(next[i].root);
         __android_log_print(ANDROID_LOG_INFO, "HyperWin", "volume %u %s ci=%d", next[i].id, next[i].root,
                             next[i].case_insensitive);
         (*env)->ReleaseStringUTFChars(env, label, l);

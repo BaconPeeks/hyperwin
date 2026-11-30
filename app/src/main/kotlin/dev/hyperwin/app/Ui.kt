@@ -65,6 +65,16 @@ internal object Ui {
 
     /** A titled group of rows in one rounded container, the way the system Settings app groups them. */
     fun section(ctx: Context, title: String, vararg rows: View): LinearLayout {
+        // Ensure standalone text, segmented toggles, and sliders never sit flush against the card edge.
+        rows.forEach { v ->
+            if (v.paddingLeft == 0 && v.paddingRight == 0) {
+                when (v) {
+                    is TextView -> v.setPadding(ctx.dp(20), ctx.dp(10), ctx.dp(20), ctx.dp(8))
+                    is MaterialButtonToggleGroup -> v.setPadding(ctx.dp(20), ctx.dp(0), ctx.dp(20), ctx.dp(12))
+                    is Slider -> v.setPadding(ctx.dp(12), ctx.dp(0), ctx.dp(12), ctx.dp(8))
+                }
+            }
+        }
         val card = MaterialCardView(ctx, null, M.attr.materialCardViewFilledStyle).apply {
             radius = ctx.dp(24).toFloat()
             setCardBackgroundColor(themeColor(M.attr.colorSurfaceContainer))

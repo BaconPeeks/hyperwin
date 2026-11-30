@@ -300,6 +300,7 @@ static void ask_mic(void) {
 
 static void *watch(void *arg) {
     (void)arg;
+    pthread_setname_np(pthread_self(), "hw-audio-watch");
     int64_t out_idle = 0, in_idle = 0, pump_at = 0, last_log = 0, out_try = 0, in_try = 0;
     int asked = 0;
     while (running) {
@@ -337,7 +338,7 @@ static void *watch(void *arg) {
             pump_at = 0;
         }
         if (out && now - last_log > 10000000000ll) last_log = now, log_latency();
-        usleep(out || in || rec_on ? 2000 : 10000);
+        usleep(out || in || rec_on ? 2000 : 25000);
     }
     close_stream(&out);
     close_stream(&in);

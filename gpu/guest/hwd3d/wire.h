@@ -3,6 +3,13 @@
  * by the per-program DLLs (d3d11.c) and by the Direct3D driver (umd.cpp). */
 #ifndef HWD3D_WIRE_H
 #define HWD3D_WIRE_H
+/* Under Windows' x86 emulator (the i686 driver) an acquire load alone does not order what follows it; a full
+ * fence does (hwgpu_ring.h, hwgpu_read_some). */
+#if defined(__i386__) || defined(__x86_64__)
+#define HWD3D_X86_FENCE() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#else
+#define HWD3D_X86_FENCE() ((void)0)
+#endif
 #include <windows.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -24,12 +31,14 @@ static uint32_t g_gen, g_seq;
 static struct hww *g_adapter;          /* the WDDM adapter, when the channel came from it */
 static uint8_t *g_stage;               /* the staging area (hw_d3d.h), or null */
 static uint8_t *g_readback;            /* phone->guest readback window in g_stage (HWD3D_READBACK_SIZE) */
+static uint64_t g_readback_heap;       /* its offset in the shared heap */
 static uint64_t g_stage_cap, g_stage_pos;
 static volatile struct hwd3d_query_slot *g_qpage;  /* query results (hw_d3d.h), or null */
 static uint8_t g_qused[HWD3D_QUERY_SLOTS];
 static SRWLOCK g_lock = SRWLOCK_INIT;  /* one call at a time on the channel */
 static INIT_ONCE g_once = INIT_ONCE_STATIC_INIT;
 static int g_ok;                       /* the phone speaks HwD3D */
+static uint32_t g_caps;                /* hwd3d_hello_reply.caps */
 static HANDLE g_dev = INVALID_HANDLE_VALUE;  /* the legacy device, when the channel did not come from the adapter */
 static uint32_t g_slot;
 static int g_stage_tried;              /* the staging area has been asked for */
@@ -135,8 +144,157 @@ static void prof_frame(void)
     g_prof_t0 = g_prof_last = now;
 }
 
-static int raw_send(const void *m, uint32_t n) { return hwgpu_write_all(g_chan, g_gen, 1, m, n); }
-static int raw_recv(void *m, uint32_t n) { return hwgpu_read_all(g_chan, g_gen, 1, m, n); }
+/* HWD3D_STALL_BOUND (fix pass 3d, parked, untested; off by default): */
+#ifdef HWD3D_STALL_BOUND
+/* A phone that stops moving a channel's bytes must not hang the program, and with it DWM and the desktop
+ * (gpu/guest/triton/README.md, deviation 13): no progress for HWD3D_STALL_MS ends the channel as if the
+ * phone had closed it. The call fails with DXGI_ERROR_DEVICE_REMOVED, the program makes a new device, and
+ * the close tells the kernel why (counted there, HW_X_UMD_STALLS). Long enough for any real call: a frame's
+ * FINISH or a first shader compile take well under a second. */
+#define HWD3D_STALL_MS 8000
+static volatile LONG g_stalled;
+static int ring_move(int to_phone, void *buf, uint32_t n)
+{
+    struct hwgpu_ctl *c = hwgpu_chan_ctl(g_chan);
+    uint8_t *data = to_phone ? hwgpu_tx(g_chan) : hwgpu_rx(g_chan);
+    uint32_t cap = to_phone ? HWGPU_TX_BYTES : HWGPU_RX_BYTES;
+    uint64_t *head = to_phone ? &c->tx_head : &c->rx_head, *tail = to_phone ? &c->tx_tail : &c->rx_tail;
+    uint8_t *p = (uint8_t *)buf;
+    uint32_t misses = 0;
+    ULONGLONG moved = GetTickCount64();
+    while (n) {
+        if (g_stalled || !hwgpu_alive(c, g_gen)) return 0;
+        size_t k = to_phone ? hwgpu_write_some(data, cap, head, tail, p, n) : hwgpu_read_some(data, cap, head, tail, p, n);
+        if (!k) {
+            if (GetTickCount64() - moved > HWD3D_STALL_MS) {
+                InterlockedExchange(&g_stalled, 1);
+                hlog("hwd3d: the phone has not moved this channel's bytes for %u ms; ending it\n", HWD3D_STALL_MS);
+                return 0;
+            }
+            hwgpu_backoff(&misses);
+            continue;
+        }
+        misses = 0;
+        moved = GetTickCount64();
+        p += k;
+        n -= (uint32_t)k;
+    }
+    if (to_phone) __atomic_fetch_add(&c->submits_to_phone, 1, __ATOMIC_RELAXED);
+    return 1;
+}
+static int raw_send_now(const void *m, uint32_t n) { return ring_move(1, (void *)m, n); }
+static int raw_recv(void *m, uint32_t n) { return ring_move(0, m, n); }
+#else
+static const LONG g_stalled = 0;
+static int raw_send_now(const void *m, uint32_t n) { return hwgpu_write_all(g_chan, g_gen, 1, m, n); }
+/* Nothing the phone writes can wake this thread (no doorbell crosses the VM boundary). An answer usually lands within
+ * microseconds to a few milliseconds. hwgpu_backoff goes over to sleeps of a millisecond and more after a few hundred
+ * yields, which on an idle processor take only some tens of microseconds, so an answer a little late cost a
+ * millisecond or two. Yield for 200 us, nap half a millisecond while an answer is likely, then back off. */
+static int raw_recv(void *m, uint32_t n)
+{
+    static __thread HANDLE nap;
+    struct hwgpu_ctl *c = hwgpu_chan_ctl(g_chan);
+    uint8_t *p = (uint8_t *)m;
+    LARGE_INTEGER f, since, now;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&since);
+    uint32_t misses = 0;
+    while (n) {
+        if (!hwgpu_alive(c, g_gen)) return 0;
+        size_t k = hwgpu_read_some(hwgpu_rx(g_chan), HWGPU_RX_BYTES, &c->rx_head, &c->rx_tail, p, n);
+        if (k) {
+            p += k;
+            n -= (uint32_t)k;
+            misses = 0;
+            QueryPerformanceCounter(&since);
+            continue;
+        }
+        QueryPerformanceCounter(&now);
+        const LONGLONG us = (now.QuadPart - since.QuadPart) * 1000000 / f.QuadPart;
+        LARGE_INTEGER due;
+        due.QuadPart = -5000;
+        if (us < 200) SwitchToThread();
+        else if (us < 100000 && (nap || (nap = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* high resolution */, TIMER_ALL_ACCESS))) &&
+                 SetWaitableTimer(nap, &due, 0, NULL, NULL, FALSE))
+            WaitForSingleObject(nap, INFINITE);
+        else hwgpu_backoff(&misses);
+    }
+    return 1;
+}
+#endif
+
+/* Batched async calls (D3D9 HWD3D9_BATCH and D3D11 HWD3D_OP_BATCH): state sets and draws gathered under g_lock
+ * and sent as one ring write. Order never changes: every other write to the ring (raw_send) flushes gathered
+ * calls first, and so does any staging-room wait or wire_flush. */
+#define HWD3D9_BATCH_BYTES       (64u << 10)
+#define HWD3D9_BATCH_FLUSH_BYTES (24u << 10)
+#define HWD3D9_BATCH_MAX_DRAWS   16u
+static uint8_t g_d9b[HWD3D9_BATCH_BYTES];
+static uint32_t g_d9b_n;     /* 0: nothing gathered; else bytes, the call header at the front included */
+static uint32_t g_d9b_draws;
+
+#define HWD3D11_BATCH_BYTES       (64u << 10)
+#define HWD3D11_BATCH_FLUSH_BYTES (32u << 10)
+#define HWD3D11_BATCH_MAX_DRAWS   16u
+static uint8_t g_d11b[HWD3D11_BATCH_BYTES];
+static uint32_t g_d11b_n;    /* 0: nothing gathered; else bytes, the msg header at the front included */
+static uint32_t g_d11b_draws;
+
+/* Under g_lock. */
+static int d9_batch_flush(void)
+{
+    if (!g_d9b_n) return 1;
+    struct hwd3d_call *c = (struct hwd3d_call *)g_d9b;
+    memset(c, 0, sizeof *c);
+    c->hdr.size = g_d9b_n;
+    c->hdr.magic = HWD3D_MAGIC;
+    c->hdr.op = HWD3D_OP_D9;
+    c->hdr.flags = HWD3D_NO_REPLY;
+    c->hdr.seq = ++g_seq;
+    c->method = HWD3D9_BATCH;
+    uint32_t n = g_d9b_n;
+    g_d9b_n = 0;
+    g_d9b_draws = 0;
+    return raw_send_now(g_d9b, n);
+}
+
+/* Under g_lock. */
+static int d11_batch_flush(void)
+{
+    if (!g_d11b_n) return 1;
+    struct hwd3d_msg *h = (struct hwd3d_msg *)g_d11b;
+    h->size = g_d11b_n;
+    h->magic = HWD3D_MAGIC;
+    h->op = HWD3D_OP_BATCH;
+    h->flags = HWD3D_NO_REPLY;
+    h->seq = ++g_seq;
+    uint32_t n = g_d11b_n;
+    g_d11b_n = 0;
+    g_d11b_draws = 0;
+    return raw_send_now(g_d11b, n);
+}
+
+static int batch_flush_all(void)
+{
+    if (g_d9b_n && !d9_batch_flush()) return 0;
+    if (g_d11b_n && !d11_batch_flush()) return 0;
+    return 1;
+}
+
+static int raw_send(const void *m, uint32_t n)
+{
+    if (!batch_flush_all()) return 0;
+    return raw_send_now(m, n);
+}
+
+static void wire_flush(void)
+{
+    if (!g_d9b_n && !g_d11b_n) return;
+    AcquireSRWLockExclusive(&g_lock);
+    batch_flush_all();
+    ReleaseSRWLockExclusive(&g_lock);
+}
 
 /* Tells the phone which program this is and what its dxvk.conf says, so DXVK's per-game settings apply. */
 static void send_program(void)
@@ -212,9 +370,12 @@ static void connect_channel(void)
     g_gen = o.generation;
     struct hwgpu_ctl *c = hwgpu_chan_ctl(g_chan);
     for (int i = 0; i < 2000 && __atomic_load_n(&c->host_state, __ATOMIC_ACQUIRE) != HWGPU_HOST_READY; i++) Sleep(1);
+    HWD3D_X86_FENCE();
     struct hwd3d_hello h = {{sizeof h, HWD3D_MAGIC, HWD3D_OP_HELLO, 0, ++g_seq}, HWD3D_VERSION, GetCurrentProcessId(),
-#ifdef __arm64ec__
+#if defined(__arm64ec__)
                             2,
+#elif defined(__i386__)
+                            3,
 #else
                             1,
 #endif
@@ -222,6 +383,7 @@ static void connect_channel(void)
     struct hwd3d_hello_reply r = {0};
     if (raw_send(&h, sizeof h) && raw_recv(&r, sizeof r) && r.r.hdr.magic == HWD3D_MAGIC && r.r.status == 0 &&
         r.version == HWD3D_VERSION) {
+        g_caps = r.caps;
         g_ok = 1;
         g_dev = dev;
         g_slot = o.slot;
@@ -252,8 +414,14 @@ static void close_channel_locked(int drop_adapter)
         memset(&cl, 0, sizeof cl);
         cl.op = HWW_ESC_CLOSE;
         cl.u.slot = g_slot;
+#if defined(HWTRITON_UMD) && defined(HWD3D_STALL_BOUND)
+        hwt_close_reason = g_stalled ? HW_CLOSE_STALLED : 0;
+#endif
         hww_call(g_adapter, &cl);
     }
+#ifdef HWD3D_STALL_BOUND
+    InterlockedExchange(&g_stalled, 0);
+#endif
     if (g_dev != INVALID_HANDLE_VALUE) {
         CloseHandle(g_dev);
         g_dev = INVALID_HANDLE_VALUE;
@@ -264,15 +432,19 @@ static void close_channel_locked(int drop_adapter)
     }
     g_chan = NULL;
     g_ok = 0;
+    g_caps = 0;
     g_gen = 0;
     g_slot = 0;
     g_stage = NULL;
     g_readback = NULL;
+    g_readback_heap = 0;
     g_stage_cap = g_stage_pos = 0;
     g_qpage = NULL;
     memset(g_qused, 0, sizeof g_qused);
     g_stage_tried = 0;
     g_last_connect_try = 0;
+    g_d9b_n = g_d9b_draws = 0;
+    g_d11b_n = g_d11b_draws = 0;
 }
 
 static void close_channel(void)
@@ -296,7 +468,7 @@ static BOOL CALLBACK open_channel(PINIT_ONCE once, PVOID param, PVOID *ctx)
 /* A driver update takes the channel's memory away from the process: reading it then would fault. */
 static int chan_alive(void)
 {
-    if (!g_chan) return 0;
+    if (!g_chan || g_stalled) return 0;
     struct hwgpu_ctl *c = hwgpu_chan_ctl(g_chan);
     MEMORY_BASIC_INFORMATION mi;
     if (!VirtualQuery(c, &mi, sizeof mi) || mi.State != MEM_COMMIT || (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return 0;
@@ -382,6 +554,7 @@ static void ensure_staging(void)
         g_stage = (uint8_t *)(uintptr_t)out.user;
         g_stage_cap = r.staging_size - HWD3D_STAGING_DATA - HWD3D_QUERY_PAGE - HWD3D_READBACK_SIZE;
         g_readback = g_stage + r.staging_size - HWD3D_QUERY_PAGE - HWD3D_READBACK_SIZE;
+        g_readback_heap = r.staging_offset + r.staging_size - HWD3D_QUERY_PAGE - HWD3D_READBACK_SIZE;
         g_qpage = (volatile struct hwd3d_query_slot *)(g_stage + r.staging_size - HWD3D_QUERY_PAGE);
     }
 }
@@ -397,10 +570,12 @@ static uint8_t *stage_alloc(uint64_t n, uint64_t *pos)
     if (at + n > g_stage_cap) g_stage_pos += g_stage_cap - at;  /* one array never wraps */
     const struct hwd3d_staging *sc = (const struct hwd3d_staging *)g_stage;
     struct hwgpu_ctl *c = hwgpu_chan_ctl(g_chan);
+    if (g_stage_pos + n > __atomic_load_n(&sc->done, __ATOMIC_ACQUIRE) + g_stage_cap) batch_flush_all();   /* it frees room */
     while (g_stage_pos + n > __atomic_load_n(&sc->done, __ATOMIC_ACQUIRE) + g_stage_cap) {
         if (!hwgpu_alive(c, g_gen)) return NULL;
         SwitchToThread();
     }
+    HWD3D_X86_FENCE();
     *pos = g_stage_pos;
     g_stage_pos += (n + 15) & ~15ull;
     return g_stage + HWD3D_STAGING_DATA + *pos % g_stage_cap;
@@ -469,8 +644,41 @@ static void call_abort(struct wbuf *b)
     ReleaseSRWLockExclusive(&g_lock);
 }
 
-static void call_async(struct wbuf *b)
+static void call_async_ex(struct wbuf *b, int is_draw, int force_flush)
 {
+    if ((g_caps & HWD3D_CAP_D11_BATCH) &&
+        (b->op == HWD3D_OP_CALL || b->op == HWD3D_OP_SET_CB1 || b->op == HWD3D_OP_RELEASE) &&
+        b->n >= (uint32_t)sizeof(struct hwd3d_call)) {
+        uint32_t body = b->n - (uint32_t)sizeof(struct hwd3d_call);
+        uint32_t padded = (body + 3u) & ~3u;
+        if (padded + (uint32_t)sizeof(struct hwd3d_batch_rec) <= HWD3D11_BATCH_BYTES / 2) {
+            uint64_t t = g_prof > 0 ? prof_now() : 0;
+            if (g_d9b_n) d9_batch_flush();
+            if (g_d11b_n && g_d11b_n + (uint32_t)sizeof(struct hwd3d_batch_rec) + padded > HWD3D11_BATCH_BYTES)
+                d11_batch_flush();
+            if (!g_d11b_n) g_d11b_n = (uint32_t)sizeof(struct hwd3d_msg);
+            const struct hwd3d_call *c = (const struct hwd3d_call *)b->p;
+            struct hwd3d_batch_rec rec;
+            rec.op = b->op;
+            rec.object = c->object;
+            rec.method = c->method;
+            rec.len = padded;
+            memcpy(g_d11b + g_d11b_n, &rec, sizeof rec);
+            if (body) memcpy(g_d11b + g_d11b_n + sizeof rec, b->p + sizeof(struct hwd3d_call), body);
+            if (padded > body) memset(g_d11b + g_d11b_n + sizeof rec + body, 0, padded - body);
+            g_d11b_n += (uint32_t)sizeof rec + padded;
+            if (is_draw) g_d11b_draws++;
+            if (force_flush || g_d11b_draws >= HWD3D11_BATCH_MAX_DRAWS || g_d11b_n >= HWD3D11_BATCH_FLUSH_BYTES)
+                d11_batch_flush();
+            if (g_prof > 0) {
+                g_prof_async_ns += prof_now() - t;
+                g_prof_async_n++;
+                g_prof_async_bytes += b->n;
+            }
+            ReleaseSRWLockExclusive(&g_lock);
+            return;
+        }
+    }
     seal(b, HWD3D_NO_REPLY);
     if (g_prof > 0) {
         uint64_t t = prof_now();
@@ -482,6 +690,10 @@ static void call_async(struct wbuf *b)
         raw_send(b->p, b->n);
     ReleaseSRWLockExclusive(&g_lock);
 }
+
+static void call_async(struct wbuf *b) { call_async_ex(b, 0, 0); }
+static void call_async_draw(struct wbuf *b) { call_async_ex(b, 1, 0); }
+static void call_async_flush(struct wbuf *b) { call_async_ex(b, 0, 1); }
 
 /* Sends and reads the answer. The lock stays held until call_end, while the outputs are read. */
 static int32_t call_wait_(struct wbuf *b, struct rd *r);

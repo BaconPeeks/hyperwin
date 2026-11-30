@@ -287,7 +287,7 @@ def emit(inc, out):
                 prep.append("if (%sp == BAD) return E_INVALIDARG;" % v)
                 call.append("(%s *)%sp" % (k[1], v))
             elif kind == "iface_arr_in":
-                reads.append("std::vector<%s *> %s; bool %sp = c.objs(r, %s, HI_%s);" % (k[1], v, v, v, k[1]))
+                reads.append("SmallBuf<%s *, 32> %s; bool %sp = c.objs(r, %s, HI_%s);" % (k[1], v, v, v, k[1]))
                 prep.append("if (!%sp || (!%s.empty() && %s.size() != size_t(a%d))) return E_INVALIDARG;" % (v, v, v, k[2]))
                 call.append("%s.empty() ? nullptr : %s.data()" % (v, v))
             elif kind in ("arr_in", "ptr_in", "buf_in", "buf_inout"):

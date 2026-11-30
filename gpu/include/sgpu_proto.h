@@ -96,6 +96,8 @@
 #define SGPU_CMD_PRESENT     0x1005u  /* sgpu_present -> OK_NODATA (frame to shared window) */
 #define SGPU_CMD_SCANOUT     0x1006u  /* sgpu_scanout -> OK_NODATA (GPU frame straight to the screen) */
 #define SGPU_CMD_CURSOR      0x1007u  /* sgpu_cursor + width*height*4 RGBA bytes -> OK_NODATA */
+#define SGPU_CMD_SCANOUT_WINDOW 0x1008u /* sgpu_scanout_window -> OK_NODATA (windowed overlay) */
+#define SGPU_CMD_PROGRAM     0x1009u  /* sgpu_program + path_bytes UTF-8 bytes -> no reply */
 #define SGPU_RESP_OK_HELLO   0x1180u
 #define SGPU_HELLO_SCANOUT   (1u << 0) /* sgpu_hello_resp.hdr.flags: SGPU_CMD_SCANOUT works */
 #define SGPU_RESP_OK_DATA    0x1181u  /* vgpu_hdr, u32 len, len bytes */
@@ -245,6 +247,13 @@ struct sgpu_hello_resp {
 	uint32_t num_capsets;
 };
 
+/* Windows program identity sent once before a context is created; the path is not a file name. */
+struct sgpu_program {
+	struct vgpu_hdr hdr;
+	uint32_t path_bytes;
+	uint32_t padding;
+};
+
 struct sgpu_blob_io {                  /* followed by len bytes for BLOB_WRITE */
 	struct vgpu_hdr hdr;
 	uint32_t resource_id;
@@ -291,6 +300,16 @@ struct sgpu_scanout {                  /* the phone's compositor shows the resou
 	uint32_t index;                    /* the guest's buffer number, < HWGPU_SCANOUT_BUFFERS */
 	uint32_t seq;                      /* how often this buffer has been shown, counting this time */
 	uint32_t flags;                    /* SGPU_SCANOUT_VSYNC */
+};
+struct sgpu_scanout_window {           /* windowed overlay: ColorBuffer shown at window client rect */
+	struct vgpu_hdr hdr;
+	uint32_t resource_id;              /* a finished ColorBuffer resource, 0 to hide the overlay */
+	uint32_t index;                    /* the guest's buffer number, < HWGPU_SCANOUT_BUFFERS */
+	uint32_t seq;                      /* how often this buffer has been shown, counting this time */
+	uint32_t flags;                    /* SGPU_SCANOUT_VSYNC */
+	int32_t  x, y;                     /* window client rect top-left in guest screen pixels */
+	uint32_t cw, ch;                   /* window client rect size */
+	uint32_t crop[4];                  /* visible part of client rect (left, top, right, bottom) */
 };
 /* Show every frame, each for at least one refresh, in order (FIFO). Without it a newer frame
  * replaces one not yet on screen. */

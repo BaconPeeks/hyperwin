@@ -1,0 +1,105 @@
+; HyperWin GPU, Triton kernel driver (gpu/guest/triton/README.md): the WDDM driver forked from UTM's
+; viogpu3d, on HyperWin's shared-RAM transport. Same ACPI device as hwgpuw.inf; install one or the other.
+; What hwgpuw.inf registered on the device is replaced by this package. It includes HyperWin's Direct3D
+; UMD, Vulkan ICD and standard OpenGL ICD dispatcher. Windows' system opengl32.dll loads the dispatcher;
+; it selects the installed Zink or Gladio ICD from HKLM\SOFTWARE\HyperWin\Gpu.
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Display
+ClassGuid   = {4D36E968-E325-11CE-BFC1-08002BE10318}
+Provider    = %Mfg%
+CatalogFile = hwtriton.cat
+DriverVer   = 11/30/2026,0.1.8368.56653
+PnpLockdown = 1
+
+[DestinationDirs]
+Hw.Miniport = 13
+Hw.Vulkan   = 13
+Hw.OpenGL   = 13
+
+[SourceDisksNames]
+1 = %Disk%,,,
+
+[SourceDisksFiles]
+hwtriton.sys = 1
+hwtriton_umd.dll = 1
+hwtriton_umd_x86.dll = 1
+vulkan_hwgpu.dll = 1
+vulkan_hwgpu.json = 1
+vulkan_hwgpu_x86.dll = 1
+vulkan_hwgpu_x86.json = 1
+hwopengl.dll = 1
+hwopengl_x86.dll = 1
+hwgladio.dll = 1
+hwgladio_x86.dll = 1
+libgallium_wgl.dll = 1
+libgallium_wgl_x86.dll = 1
+
+[Manufacturer]
+%Mfg% = Hw, NTarm64
+
+[Hw.NTarm64]
+%Desc% = Install, ACPI\HWGP0001
+
+[Install.NT]
+FeatureScore = FB
+CopyFiles = Hw.Miniport, Hw.Vulkan, Hw.OpenGL
+DelReg = Hw.DelReg
+AddReg = Hw.AddReg
+
+[Hw.DelReg]
+; Replace hwgpuw's previous direct Zink ICD names with this package's dispatcher values below.
+HKR,,OpenGLDriverName
+HKR,,OpenGLVersion
+HKR,,OpenGLFlags
+HKR,,OpenGLDriverNameWow
+HKR,,OpenGLVersionWow
+HKR,,OpenGLFlagsWow
+
+[Hw.AddReg]
+HKR,,VulkanDriverName,0,"%13%\vulkan_hwgpu.json"
+HKR,,VulkanDriverNameWow,0,"%13%\vulkan_hwgpu_x86.json"
+HKR,,UserModeDriverName,0x00010000,"%13%\hwtriton_umd.dll","%13%\hwtriton_umd.dll","%13%\hwtriton_umd.dll","%13%\hwtriton_umd.dll"
+; 32-bit programs (Windows on ARM runs them emulated and loads no ARM code into them): the i686 build of the same driver.
+HKR,,UserModeDriverNameWow,0x00010000,"%13%\hwtriton_umd_x86.dll","%13%\hwtriton_umd_x86.dll","%13%\hwtriton_umd_x86.dll","%13%\hwtriton_umd_x86.dll"
+HKR,,OpenGLDriverName,0,"%13%\hwopengl.dll"
+HKR,,OpenGLVersion,0x00010001,1
+HKR,,OpenGLFlags,0x00010001,1
+HKR,,OpenGLDriverNameWow,0,"%13%\hwopengl_x86.dll"
+HKR,,OpenGLVersionWow,0x00010001,1
+HKR,,OpenGLFlagsWow,0x00010001,1
+HKR,,InstalledDisplayDrivers,0x00010000,"hwtriton_umd"
+
+[Hw.Miniport]
+hwtriton.sys,,,0x100
+hwtriton_umd.dll,,,0x100
+hwtriton_umd_x86.dll,,,0x100
+
+[Hw.Vulkan]
+vulkan_hwgpu.dll,,,0x100
+vulkan_hwgpu.json,,,0x100
+vulkan_hwgpu_x86.dll,,,0x100
+vulkan_hwgpu_x86.json,,,0x100
+
+[Hw.OpenGL]
+hwopengl.dll,,,0x100
+hwopengl_x86.dll,,,0x100
+hwgladio.dll,,,0x100
+hwgladio_x86.dll,,,0x100
+libgallium_wgl.dll,,,0x100
+libgallium_wgl_x86.dll,,,0x100
+
+[Install.NT.Services]
+AddService = hwtriton, 0x00000002, Hw.Service
+
+[Hw.Service]
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 0
+LoadOrderGroup = Video
+ServiceBinary  = %13%\hwtriton.sys
+
+[Strings]
+Mfg  = "HyperWin"
+Disk = "HyperWin GPU (Triton)"
+Desc = "HyperWin GPU (Triton)"

@@ -3,6 +3,8 @@ package dev.hyperwin.app
 import android.app.GameManager
 import android.app.GameState
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.os.PerformanceHintManager
 import android.os.PowerManager
 import android.os.Process
@@ -23,6 +25,8 @@ object GameSettings {
     var onChange: (() -> Unit)? = null
 
     private var power: PowerManager? = null
+    private val handler = Handler(Looper.getMainLooper())
+    private val recheck = Runnable { power?.let { thermal(it.currentThermalStatus) } }
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("hyperwin", Context.MODE_PRIVATE)
     private val listener = PowerManager.OnThermalStatusChangedListener { status -> thermal(status) }
 
@@ -43,6 +47,13 @@ object GameSettings {
             ?.minByOrNull { it.refreshRate } ?: best
     }
 
+    /** The rate Windows' screen runs at, fixed when Windows starts: the phone's fastest, or 60 while [capped]. */
+    fun windowsRefreshHz(ctx: Context): Int {
+        val display = ctx.getSystemService(android.hardware.display.DisplayManager::class.java)
+            ?.getDisplay(Display.DEFAULT_DISPLAY)
+        return displayMode(ctx, display)?.refreshRate?.let { Math.round(it) }?.takeIf { it in 24..240 } ?: 60
+    }
+
     /** Android may boost the phone while a game loads: Windows booting counts. */
     fun loading(ctx: Context, on: Boolean) {
         runCatching {
@@ -61,6 +72,7 @@ object GameSettings {
     }
 
     fun stopHeat() {
+        handler.removeCallbacks(recheck)
         power?.removeThermalStatusListener(listener)
         power = null
         if (hot) { hot = false; onChange?.invoke() }
@@ -71,7 +83,8 @@ object GameSettings {
         val headroom = runCatching { power?.getThermalHeadroom(10) ?: Float.NaN }.getOrDefault(Float.NaN)
         val now = when {
             status >= PowerManager.THERMAL_STATUS_SEVERE || (!headroom.isNaN() && headroom > 0.85f) -> true
-            status <= PowerManager.THERMAL_STATUS_LIGHT && (headroom.isNaN() || headroom < 0.7f) -> false
+            (status == PowerManager.THERMAL_STATUS_NONE && (headroom.isNaN() || headroom < 0.78f)) ||
+                (status <= PowerManager.THERMAL_STATUS_LIGHT && (headroom.isNaN() || headroom < 0.7f)) -> false
             else -> hot
         }
         Log.i(TAG, "thermal status $status, headroom $headroom${if (now != hot) ", now ${if (now) "hot" else "cool"}" else ""}")
@@ -79,6 +92,8 @@ object GameSettings {
             hot = now
             onChange?.invoke()
         }
+        handler.removeCallbacks(recheck)
+        if (hot && power != null) handler.postDelayed(recheck, 15_000L)
     }
 
     /**

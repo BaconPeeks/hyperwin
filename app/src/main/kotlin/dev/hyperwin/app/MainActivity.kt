@@ -18,6 +18,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.lifecycle.Lifecycle
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
@@ -62,6 +63,16 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
     private lateinit var toolbar: FrameLayout
     private lateinit var handle: View
     private lateinit var bar: View
+    private lateinit var modalCard: View
+    private lateinit var fpsHud: TextView
+    private lateinit var fpsPing: View
+    private var fpsHudOn = false
+    private var lastGamePresents = -1L
+    private var lastFpsSampleNs = 0L
+    private var lastPingPresents = -1L
+    private var lastPingActiveNs = 0L
+    private var pingToggle = false
+    private var pingRunning = false
     private lateinit var homeLayer: FrameLayout
     private lateinit var setupLayer: FrameLayout
     private lateinit var home: HomeScreen
@@ -81,24 +92,33 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
                     return@runOnUiThread
                 }
                 HwGpu.useDxvk(this, id)
-                HwGpu.restart()
+                HwGpu.restartGames()
                 home.refreshGraphics()
             }
         }.start()
     }
+    /** One picker for both: a file that is a wrapper becomes a layer, anything else a driver. */
     private val pickDriver = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@registerForActivityResult
         Thread {
-            val name = runCatching { HwGpu.importDriver(this, uri) }.getOrNull()
+            var title = "No driver found"
+            var error: String? = "Choose a Vulkan driver or HyperWin layer: a .so, or a .zip that holds one."
+            val ok = runCatching {
+                if (HwGpu.isLayerFile(this, uri)) {
+                    title = "Not a layer for this app"
+                    val (id, why) = HwGpu.importLayer(this, uri)
+                    error = why
+                    id != null
+                } else {
+                    HwGpu.importDriver(this, uri)?.also { HwGpu.useDriver(this, it) } != null
+                }
+            }.getOrElse { error = it.message ?: "Could not read that file."; false }
             runOnUiThread {
-                if (name == null) {
-                    MaterialAlertDialogBuilder(this).setTitle("No driver found")
-                        .setMessage("Choose a Vulkan driver .so file, or a .zip that holds one.")
-                        .setPositiveButton("OK", null).show()
+                if (!ok) {
+                    MaterialAlertDialogBuilder(this).setTitle(title).setMessage(error).setPositiveButton("OK", null).show()
                     return@runOnUiThread
                 }
-                HwGpu.useDriver(this, name)
-                HwGpu.restart()
+                HwGpu.restartGames()
                 if (screen == Screen.HOME) home.refresh(AvfLaunch.machine != null, status)
             }
         }.start()
@@ -274,7 +294,7 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
             setBackgroundColor(0xff000000.toInt())
             fill(guestLayer)
             fill(booting)
-            addView(toolbar, FrameLayout.LayoutParams(Ui.WRAP, Ui.WRAP, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+            fill(toolbar)
             fill(homeLayer)
             fill(setupLayer)
         }
@@ -285,8 +305,13 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
             listOf(homeLayer, setupLayer).forEach { it.setPadding(bars.left, bars.top, bars.right, maxOf(bars.bottom, keyboard)) }
             keyboardHeight = keyboard
             panForKeyboard()
-            (toolbar.layoutParams as FrameLayout.LayoutParams).topMargin = bars.top
-            toolbar.requestLayout()
+            (handle.layoutParams as FrameLayout.LayoutParams).topMargin = bars.top
+            handle.requestLayout()
+            (fpsHud.layoutParams as FrameLayout.LayoutParams).apply {
+                topMargin = bars.top + dp(6)
+                marginStart = bars.left + dp(8)
+            }
+            fpsHud.requestLayout()
             insets
         }
         // Run the phone's screen at its fastest rate, so Windows frames are shown as soon as they change,
@@ -295,7 +320,10 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
         GameSettings.onChange = {
             applyDisplayMode()
             if (GameSettings.hot && screen == Screen.WINDOWS)
-                android.widget.Toast.makeText(this, "Phone is hot, limiting to 60 fps", android.widget.Toast.LENGTH_LONG).show()
+                // With "Keep the phone cool" off nothing is limited: say only what is true.
+                android.widget.Toast.makeText(this,
+                    if (GameSettings.capped(this)) "Phone is hot, limiting to 60 fps" else "Phone is hot. Games may slow down.",
+                    android.widget.Toast.LENGTH_LONG).show()
         }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -334,7 +362,21 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
         }
     }
 
+    // crosvm pins one of Windows' processors to a small core. Cool, the pins help; on a warm phone, with every core
+    // slowed, that one holds Windows back. So let go of the pins once the phone warms up. They stay off until Windows
+    // restarts. `setprop debug.hyperwin.keeppins 1` keeps them.
+    private val freeHotCores = object : Runnable {
+        override fun run() {
+            if (AvfLaunch.machine == null) return
+            val warm = getSystemService(android.os.PowerManager::class.java).currentThermalStatus >=
+                android.os.PowerManager.THERMAL_STATUS_LIGHT
+            if (warm && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) CorePinReleaseActivity.start(this@MainActivity)
+            else root.postDelayed(this, 30_000)
+        }
+    }
+
     override fun onResume() {
+        setGameFpsPing(true)
         super.onResume()
         FileShare.publish(this)   // the all-files permission may have just been granted
         GuestAudio.micChanged(this)   // so may the microphone
@@ -344,19 +386,24 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
         if (GuestAgent.guestRebootNeeded) askGuestReboot()
         GamepadInput.resume()
         if (AvfLaunch.machine != null) guestDisplay.vmStarted(AvfLaunch.sharedWindow)
+        followSize.run()
         if (screen == Screen.WINDOWS) immersive(true)
         applyDisplayMode()   // the Game Dashboard mode may have changed meanwhile
     }
 
     private fun applyDisplayMode() {
-        GameSettings.displayMode(this, display)?.let { mode ->
-            if (window.attributes.preferredDisplayModeId != mode.modeId)
-                window.attributes = window.attributes.also { it.preferredDisplayModeId = mode.modeId }
-        }
+        val modeId = if (screen == Screen.WINDOWS || GameSettings.capped(this)) {
+            GameSettings.displayMode(this, display)?.modeId ?: 0
+        } else 0
+        if (window.attributes.preferredDisplayModeId != modeId)
+            window.attributes = window.attributes.also { it.preferredDisplayModeId = modeId }
+        if (::guestDisplay.isInitialized) guestDisplay.updateFrameRate()
     }
 
     override fun onPause() {
+        setGameFpsPing(false)
         super.onPause()
+        root.removeCallbacks(followSize)
         GuestAudio.askMic = null
         GuestAgent.onGuestRebootNeeded = null
         GamepadInput.pause()
@@ -439,7 +486,7 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
         if (on) controller.hide(WindowInsetsCompat.Type.systemBars()) else controller.show(WindowInsetsCompat.Type.systemBars())
     }
 
-    // ---- toolbar over Windows: a small grabber that opens into a pill of actions ----
+    // ---- toolbar over Windows: a top grabber pill that expands into a centered semi-transparent modal ----
 
     private fun buildToolbar() {
         handle = FrameLayout(this).apply {
@@ -455,68 +502,686 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
             }, FrameLayout.LayoutParams(dp(44), dp(7), Gravity.CENTER))
             setOnClickListener { showBar(true) }
         }
-        fun action(label: String, icon: Int, onClick: () -> Unit) =
-            Ui.button(this, label, M.attr.borderlessButtonStyle, icon) { onClick(); nudgeToolbar() }
-        bar = MaterialCardView(this, null, M.attr.materialCardViewElevatedStyle).apply {
-            radius = dp(28).toFloat()
-            // See-through, so Windows stays readable underneath. No shadow: it would show through.
-            cardElevation = 0f
-            setCardBackgroundColor(androidx.core.graphics.ColorUtils.setAlphaComponent(themeColor(M.attr.colorSurfaceContainerHigh), 0xB0))
-            addView(LinearLayout(this@MainActivity).apply {
+
+        val cardBg = androidx.core.graphics.ColorUtils.setAlphaComponent(handle.themeColor(M.attr.colorSurfaceContainerHigh), 0xB8)
+        val railBg = androidx.core.graphics.ColorUtils.setAlphaComponent(handle.themeColor(M.attr.colorSurfaceContainer), 0xCC)
+        val rowBg = handle.themeColor(M.attr.colorSurfaceContainerHighest)
+        val activeBg = handle.themeColor(M.attr.colorPrimaryContainer)
+        val activeFg = handle.themeColor(M.attr.colorOnPrimaryContainer)
+        val normalFg = handle.themeColor(M.attr.colorOnSurface)
+        val subFg = handle.themeColor(M.attr.colorOnSurfaceVariant)
+        val dividerColor = androidx.core.graphics.ColorUtils.setAlphaComponent(normalFg, 0x24)
+
+        data class ActionCard(
+            val root: MaterialCardView,
+            val icon: android.widget.ImageView,
+            val title: TextView,
+            val desc: TextView,
+            val badge: TextView,
+        )
+
+        fun actionCard(
+            titleText: String,
+            descText: String,
+            iconRes: Int,
+            closeOnTap: Boolean = true,
+            onClick: (View) -> Unit,
+        ): ActionCard {
+            val iconView = android.widget.ImageView(this).apply {
+                setImageResource(iconRes)
+                imageTintList = android.content.res.ColorStateList.valueOf(normalFg)
+            }
+            val titleView = Ui.text(this, M.attr.textAppearanceTitleSmall, M.attr.colorOnSurface, titleText).apply {
+                setTextColor(normalFg)
+            }
+            val descView = Ui.text(this, M.attr.textAppearanceBodySmall, M.attr.colorOnSurfaceVariant, descText).apply {
+                setTextColor(subFg)
+            }
+            val badgeView = Ui.text(this, M.attr.textAppearanceLabelMedium, M.attr.colorOnPrimaryContainer, "").apply {
+                visibility = View.GONE
+                setPadding(dp(8), dp(2), dp(8), dp(2))
+            }
+            val textCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(titleView, LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP))
+                addView(descView, LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP).apply { topMargin = dp(2) })
+            }
+            val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(8), dp(2), dp(4), dp(2))
-                addView(action("Keyboard", R.drawable.ic_keyboard) {}.apply {
-                    contentDescription = "Choose this phone's keyboard or the one inside Windows"
-                    setOnClickListener { menu(it, "Android keyboard" to { togglePhoneKeyboard() }, "Windows keyboard" to { showWindowsKeyboard() }) }
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                addView(iconView, LinearLayout.LayoutParams(dp(22), dp(22)).apply { marginEnd = dp(12) })
+                addView(textCol, LinearLayout.LayoutParams(0, Ui.WRAP, 1f))
+                addView(badgeView, LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP).apply { marginStart = dp(8) })
+            }
+            val card = MaterialCardView(this).apply {
+                radius = dp(14).toFloat()
+                cardElevation = 0f
+                strokeWidth = 0
+                setCardBackgroundColor(rowBg)
+                isClickable = true
+                isFocusable = true
+                contentDescription = "$titleText. $descText"
+                addView(row, FrameLayout.LayoutParams(Ui.MATCH, Ui.WRAP))
+                setOnClickListener { v ->
+                    onClick(v)
+                    if (closeOnTap) showBar(false)
+                }
+            }
+            return ActionCard(card, iconView, titleView, descView, badgeView)
+        }
+
+        fun setCardActive(c: ActionCard, on: Boolean, badgeLabel: String = "Active") {
+            c.root.setCardBackgroundColor(if (on) activeBg else rowBg)
+            val fg = if (on) activeFg else normalFg
+            c.title.setTextColor(fg)
+            c.icon.imageTintList = android.content.res.ColorStateList.valueOf(fg)
+            c.desc.setTextColor(if (on) activeFg else subFg)
+            c.badge.text = if (on) badgeLabel else ""
+            c.badge.setTextColor(fg)
+            c.badge.visibility = if (on) View.VISIBLE else View.GONE
+        }
+
+        fun pageList(vararg views: View) = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                views.forEachIndexed { idx, v ->
+                    addView(v, LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP).apply {
+                        if (idx > 0) topMargin = dp(8)
+                    })
+                }
+            }, FrameLayout.LayoutParams(Ui.MATCH, Ui.WRAP))
+        }
+
+        // ---- Page 0: Input ----
+        fun compactToggle(titleText: String, descText: String, iconRes: Int, onClick: () -> Unit): ActionCard {
+            val iconView = android.widget.ImageView(this).apply {
+                setImageResource(iconRes)
+                imageTintList = android.content.res.ColorStateList.valueOf(normalFg)
+            }
+            val titleView = Ui.text(this, M.attr.textAppearanceTitleSmall, M.attr.colorOnSurface, titleText).apply {
+                setTextColor(normalFg)
+            }
+            val descView = Ui.text(this, M.attr.textAppearanceBodySmall, M.attr.colorOnSurfaceVariant, descText).apply {
+                setTextColor(subFg)
+            }
+            val badgeView = Ui.text(this, M.attr.textAppearanceLabelSmall, M.attr.colorOnPrimaryContainer, "").apply {
+                visibility = View.GONE
+            }
+            val topRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(iconView, LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(8) })
+                addView(titleView, LinearLayout.LayoutParams(0, Ui.WRAP, 1f))
+                addView(badgeView, LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP))
+            }
+            val col = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                addView(topRow, LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP))
+                addView(descView, LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP).apply { topMargin = dp(2) })
+            }
+            val card = MaterialCardView(this).apply {
+                radius = dp(14).toFloat()
+                cardElevation = 0f
+                strokeWidth = 0
+                setCardBackgroundColor(rowBg)
+                isClickable = true
+                isFocusable = true
+                contentDescription = "$titleText. $descText"
+                addView(col, FrameLayout.LayoutParams(Ui.MATCH, Ui.WRAP))
+                setOnClickListener { onClick() }
+            }
+            return ActionCard(card, iconView, titleView, descView, badgeView)
+        }
+
+        lateinit var touchCard: ActionCard
+        lateinit var padCard: ActionCard
+        fun refreshMouseCards() {
+            val pad = VsockInput.touchMode == VsockInput.TouchMode.TRACKPAD
+            setCardActive(touchCard, !pad, "✓")
+            setCardActive(padCard, pad, "✓")
+        }
+        fun setMouseMode(trackpad: Boolean) {
+            VsockInput.touchMode = if (trackpad) VsockInput.TouchMode.TRACKPAD else VsockInput.TouchMode.TOUCH
+            prefs.edit().putBoolean(TRACKPAD, trackpad).apply()
+            refreshMouseCards()
+        }
+        touchCard = compactToggle("Touch", "Direct multi-touch", R.drawable.ic_drag) { setMouseMode(false) }
+        padCard = compactToggle("Trackpad", "Drag mouse cursor", R.drawable.ic_drag) { setMouseMode(true) }
+        refreshMouseCards()
+        val mouseRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(touchCard.root, LinearLayout.LayoutParams(0, Ui.WRAP, 1f).apply { marginEnd = dp(4) })
+            addView(padCard.root, LinearLayout.LayoutParams(0, Ui.WRAP, 1f).apply { marginStart = dp(4) })
+        }
+        val inputPage = pageList(
+            actionCard("Android keyboard", "Show or hide your phone's on-screen keyboard.", R.drawable.ic_keyboard) { togglePhoneKeyboard() }.root,
+            actionCard("Windows keyboard", "Open Windows' built-in touch keyboard.", R.drawable.ic_keyboard) { showWindowsKeyboard() }.root,
+            mouseRow,
+        )
+
+        // ---- Page 1: Game ----
+        fun toggleGameModeAction(closeWhenOn: Boolean) {
+            if (!GuestAgent.connected) {
+                Toast.makeText(this@MainActivity, "Windows is still starting. Try again in a moment.", Toast.LENGTH_SHORT).show()
+            } else {
+                val next = !GuestAgent.gameMode
+                GuestAgent.setGameMode(next)
+                Toast.makeText(
+                    this@MainActivity,
+                    if (next) "Game Mode on — desktop shell paused" else "Game Mode off — restoring desktop",
+                    Toast.LENGTH_SHORT,
+                ).show()
+                if (next && closeWhenOn) showBar(false)
+            }
+        }
+
+        val fpsCard = actionCard(
+            "FPS HUD",
+            "Show real game FPS and frame time in the top-left corner.",
+            R.drawable.ic_monitor,
+            closeOnTap = false,
+        ) {
+            setFpsHud(!fpsHudOn)
+        }
+        fpsHudOn = prefs.getBoolean(FPS_HUD, false)
+        setCardActive(fpsCard, fpsHudOn, "ON")
+        fpsCard.root.setOnClickListener {
+            setFpsHud(!fpsHudOn)
+            setCardActive(fpsCard, fpsHudOn, "ON")
+        }
+
+        // Expandable On-screen controls parent container (slides out options below it).
+        var controlsExpanded = false
+        val ctrlChevron = android.widget.ImageView(this).apply {
+            setImageResource(R.drawable.ic_chevron)
+            imageTintList = android.content.res.ColorStateList.valueOf(subFg)
+        }
+        fun subOption(label: String, onClick: () -> Unit) =
+            com.google.android.material.button.MaterialButton(this, null, M.attr.borderlessButtonStyle).apply {
+                text = label
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                cornerRadius = dp(10)
+                insetTop = dp(2)
+                insetBottom = dp(2)
+                minimumHeight = dp(38)
+                minHeight = dp(38)
+                setPadding(dp(12), dp(4), dp(12), dp(4))
+                setTextColor(normalFg)
+                backgroundTintList = android.content.res.ColorStateList.valueOf(
+                    androidx.core.graphics.ColorUtils.setAlphaComponent(normalFg, 0x10),
+                )
+                setOnClickListener { onClick() }
+            }
+        lateinit var showHideCtrlBtn: com.google.android.material.button.MaterialButton
+        fun refreshControlsSub() {
+            val shown = controls.visibility == View.VISIBLE && !controls.editMode
+            showHideCtrlBtn.text = if (shown) "Hide touch controls" else "Show touch controls"
+        }
+        showHideCtrlBtn = subOption("Show touch controls") {
+            toggleControls(false)
+            refreshControlsSub()
+            showBar(false)
+        }
+        refreshControlsSub()
+        val ctrlOptions = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(12), dp(0), dp(12), dp(10))
+            addView(View(this@MainActivity).apply { setBackgroundColor(dividerColor) },
+                LinearLayout.LayoutParams(Ui.MATCH, dp(1)).apply { bottomMargin = dp(8) })
+            addView(showHideCtrlBtn, LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP))
+            addView(subOption("Edit touch controls") {
+                showBar(false)
+                toggleControls(true)
+            }, LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP).apply { topMargin = dp(4) })
+            addView(subOption("Profiles…") {
+                showBar(false)
+                pickProfile()
+            }, LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP).apply { topMargin = dp(4) })
+        }
+        val ctrlHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            isFocusable = true
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            addView(android.widget.ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_gamepad)
+                imageTintList = android.content.res.ColorStateList.valueOf(normalFg)
+            }, LinearLayout.LayoutParams(dp(22), dp(22)).apply { marginEnd = dp(12) })
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(Ui.text(this@MainActivity, M.attr.textAppearanceTitleSmall, M.attr.colorOnSurface, "On-screen controls").apply {
+                    setTextColor(normalFg)
                 })
-                addView(action("Mouse", R.drawable.ic_drag) {}.apply {
-                    contentDescription = "Choose how fingers on the screen act: touch screen or trackpad"
-                    setOnClickListener {
-                        val pad = VsockInput.touchMode == VsockInput.TouchMode.TRACKPAD
-                        fun mode(trackpad: Boolean) {
-                            VsockInput.touchMode = if (trackpad) VsockInput.TouchMode.TRACKPAD else VsockInput.TouchMode.TOUCH
-                            prefs.edit().putBoolean(TRACKPAD, trackpad).apply()
-                        }
-                        menu(it,
-                            (if (!pad) "✓ " else "") + "Touch screen (multi-touch)" to { mode(false) },
-                            (if (pad) "✓ " else "") + "Trackpad (moves the mouse, in games too)" to { mode(true) })
-                    }
+                addView(Ui.text(this@MainActivity, M.attr.textAppearanceBodySmall, M.attr.colorOnSurfaceVariant, "Show, hide, edit, or switch gamepad profiles.").apply {
+                    setTextColor(subFg)
+                }, LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP).apply { topMargin = dp(2) })
+            }, LinearLayout.LayoutParams(0, Ui.WRAP, 1f))
+            addView(ctrlChevron, LinearLayout.LayoutParams(dp(20), dp(20)).apply { marginStart = dp(8) })
+        }
+        val controlsContainer = MaterialCardView(this).apply {
+            radius = dp(14).toFloat()
+            cardElevation = 0f
+            strokeWidth = 0
+            setCardBackgroundColor(rowBg)
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(ctrlHeader, LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP))
+                addView(ctrlOptions, LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP))
+            }, FrameLayout.LayoutParams(Ui.MATCH, Ui.WRAP))
+        }
+        val gamePage = pageList(
+            controlsContainer,
+            fpsCard.root,
+            actionCard("Reset graphics driver", "Send Win + Ctrl + Shift + B if the display freezes.", R.drawable.ic_monitor) {
+                AvfLaunch.shortcut(KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_B)
+            }.root,
+        )
+        ctrlHeader.setOnClickListener {
+            controlsExpanded = !controlsExpanded
+            refreshControlsSub()
+            android.transition.TransitionManager.beginDelayedTransition(
+                gamePage,
+                android.transition.AutoTransition().setDuration(180),
+            )
+            ctrlOptions.visibility = if (controlsExpanded) View.VISIBLE else View.GONE
+            ctrlChevron.animate().rotation(if (controlsExpanded) 90f else 0f).setDuration(180).start()
+            if (controlsExpanded) {
+                gamePage.post { gamePage.smoothScrollTo(0, controlsContainer.top) }
+            }
+        }
+
+        // ---- Page 2: System ----
+        val systemPage = pageList(
+            actionCard("Task Manager", "Open Windows Task Manager (Ctrl + Shift + Esc).", R.drawable.ic_shortcuts) {
+                AvfLaunch.shortcut(KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_ESCAPE)
+            }.root,
+            actionCard("Switch window", "Cycle between open Windows apps (Alt + Tab).", R.drawable.ic_shortcuts) {
+                AvfLaunch.shortcut(KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_TAB)
+            }.root,
+            actionCard("Close window", "Close the active Windows app (Alt + F4).", R.drawable.ic_shortcuts) {
+                AvfLaunch.shortcut(KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_F4)
+            }.root,
+        )
+
+        data class ModalPage(val title: String, val icon: Int, val view: View)
+        val pages = listOf(
+            ModalPage("Input", R.drawable.ic_keyboard, inputPage),
+            ModalPage("Game", R.drawable.ic_bolt, gamePage),
+            ModalPage("System", R.drawable.ic_shortcuts, systemPage),
+        )
+
+        val pageTitle = Ui.text(this, M.attr.textAppearanceTitleMedium, M.attr.colorOnSurface, pages[0].title).apply {
+            setTextColor(normalFg)
+        }
+        val pageContainer = FrameLayout(this).apply {
+            pages.forEachIndexed { idx, p ->
+                p.view.visibility = if (idx == 0) View.VISIBLE else View.GONE
+                addView(p.view, FrameLayout.LayoutParams(Ui.MATCH, Ui.MATCH))
+            }
+        }
+
+        val tabButtons = mutableListOf<com.google.android.material.button.MaterialButton>()
+        fun selectPage(index: Int) {
+            pageTitle.text = pages[index].title
+            pages.forEachIndexed { idx, p -> p.view.visibility = if (idx == index) View.VISIBLE else View.GONE }
+            tabButtons.forEachIndexed { idx, tb ->
+                val sel = idx == index
+                tb.backgroundTintList = android.content.res.ColorStateList.valueOf(if (sel) activeBg else android.graphics.Color.TRANSPARENT)
+                val fg = if (sel) activeFg else normalFg
+                tb.setTextColor(fg)
+                tb.iconTint = android.content.res.ColorStateList.valueOf(fg)
+            }
+        }
+
+        fun railButton(label: String, iconRes: Int, onClick: () -> Unit) =
+            com.google.android.material.button.MaterialButton(this, null, M.attr.borderlessButtonStyle).apply {
+                text = label
+                setIconResource(iconRes)
+                iconGravity = com.google.android.material.button.MaterialButton.ICON_GRAVITY_START
+                iconPadding = dp(10)
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                cornerRadius = dp(12)
+                insetTop = dp(2)
+                insetBottom = dp(2)
+                minimumHeight = dp(42)
+                minHeight = dp(42)
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                setTextColor(normalFg)
+                iconTint = android.content.res.ColorStateList.valueOf(normalFg)
+                setOnClickListener { onClick() }
+            }
+
+        fun bottomBarButton(label: String, iconRes: Int, desc: String, onClick: () -> Unit) =
+            com.google.android.material.button.MaterialButton(this, null, M.attr.materialButtonStyle).apply {
+                text = label
+                setIconResource(iconRes)
+                iconPadding = dp(8)
+                contentDescription = desc
+                backgroundTintList = android.content.res.ColorStateList.valueOf(rowBg)
+                setTextColor(normalFg)
+                iconTint = android.content.res.ColorStateList.valueOf(normalFg)
+                cornerRadius = dp(14)
+                insetTop = dp(2)
+                insetBottom = dp(2)
+                minimumHeight = dp(40)
+                minHeight = dp(40)
+                setPadding(dp(16), dp(4), dp(16), dp(4))
+                setOnClickListener { onClick() }
+            }
+
+        val barGmBtn = bottomBarButton("Game Mode", R.drawable.ic_bolt, "Toggle Game Mode") {
+            toggleGameModeAction(closeWhenOn = true)
+        }
+        val barSettingsBtn = bottomBarButton("Settings", R.drawable.ic_settings, "Open HyperWin Settings") {
+            showBar(false)
+            show(Screen.HOME)
+        }
+
+        fun syncGameModeUi(on: Boolean) {
+            barGmBtn.text = if (on) "✓ Game Mode" else "Game Mode"
+            barGmBtn.backgroundTintList = android.content.res.ColorStateList.valueOf(if (on) activeBg else rowBg)
+            val fg = if (on) activeFg else normalFg
+            barGmBtn.setTextColor(fg)
+            barGmBtn.iconTint = android.content.res.ColorStateList.valueOf(fg)
+        }
+        syncGameModeUi(GuestAgent.gameMode)
+        GuestAgent.onGameModeChanged = { on -> ui.post { syncGameModeUi(on) } }
+        GuestAgent.onGameModeRejected = {
+            ui.post { Toast.makeText(this@MainActivity, "Focus a game or app first to use Game Mode", Toast.LENGTH_SHORT).show() }
+        }
+
+        val sidebar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(railBg)
+            setPadding(dp(8), dp(12), dp(8), dp(10))
+            addView(Ui.text(this@MainActivity, M.attr.textAppearanceLabelMedium, M.attr.colorOnSurfaceVariant, "HyperWin").apply {
+                setTextColor(subFg)
+                setPadding(dp(12), dp(0), dp(8), dp(8))
+            })
+            pages.forEachIndexed { idx, p ->
+                val tb = railButton(p.title, p.icon) { selectPage(idx) }
+                tabButtons.add(tb)
+                addView(tb, LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP).apply {
+                    if (idx > 0) topMargin = dp(4)
                 })
-                addView(action("Shortcuts", R.drawable.ic_shortcuts) {}.apply {
-                    contentDescription = "Send a Windows key shortcut"
-                    setOnClickListener {
-                        menu(it,
-                            "Task Manager (Ctrl + Shift + Esc)" to { AvfLaunch.shortcut(KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_ESCAPE) },
-                            "Reset graphics driver (Win + Ctrl + Shift + B)" to { AvfLaunch.shortcut(KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_B) },
-                            "Switch window (Alt + Tab)" to { AvfLaunch.shortcut(KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_TAB) },
-                            "Close window (Alt + F4)" to { AvfLaunch.shortcut(KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_F4) })
-                    }
-                })
-                addView(action("Controls", R.drawable.ic_gamepad) {}.also { b -> b.setOnClickListener { controlsMenu(b) } })
-                addView(action("Settings", R.drawable.ic_settings) { show(Screen.HOME) })
-                addView(Ui.iconButton(this@MainActivity, R.drawable.ic_close, "Hide controls") { showBar(false) })
+            }
+        }
+        selectPage(0)
+
+        val contentHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(8), dp(6), dp(6))
+            addView(pageTitle, LinearLayout.LayoutParams(0, Ui.WRAP, 1f))
+            addView(Ui.iconButton(this@MainActivity, R.drawable.ic_close, "Close menu") { showBar(false) }.apply {
+                iconTint = android.content.res.ColorStateList.valueOf(normalFg)
             })
         }
+
+        val contentPane = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(contentHeader, LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP))
+            addView(pageContainer, LinearLayout.LayoutParams(Ui.MATCH, 0, 1f).apply {
+                setMargins(dp(12), dp(2), dp(12), dp(10))
+            })
+        }
+
+        val bodyRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(sidebar, LinearLayout.LayoutParams(dp(132), Ui.MATCH))
+            addView(View(this@MainActivity).apply { setBackgroundColor(dividerColor) },
+                LinearLayout.LayoutParams(dp(1), Ui.MATCH))
+            addView(contentPane, LinearLayout.LayoutParams(0, Ui.MATCH, 1f))
+        }
+
+        // Full-width bottom bar spanning below both sidebar and content pane, horizontally centered.
+        val bottomBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_HORIZONTAL or Gravity.CENTER_VERTICAL
+            setBackgroundColor(railBg)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            addView(barGmBtn, LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP).apply { marginEnd = dp(10) })
+            addView(barSettingsBtn, LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP))
+        }
+
+        val dm = resources.displayMetrics
+        val modalW = minOf(dp(560), (dm.widthPixels * 0.90f).toInt())
+        val modalH = minOf(dp(360), (dm.heightPixels * 0.86f).toInt())
+
+        modalCard = MaterialCardView(this, null, M.attr.materialCardViewElevatedStyle).apply {
+            radius = dp(24).toFloat()
+            cardElevation = 0f
+            strokeWidth = dp(1)
+            strokeColor = 0x44FFFFFF
+            setCardBackgroundColor(cardBg)
+            isClickable = true   // absorb taps inside card so scrim doesn't dismiss
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(bodyRow, LinearLayout.LayoutParams(Ui.MATCH, 0, 1f))
+                addView(View(this@MainActivity).apply { setBackgroundColor(dividerColor) },
+                    LinearLayout.LayoutParams(Ui.MATCH, dp(1)))
+                addView(bottomBar, LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP))
+            }, FrameLayout.LayoutParams(Ui.MATCH, Ui.MATCH))
+        }
+
+        // Full-screen translucent scrim: tap outside the modal card to collapse back to the top pill.
+        bar = FrameLayout(this).apply {
+            setBackgroundColor(0x55000000)
+            isClickable = true
+            isFocusable = true
+            visibility = View.GONE
+            setOnClickListener { showBar(false) }
+            addView(modalCard, FrameLayout.LayoutParams(modalW, modalH, Gravity.CENTER))
+        }
+
+        fpsHud = TextView(this).apply {
+            typeface = android.graphics.Typeface.MONOSPACE
+            textSize = 11f
+            setTextColor(0xFFEDEDED.toInt())
+            setLineSpacing(dp(1).toFloat(), 1f)
+            text = "D3D  -- FPS"
+            background = GradientDrawable().apply {
+                cornerRadius = dp(8).toFloat()
+                setColor(0xAA000000.toInt())
+            }
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            visibility = View.GONE
+            isClickable = false
+            isFocusable = false
+        }
+
+        fpsPing = View(this).apply {
+            setBackgroundColor(0x01000000)
+            isClickable = false
+            isFocusable = false
+        }
+
         toolbar = FrameLayout(this).apply {
-            addView(handle, FrameLayout.LayoutParams(dp(88), dp(30), Gravity.TOP or Gravity.CENTER_HORIZONTAL))
-            addView(bar, FrameLayout.LayoutParams(Ui.WRAP, Ui.WRAP, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
-                setMargins(dp(8), dp(8), dp(8), dp(12))
+            addView(fpsPing, FrameLayout.LayoutParams(1, 1, Gravity.BOTTOM or Gravity.END))
+            addView(fpsHud, FrameLayout.LayoutParams(Ui.WRAP, Ui.WRAP, Gravity.TOP or Gravity.START).apply {
+                setMargins(dp(8), dp(6), 0, 0)
             })
+            addView(bar, FrameLayout.LayoutParams(Ui.MATCH, Ui.MATCH))
+            addView(handle, FrameLayout.LayoutParams(dp(88), dp(30), Gravity.TOP or Gravity.CENTER_HORIZONTAL))
         }
+        setFpsHud(fpsHudOn)
+    }
+
+    /**
+     * Touches a 1x1 pixel tucked into the bottom-right rounded corner whenever hwd3d reports a new
+     * game frame, so Android's Game Dashboard FPS overlay reflects real game frames instead of
+     * undercounting frames presented from the :games process. Drops to a 500 ms idle check after
+     * 1 s with no game frames so desktop idle keeps full LTPO/battery efficiency.
+     */
+    private val gameFpsIdlePoll = Runnable {
+        if (pingRunning) android.view.Choreographer.getInstance().postFrameCallback(gameFpsPingCallback)
+    }
+
+    private val gameFpsPingCallback: android.view.Choreographer.FrameCallback = object : android.view.Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (!pingRunning) return
+            var active = false
+            if (screen == Screen.WINDOWS) {
+                val count = AvfLaunch.sharedWindow?.withBuffer { raw ->
+                    raw.duplicate().order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt(3128).toLong() and 0xFFFFFFFFL
+                }
+                if (count != null && lastPingPresents >= 0 && count != lastPingPresents) {
+                    pingToggle = !pingToggle
+                    fpsPing.setBackgroundColor(if (pingToggle) 0x01000001 else 0x01000000)
+                    lastPingActiveNs = frameTimeNanos
+                    active = true
+                }
+                if (count != null) lastPingPresents = count
+            }
+            val savePower = HwGpu.vsync(this@MainActivity)
+            if (!savePower || active || (lastPingActiveNs != 0L && frameTimeNanos - lastPingActiveNs < 1_000_000_000L)) {
+                android.view.Choreographer.getInstance().postFrameCallback(this)
+            } else {
+                ui.postDelayed(gameFpsIdlePoll, 500L)
+            }
+        }
+    }
+
+    private fun setGameFpsPing(on: Boolean) {
+        if (pingRunning == on) return
+        pingRunning = on
+        ui.removeCallbacks(gameFpsIdlePoll)
+        android.view.Choreographer.getInstance().removeFrameCallback(gameFpsPingCallback)
+        if (on) {
+            lastPingPresents = -1L
+            lastPingActiveNs = 0L
+            ui.postDelayed(gameFpsIdlePoll, 500L)
+        }
+    }
+
+    private val fpsTicker: Runnable = object : Runnable {
+        private fun cstr(b: java.nio.ByteBuffer, off: Int, cap: Int): String {
+            val bytes = ByteArray(cap)
+            val dup = b.duplicate()
+            dup.position(off)
+            dup.get(bytes)
+            val end = bytes.indexOf(0).let { if (it < 0) cap else it }
+            return String(bytes, 0, end, Charsets.UTF_8).trim()
+        }
+
+        override fun run() {
+            if (!fpsHudOn) return
+            val now = System.nanoTime()
+            var count: Long? = null
+            var api = 0
+            var gpuName = ""
+            var gpuDriver = ""
+            AvfLaunch.sharedWindow?.withBuffer { raw ->
+                val b = raw.duplicate().order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                count = b.getInt(3128).toLong() and 0xFFFFFFFFL
+                api = b.getInt(3132)
+                if (b.getInt(2928) == 0x49475748) {
+                    gpuName = cstr(b, 2960, 64)
+                    gpuDriver = cstr(b, 3056, 64)
+                }
+            }
+            val apiTag = when (api) {
+                9 -> "D3D9"
+                11 -> "D3D11"
+                else -> "Desktop"
+            }
+            val fpsLine = if (count != null && lastGamePresents >= 0 && lastFpsSampleNs > 0) {
+                val dtSec = (now - lastFpsSampleNs) / 1e9
+                val df = (count!! - lastGamePresents).coerceAtLeast(0L)
+                if (dtSec > 0.05 && df > 0L) {
+                    val fps = df / dtSec
+                    val ms = 1000.0 / fps
+                    "%-7s %5.1f FPS  (%4.1f ms)".format(apiTag, fps, ms)
+                } else {
+                    "%-7s    -- FPS".format(apiTag)
+                }
+            } else {
+                "%-7s    -- FPS".format(apiTag)
+            }
+            val dxvkLabel = HwGpu.dxvkName(this@MainActivity)
+            val devLine = buildString {
+                if (gpuName.isNotEmpty()) append(gpuName)
+                if (dxvkLabel.isNotEmpty()) {
+                    if (isNotEmpty()) append(" · ")
+                    append(dxvkLabel)
+                }
+            }
+            val drvLine = buildString {
+                if (gpuDriver.isNotEmpty()) append(gpuDriver)
+                if (GuestAgent.gameMode) {
+                    if (isNotEmpty()) append(" · ")
+                    append("Game Mode")
+                }
+            }
+            fpsHud.text = buildString {
+                append(fpsLine)
+                if (devLine.isNotEmpty()) { append('\n'); append(devLine) }
+                if (drvLine.isNotEmpty()) { append('\n'); append(drvLine) }
+            }
+            if (count != null) {
+                lastGamePresents = count!!
+                lastFpsSampleNs = now
+            }
+            ui.postDelayed(this, 500L)
+        }
+    }
+
+    private fun setFpsHud(on: Boolean) {
+        fpsHudOn = on
+        prefs.edit().putBoolean(FPS_HUD, on).apply()
+        HwGpu.setHud(this, on)
+        ui.removeCallbacks(fpsTicker)
+        lastGamePresents = -1L
+        lastFpsSampleNs = 0L
+        // Native DXVK HUD renders directly onto the game frame; keep the fallback TextView hidden.
+        fpsHud.visibility = View.GONE
     }
 
     private fun showBar(open: Boolean) {
         ui.removeCallbacks(collapseToolbar)
-        bar.visibility = if (open) View.VISIBLE else View.GONE
-        handle.visibility = if (open) View.GONE else View.VISIBLE
-        if (open) nudgeToolbar()
+        val interp = androidx.interpolator.view.animation.FastOutSlowInInterpolator()
+        val startOffsetY = -((resources.displayMetrics.heightPixels * 0.38f).coerceAtLeast(dp(120).toFloat()))
+        if (open) {
+            if (bar.visibility == View.VISIBLE) return
+            handle.visibility = View.GONE
+            bar.animate().cancel()
+            modalCard.animate().cancel()
+            bar.alpha = 0f
+            bar.visibility = View.VISIBLE
+            modalCard.alpha = 0f
+            modalCard.scaleX = 0.28f
+            modalCard.scaleY = 0.14f
+            modalCard.translationY = startOffsetY
+            bar.animate().alpha(1f).setDuration(180).start()
+            modalCard.animate()
+                .alpha(1f).scaleX(1f).scaleY(1f).translationY(0f)
+                .setDuration(220).setInterpolator(interp).start()
+        } else {
+            if (bar.visibility != View.VISIBLE) {
+                handle.visibility = View.VISIBLE
+                return
+            }
+            bar.animate().cancel()
+            modalCard.animate().cancel()
+            bar.animate().alpha(0f).setDuration(150).start()
+            modalCard.animate()
+                .alpha(0f).scaleX(0.28f).scaleY(0.14f).translationY(startOffsetY)
+                .setDuration(170).setInterpolator(interp)
+                .withEndAction {
+                    bar.visibility = View.GONE
+                    handle.visibility = View.VISIBLE
+                }.start()
+        }
     }
 
-    /** The pill folds back into the grabber after a few quiet seconds. */
+    /** Kept for compatibility; the centered modal stays open until dismissed. */
     private fun nudgeToolbar() {
         ui.removeCallbacks(collapseToolbar)
-        ui.postDelayed(collapseToolbar, 6000)
     }
 
     /**
@@ -590,13 +1255,6 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
         if (starting || AvfLaunch.machine != null) return     // one Windows at a time: they share a disk
         GameSettings.loading(this, true)
         if (!VmAccess.granted(this)) { VmAccess.ensure(this) { startWindows(restart, attempt) }; return }
-        if (!restart && attempt == 1 && !skipGuestPatch) {
-            val m = preparedMachine()
-            if (m != null && MachinePrep.guestNeedsPatch(this, m)) {
-                askOfflinePatch(m)
-                return
-            }
-        }
         starting = true
         show(Screen.WINDOWS)
         bootingText.text = if (restart) "Windows is restarting" else "Starting Windows"
@@ -608,7 +1266,11 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
             val report = runCatching {
                 AvfLaunch.bootWindows(
                     this,
-                    onVmStarted = { DisplayWatchdog.vmStarted(); guestDisplay.vmStarted(AvfLaunch.sharedWindow) },
+                    onVmStarted = {
+                        DisplayWatchdog.vmStarted(); guestDisplay.vmStarted(AvfLaunch.sharedWindow); root.post(followSize)
+                        root.removeCallbacks(freeHotCores)
+                        root.postDelayed(freeHotCores, 30_000)   // by then crosvm has pinned its processor threads
+                    },
                     onVmStopped = {
                         guestDisplay.vmStopped()
                         runOnUiThread {
@@ -665,6 +1327,50 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
         if (AvfLaunch.machine != null) show(Screen.WINDOWS) else startWindows()
     }
 
+    private var followedSize = ""
+
+    /** Follows the size Windows uses (hw_header offsets 24/28), whether picked in the app or in Windows' display
+     *  settings, once a second while Windows runs. A size of the machine's shape becomes the one it starts at. */
+    private val followSize = object : Runnable {
+        override fun run() {
+            root.removeCallbacks(this)
+            if (AvfLaunch.machine == null) {
+                // Windows stopped under a screen that did not start it (the activity was rebuilt): the stop
+                // callback belongs to the old one, so this one leaves the Windows screen itself.
+                if (screen == Screen.WINDOWS && !starting && !isFinishing) {
+                    if (AvfLaunch.lastStopWasReboot) {
+                        startWindows(restart = true)
+                    } else {
+                        status = "Windows is off."
+                        booting.visibility = View.GONE
+                        show(Screen.HOME)
+                    }
+                }
+                return
+            }
+            root.postDelayed(this, 1000L)
+            val (w, h) = AvfLaunch.sharedWindow?.withBuffer { raw ->
+                val b = raw.duplicate().order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                b.getInt(24) to b.getInt(28)
+            } ?: return
+            if (!AvfPlan.validFrame(w, h)) return
+            if (w != AvfPlan.frameWidth || h != AvfPlan.frameHeight) {
+                AvfPlan.setFrameSize(w, h)
+                guestDisplay.refit()
+            }
+            val size = "${w}x$h"
+            if (size == followedSize) return
+            followedSize = size
+            val m = Machine.active(this@MainActivity) ?: return
+            if (size != m.screenSize && (w to h) in AvfPlan.modeList(m.shape(), m.frameSize())) {
+                m.screenSize = size
+                m.save()
+            }
+        }
+    }
+
+    override fun onScreenSizeChanged() = followSize.run()
+
     /** Asks Windows to shut down by itself; the screen comes back here when it has. */
     override fun shutDown() {
         if (!GuestAgent.connected) {
@@ -717,22 +1423,7 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
     override fun importDriver() = pickDriver.launch(arrayOf("application/octet-stream", "application/zip", "application/x-sharedlib", "*/*"))
 
     private var guestPatchDialog: AlertDialog? = null
-    private var skipGuestPatch = false
     private var offlinePatchRunning = false
-
-    private fun askOfflinePatch(machine: Machine) {
-        if (isFinishing || isDestroyed || guestPatchDialog?.isShowing == true || offlinePatchRunning) return
-        if (screen != Screen.HOME) show(Screen.HOME)
-        guestPatchDialog = MaterialAlertDialogBuilder(this)
-            .setTitle("Update Windows?")
-            .setMessage("This version of HyperWin includes updated drivers and tools for Windows. Patch Windows before starting?")
-            .setNegativeButton("Start without updating") { _, _ ->
-                skipGuestPatch = true
-                startWindows()
-            }
-            .setPositiveButton("Update and start") { _, _ -> runOfflinePatch(machine, thenStart = true) }
-            .show()
-    }
 
     private fun askGuestReboot() {
         if (isFinishing || isDestroyed || guestPatchDialog?.isShowing == true) return
@@ -750,28 +1441,24 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
         if (AvfLaunch.machine != null) {
             MaterialAlertDialogBuilder(this)
                 .setTitle("Shut down Windows first")
-                .setMessage("Driver updates are applied before Windows starts.")
+                .setMessage("The repair copies files into Windows while it is off.")
                 .setPositiveButton("OK", null)
                 .show()
             return
         }
-        if (MachinePrep.guestNeedsPatch(this, m)) {
-            runOfflinePatch(m, thenStart = false)
-            return
-        }
         MaterialAlertDialogBuilder(this)
-            .setTitle("Reapply Windows drivers?")
-            .setMessage("Windows already matches this version of HyperWin. Reapply the HyperWin drivers and tools anyway?")
+            .setTitle("Repair HyperWin drivers?")
+            .setMessage("HyperWin copies its drivers and tools into Windows while it is off. Use this when Windows does not start or its drivers are broken. Updates otherwise install by themselves when Windows starts.")
             .setNegativeButton("Cancel", null)
-            .setPositiveButton("Reapply") { _, _ -> runOfflinePatch(m, thenStart = false) }
+            .setPositiveButton("Repair") { _, _ -> runOfflinePatch(m) }
             .show()
     }
 
-    private fun runOfflinePatch(machine: Machine, thenStart: Boolean) {
+    private fun runOfflinePatch(machine: Machine) {
         if (offlinePatchRunning) return
         offlinePatchRunning = true
         val progress = MaterialAlertDialogBuilder(this)
-            .setTitle("Updating Windows")
+            .setTitle("Repairing HyperWin drivers")
             .setMessage("Preparing update files…")
             .setCancelable(false)
             .show()
@@ -792,25 +1479,8 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
                 if (AvfLaunch.machine == null) window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 if (screen == Screen.HOME) home.refresh(AvfLaunch.machine != null, status)
-                if (report == "ok") {
-                    skipGuestPatch = false
-                    if (thenStart) startWindows()
-                    else Toast.makeText(this, "Windows drivers are up to date.", Toast.LENGTH_LONG).show()
-                } else {
-                    val b = MaterialAlertDialogBuilder(this)
-                        .setTitle("Windows update did not finish")
-                        .setMessage(report)
-                    if (thenStart) {
-                        b.setNegativeButton("Cancel", null)
-                            .setPositiveButton("Start anyway") { _, _ ->
-                                skipGuestPatch = true
-                                startWindows()
-                            }
-                    } else {
-                        b.setPositiveButton("OK", null)
-                    }
-                    b.show()
-                }
+                if (report == "ok") Toast.makeText(this, "HyperWin drivers are repaired. They install when Windows starts.", Toast.LENGTH_LONG).show()
+                else MaterialAlertDialogBuilder(this).setTitle("The repair did not finish").setMessage(report).setPositiveButton("OK", null).show()
             }
         }.start()
     }
@@ -824,6 +1494,7 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
         const val BOOT_ON_LAUNCH = "bootOnLaunch"
         const val TRACKPAD = "trackpadMode"
         const val GAME_SPEED = "gameMouseSpeed"
+        const val FPS_HUD = "fpsHud"
         private const val EXTRA_PREPARE_ISO = "prepareIso"
         private val HOST_KEYS = setOf(
             KeyEvent.KEYCODE_BACK,

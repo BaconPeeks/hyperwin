@@ -206,16 +206,31 @@ class SetupFlow(
 
     private fun gb(mb: Int) = if (mb % 1024 == 0) "${mb / 1024} GB" else "%.1f GB".format(mb / 1024f)
 
+    private fun coreLabel(count: Int): String = when {
+        count <= 1 -> "1 core"
+        count >= hostCores -> "$hostCores cores (all)"
+        hostCores >= 4 && count == hostCores / 2 -> "$count cores (half)"
+        else -> "$count cores"
+    }
+
     private fun resources(): View {
+        val clampedCores = machine.cpuCount.coerceIn(1, hostCores.coerceAtLeast(1))
+        val coreValue = Ui.text(ctx, M.attr.textAppearanceBodyLarge, M.attr.colorPrimary, coreLabel(clampedCores))
         val memoryValue = Ui.text(ctx, M.attr.textAppearanceBodyLarge, M.attr.colorPrimary, gb(machine.memoryMb))
         // Whole 8 GB steps above the minimum, leaving a little of the phone's free space alone.
         val diskMax = Machine.MIN_DISK_GB + (minOf(256, maxOf(Machine.MIN_DISK_GB + 8, freeGb - 4)) - Machine.MIN_DISK_GB) / 8 * 8
         machine.diskSizeGb = machine.diskSizeGb.coerceIn(Machine.MIN_DISK_GB, diskMax)
         val diskValue = Ui.text(ctx, M.attr.textAppearanceBodyLarge, M.attr.colorPrimary, "${machine.diskSizeGb} GB")
         return Ui.section(ctx, "Machine",
-            Ui.row(ctx, "Processor cores", "", Ui.segmented(ctx, listOf("1", "All $hostCores"), if (machine.cpuCount > 1) 1 else 0) {
-                machine.cpuCount = if (it == 1) hostCores else 1
-            }),
+            Ui.row(ctx, "Processor cores", "", coreValue).apply { minimumHeight = ctx.dp(40) },
+            Ui.slider(ctx, 1f, maxOf(2, hostCores).toFloat(), 1f, clampedCores.toFloat(), { coreLabel(it.toInt()) }) {
+                machine.cpuCount = it.toInt().coerceIn(1, hostCores.coerceAtLeast(1))
+                coreValue.text = coreLabel(machine.cpuCount)
+            }.apply {
+                contentDescription = "Processor cores for Windows"
+                isEnabled = hostCores > 1
+                setPadding(ctx.dp(12), 0, ctx.dp(12), 0)
+            },
             Ui.row(ctx, "Memory", "", memoryValue).apply { minimumHeight = ctx.dp(40) },
             Ui.slider(ctx, Machine.MIN_MEMORY_MB.toFloat(), HomeScreen.maxMemoryMb(ctx).toFloat(), 512f, machine.memoryMb.toFloat(), { gb(it.toInt()) }) {
                 machine.memoryMb = it.toInt()

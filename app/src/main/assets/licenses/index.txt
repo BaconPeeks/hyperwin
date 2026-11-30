@@ -1,0 +1,19 @@
+viogpu-wddm.txt|Triton kernel driver (UTM, Red Hat)|Kernel part of the new Windows GPU driver|BSD
+virtio-win.txt|VirtIO drivers for Windows (Red Hat)|Disk and socket drivers in Windows|BSD
+dxvk.txt|DXVK and DXVK-Sarek|Direct3D 8 to 11|zlib
+vkd3d-proton.txt|vkd3d-proton|Direct3D 12|LGPL 2.1
+gfxstream.txt|gfxstream (Google)|Carries Vulkan to the phone's GPU|Apache 2.0
+mesa.txt|Mesa|Vulkan driver in Windows, and OpenGL through Zink|MIT
+vulkan-loader.txt|Vulkan Loader (Khronos)|Finds the Vulkan driver in Windows|Apache 2.0
+vortek.txt|Winlator and Vortek|Vulkan compatibility layer; touch control profiles|LGPL 2.1
+fsr1.txt|FidelityFX-FSR (AMD)|FSR 1.0 EASU and RCAS shaders|MIT
+bcn_layer.txt|bcn_layer|Compressed game textures on Mali|MIT
+edk2.txt|EDK II and edk2-gunyah|Firmware that starts Windows|BSD-2-Clause-Patent
+u-boot.txt|U-Boot|Boot loader|GPL 2.0 or later
+wintun.txt|Wintun (WireGuard)|Network adapter in Windows|Wintun binary license
+winfsp.txt|WinFsp|Phone storage as drives in Windows|GPL 3.0 with exception
+wimlib.txt|wimlib|Reads the Windows install image|LGPL 3.0 or later
+ntfs-3g.txt|NTFS-3G|Writes the Windows disk|GPL 2.0 or later
+hivex.txt|hivex|Edits the Windows registry while installing|LGPL 2.1
+cjson.txt|cJSON|Reads settings files|MIT
+android-libs.txt|Shizuku, HiddenApiBypass, Material Components, libc++|Android libraries in the app|Apache 2.0

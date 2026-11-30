@@ -24,6 +24,23 @@ int hwgpu_host_set_layer(void* layer, int view_width, int view_height);
 // Whether every scanout frame waits for the phone's screen, as if each program asked for FIFO.
 // On by default. Programs that ask for FIFO themselves always wait.
 void hwgpu_host_set_vsync(int on);
+/* Requested rate for the desktop scanout layer; 0 lets the display choose while idle. */
+void hwgpu_host_set_frame_rate(float hz);
+// Whether libhwd3d may ask for faster cores for a frame's threads (its hint session). Off while frames are capped:
+// the Battery game mode, or a hot phone with "Keep the phone cool" (GameSettings.capped). On by default.
+void hwgpu_host_set_boost(int on);
+int hwgpu_host_boost(void);
+// The app's "Use the fastest cores for games" switch, set in the games renderer only. Off by default.
+void hwgpu_host_set_pin(int on);
+int hwgpu_host_pin(void);
+// Experimental app switch: pin DXVK's vkQueueSubmit thread to the fastest detected CPU core.
+void hwgpu_host_set_submit_pin(int on);
+int hwgpu_host_submit_pin(void);
+// Native DXVK HUD mode (0 = off, 1 = on), toggled live from the in-game overlay.
+void hwgpu_host_set_hud(int mode);
+int hwgpu_host_hud(void);
+// Paces a game channel's present to the live display refresh rate when "Limit to screen refresh" is on or force != 0.
+void hwgpu_host_pace_vsync(uint32_t slot, int force);
 // The same layer now covers another size.
 void hwgpu_host_set_layer_size(int view_width, int view_height);
 
@@ -48,8 +65,20 @@ void hwgpu_host_show_buffer(void* ahb, uint32_t width, uint32_t height);
  * above the desktop until hwgpu_host_hide_game_buffer(slot) or the channel closes. */
 void hwgpu_host_show_game_buffer(uint32_t slot, uint32_t generation, void* ahb, uint32_t width, uint32_t height, int vsync);
 void hwgpu_host_hide_game_buffer(uint32_t slot);
-void hwgpu_host_show_window_buffer(uint32_t slot, void* ahb, uint32_t width, uint32_t height, int32_t x, int32_t y, uint32_t cw, uint32_t ch, const uint32_t* crop);
+void hwgpu_host_show_window_buffer(uint32_t slot, void* ahb, uint32_t width, uint32_t height, int32_t x, int32_t y, uint32_t cw, uint32_t ch, const uint32_t* crop, int vsync);
+/* Gladio's window-buffer path. The compositor release callback returns index/seq to this channel's
+ * scanout_free ring; acquire_fence_fd ownership passes to SurfaceControl on success. */
+int hwgpu_host_gladio_direct_available(void);
+int hwgpu_host_show_gladio_buffer(uint32_t slot, uint32_t generation, uint32_t index, uint32_t seq,
+                                  void* ahb, uint32_t width, uint32_t height, int32_t x, int32_t y,
+                                  uint32_t cw, uint32_t ch, const uint32_t* crop, int vsync,
+                                  int acquire_fence_fd);
+/* Increments the shared-memory game present counter and records API (9 or 11) for the app's FPS HUD. */
+void hwgpu_host_note_game_present(uint32_t api);
 int hwgpu_host_window_hole(int32_t* ltrb);  /* the desktop rect a windowed program shows through, or 0 */
+/* Program path on the thread creating a Vulkan device; empty means shared desktop cache. */
+const char* hwgpu_host_current_program(void);
+void hwgpu_host_set_current_program(const char* path);
 /* Updates the cursor image (RGBA8888, up to 64x64) shown over a fullscreen game. */
 void hwgpu_host_set_cursor_shape(uint32_t slot, uint32_t width, uint32_t height, int32_t hot_x, int32_t hot_y,
                                  const void* rgba);

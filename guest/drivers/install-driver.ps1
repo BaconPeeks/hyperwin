@@ -2,10 +2,11 @@
 #   install-driver.ps1 hwaudio Root\HwAudio      (files in .\hwaudio\: hwaudio.inf, hwaudio.sys)
 #   install-driver.ps1 hwhid Root\HwHid    (the package also serves devices that come later, such
 #                                           as hwvsinput.sys's DualShock 4, HWPAD\VID_054C&PID_09CC)
+# -Service names the driver the device must be running for an unchanged package to count as installed.
 # Run as SYSTEM or administrator, by gpu-install.cmd. Windows wants a signed catalog for a driver
 # package, and nothing on the build side can make one, so it is made here and signed with the
 # hyperwin-pkg key (audio/README.md). Writes .\<name>\install.log.
-param([string]$Name, [string]$Ids, [switch]$IfChanged)
+param([string]$Name, [string]$Ids, [switch]$IfChanged, [string]$Service)
 $Id = $Ids -split ','
 $ErrorActionPreference = 'Stop'
 $d = $PSScriptRoot
@@ -27,7 +28,7 @@ if ($IfChanged -and (Test-Path $shaFile)) {
     if ($old -eq $hash) {
         $allOk = $true
         foreach ($one in $Id) {
-            if (-not (Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.HardwareID -contains $one -and $_.Status -eq 'OK' })) {
+            if (-not (Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.HardwareID -contains $one -and $_.Status -eq 'OK' -and (-not $Service -or $_.Service -eq $Service) })) {
                 $allOk = $false
                 break
             }

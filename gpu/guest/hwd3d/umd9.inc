@@ -5,8 +5,11 @@
 #include <d3d9.h>
 #include <d3dumddi.h>
 #include <algorithm>
+HWD3D_WIRE_D3D9_SIZES(HWD3D_WIRE_SIZE_CHECK)
 
 namespace d9 {
+
+static_assert(sizeof(FORMATOP) == 20, "FORMATOP DDI layout must remain five 32-bit fields");
 
 static int g_logged = -1;
 static bool logging()
@@ -15,6 +18,16 @@ static bool logging()
     return g_logged;
 }
 #define D9LOG(...) do { if (logging()) ulog(__VA_ARGS__); } while (0)
+
+static HRESULT APIENTRY CheckDirectFlipSupport(HANDLE, D3DDDIARG_CHECKDIRECTFLIPSUPPORT *args)
+{
+    if (!args) return E_INVALIDARG;
+    args->Supported = FALSE;
+    static volatile LONG noted;
+    if (logging() && !InterlockedExchange(&noted, 1))
+        ulog("hwd3d_umd: Direct3D 9 CheckDirectFlipSupport: unsupported until primary compatibility and phone scanout are proven\n");
+    return S_OK;
+}
 
 /* ---- formats ---- */
 
@@ -73,9 +86,61 @@ struct Res {
     uint32_t levels;
     bool sysmem, gpu_writes, buffer, uploaded, dirty;
     std::vector<Sub> subs;
+    std::vector<uint8_t> sent_copy;       /* sysmem VB/IB: last bytes sent to phone (skip unchanged sync_sysmem) */
+#ifdef HWTRITON_UMD
+    HANDLE rtres;                         /* the runtime's resource, for its kernel allocations */
+    uint32_t share;                       /* the phone's shared buffer of subresource 0 (HWD3D9_SHARE), or 0 */
+    std::vector<D3DKMT_HANDLE> kalloc;    /* a fullscreen swap chain's surfaces: one kernel allocation each */
+#endif
 };
 
+/* Moved on at every release: the phone reuses handles, so what a device had bound by handle is forgotten. */
+static volatile LONG g_d9_gen = 1;
+
+/* HWD3D_CAP_D9_FILTER: what this device last sent of each state the program sets often. A set that changes nothing is
+ * not sent. The phone's state changes only through these calls, except: a DrawPrimitiveUP or DrawIndexedPrimitiveUP
+ * unbinds stream 0 (and the indices), and a released handle may be given to a new object (g_d9_gen). Three render
+ * states are always sent, as setting them again does something on its own (RESZ and the vendors' alpha-to-coverage
+ * switches: D3DRS_POINTSIZE, D3DRS_ADAPTIVETESS_X and Y). A new device starts with everything unknown. */
+struct D9Shadow {
+    struct { bool ok; DWORD v; } rs[256], tss[8][64], ss[21][16];
+    struct { LONG gen; uint32_t h, off, stride; } stream[16];
+    struct { LONG gen; uint32_t h; } tex[21], ib, vs, ps, decl;
+    struct { bool ok; uint32_t v; } freq[16];
+    float vsf[256][4], psf[224][4];
+    uint32_t vsi[16][4], psi[16][4], vsb[16], psb[16];
+    bool vsf_ok[256], psf_ok[224], vsi_ok[16], psi_ok[16], vsb_ok[16], psb_ok[16];
+    bool vp_ok, sc_ok;
+    D3DVIEWPORT9 vp;
+    RECT sc;
+    struct { LONG gen; uint32_t h, sub; } rt[4];
+    struct { LONG gen; uint32_t h; } ds;
+};
+
+/* Samplers and textures: 0-15 pixel, 256 the displacement map, 257-260 vertex. -1: not shadowed. */
+static int d9_sampler(uint32_t s) { return s < 16 ? (int)s : s >= 257 && s <= 260 ? (int)(16 + s - 257) : s == 256 ? 20 : -1; }
+
+static bool d9_filtering() { return (g_caps & HWD3D_CAP_D9_FILTER) != 0; }
+
+/* True: the same value again, nothing to send. Else remembered. */
+template <class T> static bool d9_same(T &e, DWORD v)
+{
+    if (e.ok && e.v == v) return d9_filtering();
+    e.ok = true;
+    e.v = v;
+    return false;
+}
+
+template <class T> static bool d9_same_object(T &e, uint32_t h)
+{
+    if (e.gen == g_d9_gen && e.h == h) return d9_filtering();
+    e.gen = g_d9_gen;
+    e.h = h;
+    return false;
+}
+
 struct Dev {
+    D9Shadow shadow;
     HANDLE rt;
     D3DDDI_DEVICECALLBACKS cb;
     uint32_t h;                       /* the phone's device */
@@ -96,6 +161,11 @@ struct Dev {
     bool overlay_on;
     bool overlay_bad;
     uint32_t overlay_n;
+#ifdef HWTRITON_UMD
+    HANDLE kctx;                          /* the kernel context presents go through (triton/umd_triton.inc) */
+    D3DKMT_HANDLE pq;                     /* the paging queue and its fence, for allocations' residency */
+    volatile const UINT64 *pq_fence_va;
+#endif
 };
 
 struct D9Query {
@@ -119,7 +189,53 @@ static Res *RS(HANDLE h) { return static_cast<Res *>(h); }
 /* A request to the phone for device d. */
 static struct wbuf *req(uint32_t object, uint32_t method) { return begin(object, method, HWD3D_OP_D9); }
 
-static void send(struct wbuf *b) { call_async(b); }
+/* A call that needs no answer. With HWD3D_CAP_D9_BATCH, state sets and draws are gathered (wire.h) and a draw or clear
+ * sends them as one message. */
+static void send(struct wbuf *b)
+{
+    const uint32_t m = ((const struct hwd3d_call *)b->p)->method;
+    bool gather = false, end = false;
+    if (g_caps & HWD3D_CAP_D9_BATCH) {
+        switch (m) {
+        case HWD3D9_DRAW: case HWD3D9_DRAW_IDX: case HWD3D9_DRAW_UP: case HWD3D9_DRAW_IDX_UP: case HWD3D9_CLEAR:
+            end = true;
+            [[fallthrough]];
+        case HWD3D9_RS: case HWD3D9_TSS: case HWD3D9_SS: case HWD3D9_TEXTURE: case HWD3D9_STREAM: case HWD3D9_INDICES:
+        case HWD3D9_FREQ: case HWD3D9_VIEWPORT: case HWD3D9_SCISSOR: case HWD3D9_TRANSFORM: case HWD3D9_MATERIAL:
+        case HWD3D9_LIGHT: case HWD3D9_LIGHT_ENABLE: case HWD3D9_CLIP_PLANE: case HWD3D9_SET_VS: case HWD3D9_SET_PS:
+        case HWD3D9_SET_DECL: case HWD3D9_VS_F: case HWD3D9_VS_I: case HWD3D9_VS_B: case HWD3D9_PS_F: case HWD3D9_PS_I:
+        case HWD3D9_PS_B: case HWD3D9_RT: case HWD3D9_DS: case HWD3D9_WRITE:
+            gather = true;
+            break;
+        default: break;
+        }
+    }
+    const uint32_t body = b->n - (uint32_t)sizeof(struct hwd3d_call), padded = (body + 3) & ~3u;
+    if (!gather || padded + 12 > HWD3D9_BATCH_BYTES / 2) {
+        call_async(b);
+        return;
+    }
+    const uint64_t t = g_prof > 0 ? prof_now() : 0;
+    if (g_d11b_n) d11_batch_flush();
+    if (g_d9b_n && g_d9b_n + 12 + padded > HWD3D9_BATCH_BYTES) d9_batch_flush();
+    if (!g_d9b_n) g_d9b_n = sizeof(struct hwd3d_call);
+    const struct hwd3d_call *c = (const struct hwd3d_call *)b->p;
+    const uint32_t rec[3] = {c->object, m, padded};
+    memcpy(g_d9b + g_d9b_n, rec, sizeof rec);
+    memcpy(g_d9b + g_d9b_n + sizeof rec, b->p + sizeof(struct hwd3d_call), body);
+    memset(g_d9b + g_d9b_n + sizeof rec + body, 0, padded - body);
+    g_d9b_n += (uint32_t)sizeof rec + padded;
+    if (end) {
+        g_d9b_draws++;
+        if (g_d9b_draws >= HWD3D9_BATCH_MAX_DRAWS || g_d9b_n >= HWD3D9_BATCH_FLUSH_BYTES) d9_batch_flush();
+    }
+    if (g_prof > 0) {
+        g_prof_async_ns += prof_now() - t;
+        g_prof_async_n++;
+        g_prof_async_bytes += b->n;
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+}
 
 static HRESULT wait_status(struct wbuf *b)
 {
@@ -132,6 +248,7 @@ static HRESULT wait_status(struct wbuf *b)
 static void release_handle(uint32_t h)
 {
     if (!h) return;
+    InterlockedIncrement(&g_d9_gen);
     send(req(h, HWD3D9_RELEASE));
 }
 
@@ -144,7 +261,7 @@ static void load_formats(Adapter *a)
                                     70, 71, 73, 75, 77, 79, 80, 81, 82, 83, 110, 111, 112, 113, 114, 115, 116, 117,
                                     MAKEFOURCC('D', 'X', 'T', '1'), MAKEFOURCC('D', 'X', 'T', '2'), MAKEFOURCC('D', 'X', 'T', '3'),
                                     MAKEFOURCC('D', 'X', 'T', '4'), MAKEFOURCC('D', 'X', 'T', '5'), MAKEFOURCC('I', 'N', 'T', 'Z'),
-                                    MAKEFOURCC('D', 'F', '2', '4'), MAKEFOURCC('D', 'F', '1', '6'), MAKEFOURCC('N', 'U', 'L', 'L')};
+                                    MAKEFOURCC('D', 'F', '2', '4'), MAKEFOURCC('D', 'F', '1', '6')};
     const uint32_t n = sizeof cand / sizeof *cand;
     struct wbuf *b = req(0, HWD3D9_FORMATS);
     put_arr(b, cand, n, 4);
@@ -156,21 +273,25 @@ static void load_formats(Adapter *a)
     if (FAILED(hr)) return;
     for (uint32_t i = 0; i < n; i++) {
         uint32_t x = bits[i], ops = 0;
-        if (x & HWD3D9_FMT_TEXTURE) ops |= FORMATOP_TEXTURE | FORMATOP_OFFSCREENPLAIN;
+        if (x & HWD3D9_FMT_TEXTURE) ops |= FORMATOP_TEXTURE;
+        if (x & HWD3D9_FMT_PLAIN) ops |= FORMATOP_OFFSCREENPLAIN;
         if (x & HWD3D9_FMT_CUBE) ops |= FORMATOP_CUBETEXTURE;
         if (x & HWD3D9_FMT_VOLUME) ops |= FORMATOP_VOLUMETEXTURE;
         if (x & HWD3D9_FMT_RT) ops |= FORMATOP_OFFSCREEN_RENDERTARGET | FORMATOP_SAME_FORMAT_RENDERTARGET;
-        if (x & HWD3D9_FMT_DS) ops |= FORMATOP_ZSTENCIL | FORMATOP_ZSTENCIL_WITH_ARBITRARY_COLOR_DEPTH;
+        if (x & HWD3D9_FMT_DS) ops |= FORMATOP_ZSTENCIL;
         if (x & HWD3D9_FMT_SRGBREAD) ops |= FORMATOP_SRGBREAD;
         if (x & HWD3D9_FMT_SRGBWRITE) ops |= FORMATOP_SRGBWRITE;
         if (x & HWD3D9_FMT_VTX_TEX) ops |= FORMATOP_VERTEXTEXTURE;
-        /* The screen can show these whatever the phone's mode list says (it has no display of its own). */
-        bool display = cand[i] == 22 || cand[i] == 23 || cand[i] == 35;   /* not X1R5G5B5 too: the runtime disables a driver that offers both 16-bit display modes */
-        if (cand[i] != 24 && ((x & HWD3D9_FMT_DISPLAY) || (display && (x & HWD3D9_FMT_RT)))) ops |= FORMATOP_DISPLAYMODE | FORMATOP_3DACCELERATION;
+        /* The virtual scanout accepts X8R8G8B8 and R5G6B5. Do not promote
+         * host CheckDeviceType results for alpha formats to display modes: the
+         * D3D9 DDI forbids FORMATOP_DISPLAYMODE on alpha formats. */
+        bool display = cand[i] == 22 || cand[i] == 23;
+        if (display && (x & HWD3D9_FMT_RT)) ops |= FORMATOP_DISPLAYMODE | FORMATOP_3DACCELERATION;
         if (x & HWD3D9_FMT_AUTOGEN) ops |= FORMATOP_AUTOGENMIPMAP;
         if (!(x & HWD3D9_FMT_BLEND) && (x & HWD3D9_FMT_RT)) ops |= FORMATOP_NOALPHABLEND;
         if (!(x & HWD3D9_FMT_FILTER) && (x & HWD3D9_FMT_TEXTURE)) ops |= FORMATOP_NOFILTER;
-        if (cand[i] == 21 && (bits[1] & (HWD3D9_FMT_DISPLAY | HWD3D9_FMT_RT))) ops |= FORMATOP_SAME_FORMAT_UP_TO_ALPHA_RENDERTARGET;
+        if (cand[i] == 21 && (x & HWD3D9_FMT_RT) && (bits[1] & HWD3D9_FMT_RT))
+            ops |= FORMATOP_SAME_FORMAT_UP_TO_ALPHA_RENDERTARGET;
         D9LOG("hwd3d_umd:   format %u phone 0x%x ops 0x%x\n", cand[i], x, ops);
         if (!ops) continue;
         FORMATOP f = {};
@@ -180,8 +301,8 @@ static void load_formats(Adapter *a)
             f.FlipMsTypes = 1u << D3DDDIMULTISAMPLE_NONE;   /* the multisample types each can flip and blt with */
             f.BltMsTypes = 1u << D3DDDIMULTISAMPLE_NONE;
         }
-        if (cand[i] == 21 || cand[i] == 22 || cand[i] == 35) f.PrivateFormatBitCount = 32;
-        else if (cand[i] == 23 || cand[i] == 25 || cand[i] == 80) f.PrivateFormatBitCount = 16;
+        /* These are standard D3DDDIFORMAT values, not private pixel formats. Keep
+         * PrivateFormatBitCount zero; Windows uses it only for driver-private formats. */
         a->formats.push_back(f);
     }
 }
@@ -218,23 +339,39 @@ static HRESULT APIENTRY GetCaps(HANDLE ha, const D3DDDIARG_GETCAPS *g)
     if (g->pData && g->DataSize) memset(g->pData, 0, g->DataSize);
     switch (g->Type) {
     case D3DDDICAPS_GETD3D9CAPS:
-    case D3DDDICAPS_GETD3D8CAPS:
+    case D3DDDICAPS_GETD3D8CAPS: {
         load_caps(a);
         if (!a->caps_ok) return E_FAIL;
-        memcpy(g->pData, &a->caps, g->DataSize < sizeof a->caps ? g->DataSize : sizeof a->caps);
+        /* The phone answers as the public API, which never sets the bits only a driver reports. Only those
+         * are added here: what the GPU can draw is the phone's answer. d3d9.dll refuses the HAL device
+         * without FOGINFVF. */
+        D3DCAPS9 c = a->caps;
+        c.DevCaps |= 0x1;               /* FLOATTLVERTEX */
+        c.PrimitiveMiscCaps |= 0x2000;  /* FOGINFVF */
         /* Direct3D 8 refuses windowed devices without D3DCAPS2_CANRENDERWINDOWED, a bit Direct3D 9 dropped. */
-        if (g->Type == D3DDDICAPS_GETD3D8CAPS && g->DataSize >= 16) static_cast<DWORD *>(g->pData)[3] |= 0x00080000;
+        if (g->Type == D3DDDICAPS_GETD3D8CAPS) c.Caps2 |= 0x00080000;
+        memcpy(g->pData, &c, g->DataSize < sizeof c ? g->DataSize : sizeof c);
         return S_OK;
+    }
     case D3DDDICAPS_GETFORMATCOUNT:
         load_caps(a);
         *static_cast<UINT *>(g->pData) = (UINT)a->formats.size();
-        D9LOG("hwd3d_umd: Direct3D 9 format count %u\n", (unsigned)a->formats.size());
+        D9LOG("hwd3d_umd: Direct3D 9 GETFORMATCOUNT adapter %p info %p data %p DataSize %u sizeof(FORMATOP) %lu -> %u\n",
+              (void *)a, g->pInfo, g->pData, g->DataSize, (unsigned long)sizeof(FORMATOP), (unsigned)a->formats.size());
         return S_OK;
     case D3DDDICAPS_GETFORMATDATA: {
         load_caps(a);
         size_t n = g->DataSize / sizeof(FORMATOP);
         if (n > a->formats.size()) n = a->formats.size();
         memcpy(g->pData, a->formats.data(), n * sizeof(FORMATOP));
+        const FORMATOP *out = static_cast<const FORMATOP *>(g->pData);
+        D9LOG("hwd3d_umd: Direct3D 9 GETFORMATDATA adapter %p info %p data %p DataSize %u sizeof(FORMATOP) %lu count %lu copied %lu entries/%lu bytes\n",
+              (void *)a, g->pInfo, g->pData, g->DataSize, (unsigned long)sizeof(FORMATOP), (unsigned long)a->formats.size(),
+              (unsigned long)n, (unsigned long)(n * sizeof(FORMATOP)));
+        for (size_t i = 0; i < n; i++)
+            D9LOG("hwd3d_umd:   FORMATOP[%lu] format %u operations 0x%08lx flipMs 0x%08lx bltMs 0x%08lx privateBits %lu\n",
+                  (unsigned long)i, (unsigned)out[i].Format, (unsigned long)out[i].Operations,
+                  (unsigned long)out[i].FlipMsTypes, (unsigned long)out[i].BltMsTypes, (unsigned long)out[i].PrivateFormatBitCount);
         return S_OK;
     }
     case D3DDDICAPS_GETMULTISAMPLEQUALITYLEVELS: {
@@ -313,9 +450,130 @@ static HRESULT APIENTRY GetCaps(HANDLE ha, const D3DDDIARG_GETCAPS *g)
 
 /* ---- resources ---- */
 
+#ifdef HWTRITON_UMD
+/* A fullscreen swap chain's surfaces (Flags.Primary) get kernel allocations, so Windows can set the mode with them
+ * and flip them (SetDisplayMode, Present): to Triton's kernel each is a shared texture the phone holds, like
+ * D3D11's primaries (triton/umd_triton.inc, hwt_fill). The pixels stay in the phone's Direct3D 9 surface; at a flip
+ * the phone copies them into its screen buffers on the GPU (HWD3D9_PRESENT). The blob ids are this driver's own:
+ * bit 40 set, the process and a counter below, never one of the phone's share ids. */
+static uint32_t dxgi_of_d9(D3DDDIFORMAT f)
+{
+    switch ((uint32_t)f) {
+    case 22: return 88;   /* X8R8G8B8 -> B8G8R8X8_UNORM */
+    case 32: case 33: return 28;   /* A8B8G8R8 / X8B8G8R8 -> R8G8B8A8_UNORM */
+    default: return 87;   /* A8R8G8B8 -> B8G8R8A8_UNORM */
+    }
+}
+
+/* A shared resource (Flags.SharedResource: on Windows 11 the fullscreen swap chain's buffer, which DWM opens and
+ * composes): the phone makes a shared buffer for it in the same table as D3D11's (HWD3D9_SHARE), and the kernel
+ * allocation carries that real id, so DWM's driver opens it as any shared surface. Subresource 0 only. */
+static bool d9_allocate_shared(Dev *d, Res *o, const D3DDDIARG_CREATERESOURCE *a, HANDLE rt_res)
+{
+    struct wbuf *b = req(d->h, HWD3D9_SHARE);
+    put32(b, o->h);
+    put32(b, 0);
+    struct rd r;
+    HRESULT hr = (HRESULT)call_wait(b, &r);
+    uint32_t id = take32(&r);
+    call_end(&r);
+    if (FAILED(hr) || !id) {
+        ulog("hwd3d_umd: Direct3D 9: no shared buffer on the phone for %ux%u format %u (0x%08lx)\n", a->pSurfList[0].Width,
+             a->pSurfList[0].Height, (unsigned)a->Format, (unsigned long)hr);
+        return false;
+    }
+    struct hww_alloc al = {};
+    al.magic = HWW_ALLOC_MAGIC;
+    al.kind = a->Flags.Primary ? HWW_ALLOC_PRIMARY : HWW_ALLOC_UMD;
+    al.width = a->pSurfList[0].Width;
+    al.height = a->pSurfList[0].Height;
+    al.format = a->Flags.Primary ? (uint32_t)a->Format : dxgi_of_d9(a->Format);
+    al.source = a->VidPnSourceId;
+    al.id = id;
+    struct hwt_private both;
+    hwt_fill(&both, &al, dxgi_of_d9(a->Format));
+    D3DDDI_ALLOCATIONINFO ai = {};
+    ai.pPrivateDriverData = &both;
+    ai.PrivateDriverDataSize = sizeof both;
+    if (a->Flags.Primary) {
+        ai.Flags.Primary = 1;
+        ai.VidPnSourceId = a->VidPnSourceId;
+    }
+    D3DDDICB_ALLOCATE cb = {};
+    cb.hResource = rt_res;
+    cb.NumAllocations = 1;
+    cb.pAllocationInfo = &ai;
+    hr = d->cb.pfnAllocateCb ? d->cb.pfnAllocateCb(d->rt, &cb) : E_FAIL;
+    if (FAILED(hr)) {
+        ulog("hwd3d_umd: Direct3D 9: the kernel refused the shared surface's allocation (0x%08lx)\n", (unsigned long)hr);
+        return false;
+    }
+    o->rtres = rt_res;
+    o->kalloc.push_back(ai.hAllocation);
+    o->share = id;
+    if (!hwt_resident_cb(&d->cb, d->rt, &d->pq, &d->pq_fence_va, ai.hAllocation)) {
+        D3DDDICB_DEALLOCATE da = {};
+        da.hResource = rt_res;
+        if (d->cb.pfnDeallocateCb) d->cb.pfnDeallocateCb(d->rt, &da);
+        o->kalloc.clear();
+        o->share = 0;
+        return false;
+    }
+    ulog("hwd3d_umd: Direct3D 9 shared surface %u, %ux%u format %u flags 0x%x\n", id, al.width, al.height, (unsigned)a->Format, a->Flags.Value);
+    return true;
+}
+
+static bool d9_allocate_primary(Dev *d, Res *o, const D3DDDIARG_CREATERESOURCE *a, HANDLE rt_res)
+{
+    static LONG counter;
+    std::vector<hwt_private> priv(a->SurfCount);
+    std::vector<D3DDDI_ALLOCATIONINFO> ai(a->SurfCount);
+    for (UINT i = 0; i < a->SurfCount; i++) {
+        struct hww_alloc al = {};
+        al.magic = HWW_ALLOC_MAGIC;
+        al.kind = HWW_ALLOC_PRIMARY;
+        al.width = a->pSurfList[i].Width;
+        al.height = a->pSurfList[i].Height;
+        al.format = (uint32_t)a->Format;   /* Windows matches a primary against the mode in its own format codes */
+        al.source = a->VidPnSourceId;
+        al.id = 1ull << 40 | (uint64_t)(GetCurrentProcessId() & 0xffff) << 20 | ((ULONG)InterlockedIncrement(&counter) & 0xfffff);
+        hwt_fill(&priv[i], &al, dxgi_of_d9(a->Format));
+        ai[i].pPrivateDriverData = &priv[i];
+        ai[i].PrivateDriverDataSize = sizeof priv[i];
+        ai[i].Flags.Primary = 1;
+        ai[i].VidPnSourceId = a->VidPnSourceId;
+    }
+    D3DDDICB_ALLOCATE cb = {};
+    cb.hResource = rt_res;
+    cb.NumAllocations = a->SurfCount;
+    cb.pAllocationInfo = ai.data();
+    HRESULT hr = d->cb.pfnAllocateCb ? d->cb.pfnAllocateCb(d->rt, &cb) : E_FAIL;
+    if (FAILED(hr)) {
+        ulog("hwd3d_umd: Direct3D 9: the kernel refused the primary's allocations (0x%08lx)\n", (unsigned long)hr);
+        return false;
+    }
+    o->rtres = rt_res;
+    for (UINT i = 0; i < a->SurfCount; i++) {
+        o->kalloc.push_back(ai[i].hAllocation);
+        if (!hwt_resident_cb(&d->cb, d->rt, &d->pq, &d->pq_fence_va, ai[i].hAllocation)) {
+            D3DDDICB_DEALLOCATE da = {};
+            da.hResource = rt_res;
+            if (d->cb.pfnDeallocateCb) d->cb.pfnDeallocateCb(d->rt, &da);
+            o->kalloc.clear();
+            return false;
+        }
+    }
+    ulog("hwd3d_umd: Direct3D 9 primary %ux%u format %u, %u allocation(s), screen %u\n", a->pSurfList[0].Width,
+         a->pSurfList[0].Height, (unsigned)a->Format, a->SurfCount, a->VidPnSourceId);
+    return true;
+}
+#endif
+
 static HRESULT APIENTRY CreateResource(HANDLE hd, D3DDDIARG_CREATERESOURCE *a)
 {
     Dev *d = DV(hd);
+    HANDLE rt_res = a->hResource;   /* in: the runtime's handle; out: ours */
+    (void)rt_res;
     Res *o = new Res();
     o->format = a->Format;
     o->levels = a->MipLevels ? a->MipLevels : 1;
@@ -405,6 +663,19 @@ static HRESULT APIENTRY CreateResource(HANDLE hd, D3DDDIARG_CREATERESOURCE *a)
     } else {
         D9LOG("hwd3d_umd: Direct3D 9 system-memory resource format %u %ux%u subs %u\n", q.format, q.width, q.height, a->SurfCount);
     }
+#ifdef HWTRITON_UMD
+    if (a->Flags.SharedResource && !o->sysmem && !o->buffer) {
+        if (!d9_allocate_shared(d, o, a, rt_res)) {
+            release_handle(o->h);
+            delete o;
+            return E_OUTOFMEMORY;
+        }
+    } else if (a->Flags.Primary && !o->sysmem && !d9_allocate_primary(d, o, a, rt_res)) {
+        release_handle(o->h);
+        delete o;
+        return E_OUTOFMEMORY;
+    }
+#endif
     a->hResource = o;
     return S_OK;
 }
@@ -417,10 +688,33 @@ static HRESULT APIENTRY DestroyResource(HANDLE hd, HANDLE hr)
         for (Res *&v : d->sys_vb) if (v == o) v = nullptr;
         if (d->sys_ib == o) d->sys_ib = nullptr;
     }
+#ifdef HWTRITON_UMD
+    Dev *dd = DV(hd);
+    if (!o->kalloc.empty() && dd && dd->cb.pfnDeallocateCb) {
+        D3DDDICB_DEALLOCATE da = {};
+        da.hResource = o->rtres;
+        dd->cb.pfnDeallocateCb(dd->rt, &da);
+    }
+#endif
     release_handle(o->h);
     delete o;
     return S_OK;
 }
+
+#ifdef HWTRITON_UMD
+/* A fullscreen swap chain: Windows shows its primary on the screen (the kernel's SetVidPnSourceAddress). */
+static HRESULT APIENTRY SetDisplayMode(HANDLE hd, const D3DDDIARG_SETDISPLAYMODE *a)
+{
+    Dev *d = DV(hd);
+    Res *o = RS(a->hResource);
+    if (!o || o->kalloc.empty() || !d->cb.pfnSetDisplayModeCb) return E_INVALIDARG;
+    D3DDDICB_SETDISPLAYMODE m = {};
+    m.hPrimaryAllocation = o->kalloc[a->SubResourceIndex < o->kalloc.size() ? a->SubResourceIndex : 0];
+    HRESULT hr = d->cb.pfnSetDisplayModeCb(d->rt, &m);
+    ulog("hwd3d_umd: Direct3D 9 SetDisplayMode 0x%08lx\n", (unsigned long)hr);
+    return hr;
+}
+#endif
 
 /* Fills a subresource's CPU copy from the phone. */
 static void fetch(Dev *d, Res *o, UINT sub)
@@ -591,6 +885,10 @@ static void gpu_wrote(Res *o)
 
 static HRESULT APIENTRY SetRenderState(HANDLE hd, const D3DDDIARG_RENDERSTATE *a)
 {
+    const uint32_t state = (uint32_t)a->State;
+    if (state < 256 && state != D3DRS_POINTSIZE && state != D3DRS_ADAPTIVETESS_X && state != D3DRS_ADAPTIVETESS_Y &&
+        d9_same(DV(hd)->shadow.rs[state], a->Value))
+        return S_OK;
     struct wbuf *b = req(DV(hd)->h, HWD3D9_RS);
     put32(b, (uint32_t)a->State);
     put32(b, a->Value);
@@ -606,7 +904,14 @@ static HRESULT APIENTRY SetTextureStageState(HANDLE hd, const D3DDDIARG_TEXTURES
                                      D3DSAMP_MAXANISOTROPY, 0, 0, 0, D3DSAMP_ADDRESSW, 0, 0, 0, D3DSAMP_SRGBTEXTURE, D3DSAMP_ELEMENTINDEX,
                                      D3DSAMP_DMAPOFFSET, 0, 0, 0};
     uint32_t st = (uint32_t)a->State;
+    D9Shadow &sh = DV(hd)->shadow;
     struct wbuf *b;
+    if (st < 35 && samp[st]) {
+        const int si = d9_sampler(a->Stage);
+        if (si >= 0 && samp[st] < 16 && d9_same(sh.ss[si][samp[st]], a->Value)) return S_OK;
+    } else if (st != D3DDDITSS_TEXTUREMAP && a->Stage < 8 && st < 64 && d9_same(sh.tss[a->Stage][st], a->Value)) {
+        return S_OK;
+    }
     if (st < 35 && samp[st]) {
         b = req(DV(hd)->h, HWD3D9_SS);
         put32(b, a->Stage);
@@ -624,6 +929,8 @@ static HRESULT APIENTRY SetTextureStageState(HANDLE hd, const D3DDDIARG_TEXTURES
 
 static HRESULT APIENTRY SetTexture(HANDLE hd, UINT stage, HANDLE t)
 {
+    const int si = d9_sampler(stage);
+    if (si >= 0 && d9_same_object(DV(hd)->shadow.tex[si], t ? RS(t)->h : 0)) return S_OK;
     struct wbuf *b = req(DV(hd)->h, HWD3D9_TEXTURE);
     put32(b, stage);
     put32(b, t ? RS(t)->h : 0);
@@ -631,8 +938,47 @@ static HRESULT APIENTRY SetTexture(HANDLE hd, UINT stage, HANDLE t)
     return S_OK;
 }
 
+/* Constants: trims unchanged leading and trailing registers against the shadow; returns true when nothing changed. */
+static bool consts_trim(Dev *d, uint32_t m, UINT *firstp, UINT *countp, const void **vp)
+{
+    D9Shadow &sh = d->shadow;
+    void *values;
+    bool *ok;
+    uint32_t regs, bytes;
+    switch (m) {
+    case HWD3D9_VS_F: values = sh.vsf, ok = sh.vsf_ok, regs = 256, bytes = 16; break;
+    case HWD3D9_PS_F: values = sh.psf, ok = sh.psf_ok, regs = 224, bytes = 16; break;
+    case HWD3D9_VS_I: values = sh.vsi, ok = sh.vsi_ok, regs = 16, bytes = 16; break;
+    case HWD3D9_PS_I: values = sh.psi, ok = sh.psi_ok, regs = 16, bytes = 16; break;
+    case HWD3D9_VS_B: values = sh.vsb, ok = sh.vsb_ok, regs = 16, bytes = 4; break;
+    default:          values = sh.psb, ok = sh.psb_ok, regs = 16, bytes = 4; break;
+    }
+    UINT first = *firstp, count = *countp;
+    const uint8_t *src = static_cast<const uint8_t *>(*vp);
+    if (!src || !count || first >= regs) return false;
+    const bool inside = count <= regs - first;
+    const uint32_t n = inside ? count : regs - first;
+    uint8_t *at = static_cast<uint8_t *>(values) + (size_t)first * bytes;
+    if (inside && d9_filtering()) {
+        uint32_t lo = 0, hi = n;
+        while (lo < hi && ok[first + lo] && !memcmp(at + (size_t)lo * bytes, src + (size_t)lo * bytes, bytes)) lo++;
+        if (lo == hi) return true;
+        while (hi > lo && ok[first + hi - 1] && !memcmp(at + (size_t)(hi - 1) * bytes, src + (size_t)(hi - 1) * bytes, bytes)) hi--;
+        memcpy(at + (size_t)lo * bytes, src + (size_t)lo * bytes, (size_t)(hi - lo) * bytes);
+        for (uint32_t i = lo; i < hi; i++) ok[first + i] = true;
+        *firstp = first + lo;
+        *countp = hi - lo;
+        *vp = src + (size_t)lo * bytes;
+        return false;
+    }
+    memcpy(at, src, (size_t)n * bytes);
+    for (uint32_t i = 0; i < n; i++) ok[first + i] = true;
+    return false;
+}
+
 static HRESULT consts(Dev *d, uint32_t m, UINT first, UINT count, const void *v, uint32_t per)
 {
+    if (consts_trim(d, m, &first, &count, &v)) return S_OK;
     struct wbuf *b = req(d->h, m);
     put32(b, first);
     put32(b, count);
@@ -681,7 +1027,7 @@ static void ensure_sysmem_buf(Dev *d, Res *o, uint32_t kind, uint32_t fmt)
         q.height = 1;
         q.depth = 1;
         q.levels = 1;
-        q.lockable = 1;
+        q.lockable = HWD3D9_LOCKABLE_SHADOW;   /* rewritten before every draw: the phone renames it (hw_d3d.h) */
         struct wbuf *b = req(d->h, HWD3D9_CREATE_RES);
         put(b, &q, sizeof q);
         struct rd r;
@@ -706,12 +1052,13 @@ static void ensure_sysmem_buf(Dev *d, Res *o, uint32_t kind, uint32_t fmt)
         put32(w, s.w);
         put_arr(w, src, s.w, 1);
         send(w);
+        if (s.w <= (16u << 20)) o->sent_copy.assign(src, src + s.w);
         o->uploaded = true;
         o->dirty = false;
     }
 }
 
-/* Sends bytes [off, off + size) of a system-memory buffer to its copy on the phone. */
+/* Sends bytes [off, off + size) of a system-memory buffer to its copy on the phone (skips unchanged ranges). */
 static void send_sysmem_range(Dev *d, Res *o, uint32_t off, uint32_t size)
 {
     if (!o || !o->h || o->subs.empty()) return;
@@ -720,6 +1067,10 @@ static void send_sysmem_range(Dev *d, Res *o, uint32_t off, uint32_t size)
     if (!src || off >= s.w) return;
     if (size > s.w - off) size = s.w - off;
     if (!size) return;
+    if (o->sent_copy.size() == s.w) {
+        if (!memcmp(o->sent_copy.data() + off, src + off, size)) return;
+        memcpy(o->sent_copy.data() + off, src + off, size);
+    }
     struct wbuf *w = req(d->h, HWD3D9_WRITE);
     put32(w, o->h);
     put32(w, 0);
@@ -756,6 +1107,12 @@ static HRESULT APIENTRY SetStreamSource(HANDLE hd, const D3DDDIARG_SETSTREAMSOUR
         d->sys_vb_off[a->Stream] = a->Offset;
         d->sys_vb_stride[a->Stream] = a->Stride;
     }
+    if (a->Stream < 16) {
+        auto &e = d->shadow.stream[a->Stream];
+        const uint32_t h = vbr ? vbr->h : 0;
+        if (d9_filtering() && e.gen == g_d9_gen && e.h == h && e.off == a->Offset && e.stride == a->Stride) return S_OK;
+        e.gen = g_d9_gen, e.h = h, e.off = a->Offset, e.stride = a->Stride;
+    }
     struct wbuf *b = req(d->h, HWD3D9_STREAM);
     put32(b, a->Stream);
     put32(b, vbr ? vbr->h : 0);
@@ -787,6 +1144,7 @@ static HRESULT APIENTRY SetIndices(HANDLE hd, const D3DDDIARG_SETINDICES *a)
         d->sys_ib = ibr;
         d->sys_ib_size = fmt == D3DFMT_INDEX32 ? 4 : 2;
     }
+    if (d9_same_object(d->shadow.ib, ibr ? ibr->h : 0)) return S_OK;
     struct wbuf *b = req(d->h, HWD3D9_INDICES);
     put32(b, ibr ? ibr->h : 0);
     send(b);
@@ -803,6 +1161,7 @@ static HRESULT APIENTRY SetIndicesUm(HANDLE hd, UINT size, const VOID *p)
 
 static HRESULT APIENTRY SetStreamSourceFreq(HANDLE hd, const D3DDDIARG_SETSTREAMSOURCEFREQ *a)
 {
+    if (a->Stream < 16 && d9_same(DV(hd)->shadow.freq[a->Stream], a->Divider)) return S_OK;
     struct wbuf *b = req(DV(hd)->h, HWD3D9_FREQ);
     put32(b, a->Stream);
     put32(b, a->Divider);
@@ -837,6 +1196,7 @@ static HRESULT draw_up(Dev *d, D3DPRIMITIVETYPE t, uint32_t first_byte, uint32_t
     put32(b, d->um_stride);
     put_arr(b, d->um_vb + first_byte, (size_t)n * d->um_stride, 1);
     send(b);
+    d->shadow.stream[0].gen = 0;   /* the draw unbinds stream 0 */
     rt_drawn(d);
     return S_OK;
 }
@@ -919,6 +1279,8 @@ static HRESULT APIENTRY DrawIndexedPrimitive2(HANDLE hd, const D3DDDIARG_DRAWIND
     put32(b, d->um_stride);
     put_arr(b, vb, (size_t)(a->MinIndex + a->NumVertices) * d->um_stride, 1);
     send(b);
+    d->shadow.stream[0].gen = 0;   /* the draw unbinds stream 0 and the indices */
+    d->shadow.ib.gen = 0;
     rt_drawn(d);
     return S_OK;
 }
@@ -954,21 +1316,29 @@ static HRESULT APIENTRY SetViewport(HANDLE hd, const D3DDDIARG_VIEWPORTINFO *a)
 static D3DVIEWPORT9 g_vp;
 static HRESULT APIENTRY SetViewportKeep(HANDLE hd, const D3DDDIARG_VIEWPORTINFO *a)
 {
+    Dev *d = DV(hd);
     g_vp.X = a->X;
     g_vp.Y = a->Y;
     g_vp.Width = a->Width;
     g_vp.Height = a->Height;
     if (g_vp.MaxZ == 0.0f && g_vp.MinZ == 0.0f) g_vp.MaxZ = 1.0f;
-    struct wbuf *b = req(DV(hd)->h, HWD3D9_VIEWPORT);
+    if (d9_filtering() && d->shadow.vp_ok && !memcmp(&d->shadow.vp, &g_vp, sizeof g_vp)) return S_OK;
+    d->shadow.vp_ok = true;
+    d->shadow.vp = g_vp;
+    struct wbuf *b = req(d->h, HWD3D9_VIEWPORT);
     put(b, &g_vp, sizeof g_vp);
     send(b);
     return S_OK;
 }
 static HRESULT APIENTRY SetZRange(HANDLE hd, const D3DDDIARG_ZRANGE *a)
 {
+    Dev *d = DV(hd);
     g_vp.MinZ = a->MinZ;
     g_vp.MaxZ = a->MaxZ;
-    struct wbuf *b = req(DV(hd)->h, HWD3D9_VIEWPORT);
+    if (d9_filtering() && d->shadow.vp_ok && !memcmp(&d->shadow.vp, &g_vp, sizeof g_vp)) return S_OK;
+    d->shadow.vp_ok = true;
+    d->shadow.vp = g_vp;
+    struct wbuf *b = req(d->h, HWD3D9_VIEWPORT);
     put(b, &g_vp, sizeof g_vp);
     send(b);
     return S_OK;
@@ -1019,7 +1389,11 @@ static HRESULT APIENTRY SetClipPlane(HANDLE hd, const D3DDDIARG_SETCLIPPLANE *a)
 
 static HRESULT APIENTRY SetScissorRect(HANDLE hd, const RECT *rc)
 {
-    struct wbuf *b = req(DV(hd)->h, HWD3D9_SCISSOR);
+    Dev *d = DV(hd);
+    if (d9_filtering() && d->shadow.sc_ok && !memcmp(&d->shadow.sc, rc, sizeof *rc)) return S_OK;
+    d->shadow.sc_ok = true;
+    d->shadow.sc = *rc;
+    struct wbuf *b = req(d->h, HWD3D9_SCISSOR);
     put(b, rc, sizeof *rc);
     send(b);
     return S_OK;
@@ -1030,10 +1404,20 @@ static HRESULT APIENTRY SetRenderTarget(HANDLE hd, const D3DDDIARG_SETRENDERTARG
     D9LOG("hwd3d_umd: d9 SetRenderTarget\n");
     Dev *d = DV(hd);
     Res *o = RS(a->hRenderTarget);
-    if (a->RenderTargetIndex < 4) d->rts[a->RenderTargetIndex] = o;
+    const uint32_t nh = o ? o->h : 0;
+    if (a->RenderTargetIndex < 4) {
+        d->rts[a->RenderTargetIndex] = o;
+        auto &e = d->shadow.rt[a->RenderTargetIndex];
+        /* Never filter RT0: D3D9 implicitly resets the viewport to RT0's dimensions even on a redundant bind. */
+        if (a->RenderTargetIndex > 0 && d9_filtering() && e.gen == g_d9_gen && e.h == nh && e.sub == a->SubResourceIndex) return S_OK;
+        e.gen = g_d9_gen;
+        e.h = nh;
+        e.sub = a->SubResourceIndex;
+    }
+    if (a->RenderTargetIndex == 0) d->shadow.vp_ok = false;   /* SetRenderTarget(0) resets the viewport in D3D9 */
     struct wbuf *b = req(d->h, HWD3D9_RT);
     put32(b, a->RenderTargetIndex);
-    put32(b, o ? o->h : 0);
+    put32(b, nh);
     put32(b, a->SubResourceIndex);
     send(b);
     return S_OK;
@@ -1041,8 +1425,11 @@ static HRESULT APIENTRY SetRenderTarget(HANDLE hd, const D3DDDIARG_SETRENDERTARG
 
 static HRESULT APIENTRY SetDepthStencil(HANDLE hd, const D3DDDIARG_SETDEPTHSTENCIL *a)
 {
-    struct wbuf *b = req(DV(hd)->h, HWD3D9_DS);
-    put32(b, a->hZBuffer ? RS(a->hZBuffer)->h : 0);
+    Dev *d = DV(hd);
+    const uint32_t nh = a->hZBuffer ? RS(a->hZBuffer)->h : 0;
+    if (d9_same_object(d->shadow.ds, nh)) return S_OK;
+    struct wbuf *b = req(d->h, HWD3D9_DS);
+    put32(b, nh);
     send(b);
     return S_OK;
 }
@@ -1087,6 +1474,9 @@ static HRESULT APIENTRY CreateVertexShaderDecl(HANDLE hd, D3DDDIARG_CREATEVERTEX
 
 static HRESULT set_handle(HANDLE hd, uint32_t m, HANDLE h)
 {
+    D9Shadow &sh = DV(hd)->shadow;
+    auto &e = m == HWD3D9_SET_VS ? sh.vs : m == HWD3D9_SET_PS ? sh.ps : sh.decl;
+    if (d9_same_object(e, (uint32_t)(uintptr_t)h)) return S_OK;
     struct wbuf *b = req(DV(hd)->h, m);
     put32(b, (uint32_t)(uintptr_t)h);
     send(b);
@@ -1137,20 +1527,32 @@ static HRESULT APIENTRY Blt(HANDLE hd, const D3DDDIARG_BLT *a)
         /* To system memory (GetRenderTargetData, GetFrontBufferData): a read the program asked for. */
         Sub &ts = t->subs[a->DstSubResourceIndex];
         if (!ts.sys) return S_OK;
+        if (!g_stage && !g_stage_tried) {
+            AcquireSRWLockExclusive(&g_lock);
+            ensure_staging();
+            ReleaseSRWLockExclusive(&g_lock);
+        }
         struct wbuf *rb = req(d->h, HWD3D9_READ);
         put32(rb, s->h);
-        put32(rb, a->SrcSubResourceIndex);
+        put32(rb, g_readback ? (a->SrcSubResourceIndex | HWD3D_MAP_STAGED_OK) : a->SrcSubResourceIndex);
         struct rd r;
         HRESULT hr = (HRESULT)call_wait(rb, &r);
-        uint32_t pitch = take32(&r), rows = take32(&r), n = take32(&r);
-        if (SUCCEEDED(hr) && pitch && n) {
-            const uint8_t *src = r.p;   /* the answer's bytes, read in place */
+        uint32_t pitch = take32(&r), rows = take32(&r), raw_n = take32(&r);
+        bool staged = (raw_n & 0x80000000u) != 0;
+        uint32_t n = raw_n & ~0x80000000u;
+        const uint8_t *src = (staged && g_readback && n <= HWD3D_READBACK_SIZE) ? g_readback
+                             : ((size_t)(r.end - r.p) >= n ? r.p : nullptr);
+        if (SUCCEEDED(hr) && pitch && n && src) {
             uint32_t dp = ts.sys_pitch ? ts.sys_pitch : ts.pitch;
             uint32_t x0 = row_bytes(s->format, a->SrcRect.left), w = row_bytes(s->format, a->SrcRect.right) - x0;
             uint32_t y0 = rows_of(s->format, a->SrcRect.top), h = rows_of(s->format, a->SrcRect.bottom) - y0;
             uint32_t dx = row_bytes(t->format, a->DstRect.left), dy = rows_of(t->format, a->DstRect.top);
-            for (uint32_t y = 0; y < h && y0 + y < rows && (size_t)(y0 + y) * pitch + x0 + w <= n; y++)
-                memcpy(const_cast<uint8_t *>(ts.sys) + (size_t)(dy + y) * dp + dx, src + (size_t)(y0 + y) * pitch + x0, w);
+            if (x0 == 0 && dx == 0 && w == pitch && pitch == dp && y0 + h <= rows && (size_t)(y0 + h) * pitch <= n) {
+                memcpy(const_cast<uint8_t *>(ts.sys) + (size_t)dy * dp, src + (size_t)y0 * pitch, (size_t)h * pitch);
+            } else {
+                for (uint32_t y = 0; y < h && y0 + y < rows && (size_t)(y0 + y) * pitch + x0 + w <= n; y++)
+                    memcpy(const_cast<uint8_t *>(ts.sys) + (size_t)(dy + y) * dp + dx, src + (size_t)(y0 + y) * pitch + x0, w);
+            }
         }
         call_end(&r);
         return hr;
@@ -1315,6 +1717,7 @@ static HRESULT APIENTRY GetQueryData(HANDLE hd, const D3DDDIARG_GETQUERYDATA *a)
             if (a->pData && n) memcpy(a->pData, (const void *)slot->data, n < 4 ? n : 4);
             return S_OK;
         }
+        wire_flush();   /* the query's end, or what leads to it, may still be gathered */
         return D3DERR_WASSTILLDRAWING;
     }
     struct wbuf *b = req(DV(hd)->h, HWD3D9_QUERY_DATA);
@@ -1333,6 +1736,36 @@ static HRESULT APIENTRY GetQueryData(HANDLE hd, const D3DDDIARG_GETQUERYDATA *a)
 
 /* ---- present ---- */
 
+static void d9_direct_frame(Dev *d, Res *s, const D3DDDIARG_PRESENT *a, UINT w, UINT h, uint32_t vsync_bit)
+{
+    HWND win = d->present_win;
+    if (!win || d->present_w != w || d->present_h != h || !IsWindow(win) || !IsWindowVisible(win)) {
+        FindWin f = {GetCurrentProcessId(), w, h, nullptr, nullptr};
+        EnumWindows(find_win, reinterpret_cast<LPARAM>(&f));
+        win = f.best ? f.best : f.fallback;
+        if (win) {
+            d->present_win = win;
+            d->present_w = w;
+            d->present_h = h;
+        }
+    }
+    const bool show = g_chan && win && hwgpu_window_fills_screen(win) && hwgpu_primary_window_ok(win);
+    if (!show && !d->scanning_out) return;
+    struct wbuf *sb = req(d->h, HWD3D9_PRESENT);
+    if (show) {
+        hwgpu_update_cursor_ex(hwgpu_chan_ctl(g_chan), win, send_cursor_shape, 2);
+        put32(sb, s->h);
+        put32(sb, a->SrcSubResourceIndex | vsync_bit);
+        if (!d->scanning_out) ulog("hwd3d_umd: Direct3D 9 DirectFlip scanout on (%ux%u)\n", w, h);
+    } else {
+        if (g_chan) hwgpu_stop_fullscreen_watch(hwgpu_chan_ctl(g_chan));
+        put32(sb, 0);
+        put32(sb, 0);
+    }
+    d->scanning_out = show;
+    send(sb);
+}
+
 /* The frame stays on the phone's GPU whenever the window is visible (fullscreen or windowed overlay).
  * Falls back to staged readback + GDI when another window covers the middle of the client rect. */
 static HRESULT APIENTRY Present(HANDLE hd, const D3DDDIARG_PRESENT *a)
@@ -1343,6 +1776,67 @@ static HRESULT APIENTRY Present(HANDLE hd, const D3DDDIARG_PRESENT *a)
     Res *s = RS(a->hSrcResource);
     if (!s || !s->h || s->subs.empty()) return S_OK;
     const Sub &ss = s->subs[a->SrcSubResourceIndex < s->subs.size() ? a->SrcSubResourceIndex : 0];
+    const bool dwm_vsync = InterlockedExchange(&g_dwm_vsync_want, 0) != 0;
+    const bool app_vsync = (a->FlipInterval >= 1) || dwm_vsync;
+    const uint32_t vsync_bit = app_vsync ? 0x40000000u : 0u;
+#ifdef HWTRITON_UMD
+    /* A fullscreen flip: the phone copies the frame into its screen buffers on the GPU and shows it on the
+     * games layer (HWD3D9_PRESENT; no read-back), and Windows flips its primary, which paces the program at the
+     * screen's rate when it asked for vsync. */
+    {
+        static LONG told;
+        if (InterlockedIncrement(&told) <= 6)
+            ulog("hwd3d_umd: Direct3D 9 Present flags 0x%x src %p (share %u, kernel %u) dst %p interval %u\n", a->Flags.Value,
+                 (void *)s, s->share, s->kalloc.empty() ? 0u : (unsigned)s->kalloc[0], a->hDstResource, (unsigned)a->FlipInterval);
+    }
+    /* A shared surface (DWM composes it): its frame into the phone's shared buffer on the GPU, done, then Windows'
+     * present, which DWM takes and which paces the program. No read-back. */
+    if (s->share && !s->kalloc.empty() && d->cb.pfnPresentCb) {
+        struct wbuf *cb = req(d->h, HWD3D9_SHARE_COPY);
+        put32(cb, s->h);
+        put32(cb, 0);
+        HRESULT ch = wait_status(cb);
+        Res *dr = RS(a->hDstResource);
+        D3DDDICB_PRESENT p = {};
+        p.hSrcAllocation = s->kalloc[0];
+        p.hDstAllocation = dr && !dr->kalloc.empty() ? dr->kalloc[0] : 0;
+        p.hContext = d->kctx;
+        wire_flush();
+        HRESULT hr = d->cb.pfnPresentCb(d->rt, &p);
+        static LONG failed;
+        if ((FAILED(ch) || FAILED(hr)) && InterlockedIncrement(&failed) <= 8)
+            ulog("hwd3d_umd: Direct3D 9 shared present: copy 0x%08lx, Windows 0x%08lx\n", (unsigned long)ch, (unsigned long)hr);
+        /* DirectFlip (gpu/DIRECT-FLIP.md): Windows may stop drawing a full-screen program, so the phone has to be handed
+         * the frame as well, on the games layer, while the program's window fills the screen and has the focus. */
+        if (direct_flip_on()) d9_direct_frame(d, s, a, ss.w, ss.h, vsync_bit);
+        return hr;
+    }
+    if (a->Flags.Flip && !s->kalloc.empty() && d->cb.pfnPresentCb) {
+        HWND fw = GetForegroundWindow();
+        if (g_chan && fw) hwgpu_update_fullscreen_cursor(hwgpu_chan_ctl(g_chan), fw, send_cursor_shape);
+        struct wbuf *sb = req(d->h, HWD3D9_PRESENT);
+        put32(sb, s->h);
+        put32(sb, a->SrcSubResourceIndex | vsync_bit);
+        if (app_vsync || !d->scanning_out || (++d->overlay_n & wait_every_mask()) == 0) {
+            if (SUCCEEDED(wait_status(sb)) && !d->scanning_out) {
+                d->scanning_out = true;
+                ulog("hwd3d_umd: Direct3D 9 fullscreen flip on the screen (%ux%u)\n", ss.w, ss.h);
+            }
+        } else {
+            send(sb);
+        }
+        Res *dr = RS(a->hDstResource);
+        D3DDDICB_PRESENT p = {};
+        p.hSrcAllocation = s->kalloc[a->SrcSubResourceIndex < s->kalloc.size() ? a->SrcSubResourceIndex : 0];
+        p.hDstAllocation = dr && !dr->kalloc.empty() ? dr->kalloc[a->DstSubResourceIndex < dr->kalloc.size() ? a->DstSubResourceIndex : 0] : 0;
+        p.hContext = d->kctx;
+        wire_flush();
+        HRESULT hr = d->cb.pfnPresentCb(d->rt, &p);
+        static LONG told;
+        if (FAILED(hr) && InterlockedIncrement(&told) <= 8) ulog("hwd3d_umd: Direct3D 9 flip to Windows 0x%08lx\n", (unsigned long)hr);
+        return S_OK;
+    }
+#endif
     HWND win = d->present_win;
     if (!win || d->present_w != ss.w || d->present_h != ss.h || !IsWindow(win) || !IsWindowVisible(win)) {
         FindWin f = {GetCurrentProcessId(), ss.w, ss.h, nullptr, nullptr};
@@ -1388,10 +1882,15 @@ static HRESULT APIENTRY Present(HANDLE hd, const D3DDDIARG_PRESENT *a)
                 put32(hb, 0);
                 send(hb);
             }
+            if (!g_stage && !g_stage_tried) {
+                AcquireSRWLockExclusive(&g_lock);
+                ensure_staging();
+                ReleaseSRWLockExclusive(&g_lock);
+            }
             if (g_chan) hwgpu_update_cursor_ex(hwgpu_chan_ctl(g_chan), win, send_cursor_shape, 1);
             struct wbuf *ob = req(d->h, HWD3D9_PRESENT);
             put32(ob, s->h);
-            put32(ob, a->SrcSubResourceIndex | 0x80000000u);
+            put32(ob, a->SrcSubResourceIndex | 0x80000000u | vsync_bit);
             put32(ob, (uint32_t)cr.left);
             put32(ob, (uint32_t)cr.top);
             put32(ob, ss.w);
@@ -1400,7 +1899,14 @@ static HRESULT APIENTRY Present(HANDLE hd, const D3DDDIARG_PRESENT *a)
             put32(ob, (uint32_t)vr.top);
             put32(ob, (uint32_t)vr.right);
             put32(ob, (uint32_t)vr.bottom);
-            if (!d->overlay_on || (++d->overlay_n & wait_every_mask()) == 0) {
+            if (fif_enabled() && !app_vsync && d->overlay_on && g_qpage) {
+                const uint32_t seq = next_fif_seq();
+                put32(ob, seq);
+                send(ob);
+                wait_fif_seq(seq, 2);
+                return S_OK;
+            }
+            if (app_vsync || !d->overlay_on || (++d->overlay_n & wait_every_mask()) == 0) {
                 if (SUCCEEDED(wait_status(ob))) {
                     if (!d->overlay_on) ulog("hwd3d_umd: Direct3D 9 windowed present on its own layer (%ux%u)\n", ss.w, ss.h);
                     set_overlay_on(d, true);
@@ -1422,11 +1928,23 @@ static HRESULT APIENTRY Present(HANDLE hd, const D3DDDIARG_PRESENT *a)
         }
     }
     if (full) {
+        if (!g_stage && !g_stage_tried) {
+            AcquireSRWLockExclusive(&g_lock);
+            ensure_staging();
+            ReleaseSRWLockExclusive(&g_lock);
+        }
         if (g_chan) hwgpu_update_fullscreen_cursor(hwgpu_chan_ctl(g_chan), win, send_cursor_shape);
         struct wbuf *sb = req(d->h, HWD3D9_PRESENT);
         put32(sb, s->h);
-        put32(sb, a->SrcSubResourceIndex);
-        if (!d->scanning_out || (++d->overlay_n & wait_every_mask()) == 0) {
+        put32(sb, a->SrcSubResourceIndex | vsync_bit);
+        if (fif_enabled() && !app_vsync && d->scanning_out && g_qpage) {
+            const uint32_t seq = next_fif_seq();
+            put32(sb, seq);
+            send(sb);
+            wait_fif_seq(seq, 2);
+            return S_OK;
+        }
+        if (app_vsync || !d->scanning_out || (++d->overlay_n & wait_every_mask()) == 0) {
             if (SUCCEEDED(wait_status(sb))) {
                 if (!d->scanning_out) {
                     d->scanning_out = true;
@@ -1479,7 +1997,11 @@ static HRESULT APIENTRY Present(HANDLE hd, const D3DDDIARG_PRESENT *a)
     return S_OK;
 }
 
-static HRESULT APIENTRY Flush(HANDLE) { return S_OK; }
+static HRESULT APIENTRY Flush(HANDLE)
+{
+    wire_flush();   /* the program asks for its work to start */
+    return S_OK;
+}
 
 static HRESULT APIENTRY ValidateDevice(HANDLE, D3DDDIARG_VALIDATETEXTURESTAGESTATE *a)
 {
@@ -1498,6 +2020,13 @@ static HRESULT APIENTRY DestroyDevice(HANDLE hd)
         put32(hb, 0);
         send(hb);
     }
+#ifdef HWTRITON_UMD
+    hwt_destroy_paging_queue_cb(&d->cb, d->rt, &d->pq);
+    if (d->kctx && d->cb.pfnDestroyContextCb) {
+        D3DDDICB_DESTROYCONTEXT dc = {d->kctx};
+        d->cb.pfnDestroyContextCb(d->rt, &dc);
+    }
+#endif
     release_handle(d->h);
     delete d;
     return S_OK;
@@ -1537,6 +2066,15 @@ static HRESULT APIENTRY CreateDevice(HANDLE ha, D3DDDIARG_CREATEDEVICE *a)
     d->rt = a->hDevice;
     if (a->pCallbacks) d->cb = *a->pCallbacks;
     d->h = h;
+#ifdef HWTRITON_UMD
+    /* A kernel context for Windows' flips of a fullscreen swap chain (Present), as the D3D11 device has. */
+    hwt_context_init_cb(&d->cb, d->rt, ad->rt);
+    if (!hwt_create_context_cb(&d->cb, d->rt, &d->kctx)) {
+        release_handle(h);
+        delete d;
+        return E_FAIL;
+    }
+#endif
     a->hDevice = d;
     D3DDDI_DEVICEFUNCS *t = a->pDeviceFuncs;
     int i = 0;
@@ -1573,6 +2111,7 @@ static HRESULT APIENTRY CreateDevice(HANDLE ha, D3DDDIARG_CREATEDEVICE *a)
     t->pfnCreateResource = CreateResource;
     t->pfnDestroyResource = DestroyResource;
     t->pfnPresent = Present;
+    t->pfnCheckDirectFlipSupport = CheckDirectFlipSupport;
     t->pfnFlush = Flush;
     t->pfnCreateVertexShaderFunc = CreateVertexShaderFunc;
     t->pfnDeleteVertexShaderFunc = DeleteHandle;
@@ -1599,6 +2138,9 @@ static HRESULT APIENTRY CreateDevice(HANDLE ha, D3DDDIARG_CREATEDEVICE *a)
     t->pfnCreatePixelShader = CreatePixelShader;
     t->pfnDeletePixelShader = DeleteHandle;
     t->pfnDestroyDevice = DestroyDevice;
+#ifdef HWTRITON_UMD
+    t->pfnSetDisplayMode = SetDisplayMode;
+#endif
     return S_OK;
 }
 
@@ -1614,9 +2156,41 @@ static HRESULT APIENTRY CloseAdapter(HANDLE ha)
 /* Windows' d3d9.dll opens the adapter here. */
 extern "C" HRESULT APIENTRY OpenAdapter(D3DDDIARG_OPENADAPTER *a)
 {
+    if (!a || !a->pAdapterCallbacks || !a->pAdapterCallbacks->pfnQueryAdapterInfoCb ||
+        !a->pAdapterFuncs) return E_INVALIDARG;
     g_hwgpu_own_overlays = reg_flag("HWD3D_OWN_OVERLAYS") != 0;
+    hook_dwm_wait();
     ulog("hwd3d_umd: Direct3D 9 OpenAdapter, interface %u version 0x%x\n", a->Interface, a->Version);
     if (!ready()) return E_FAIL;
+
+    /* Bind the D3D9 UMD instance to the KMD adapter before exposing caps. The
+     * WDDM DDI contract expects OpenAdapter to query adapter-private data so a
+     * mismatched UMD/KMD pair cannot publish an unrelated capability table. */
+#ifdef HWTRITON_UMD
+    /* Triton's kernel driver: its adapter info says Triton and offers HyperWin's capability set
+     * (triton/hww_user.h finds the adapter the same way). */
+    VIOGPU_ADAPTERINFO info;
+    memset(&info, 0, sizeof info);
+    D3DDDICB_QUERYADAPTERINFO query = {};
+    query.pPrivateDriverData = &info;
+    query.PrivateDriverDataSize = sizeof info;
+    HRESULT query_hr = a->pAdapterCallbacks->pfnQueryAdapterInfoCb(a->hAdapter, &query);
+    UINT kmd_magic = info.IamVioGPU == VIOGPU_IAM && (info.SupportedCapsetIDs >> HW_CAPSET_ID & 1) ? HWW_MAGIC : 0;
+#else
+    UINT kmd_magic = 0;
+    D3DDDICB_QUERYADAPTERINFO query = {};
+    query.pPrivateDriverData = &kmd_magic;
+    query.PrivateDriverDataSize = sizeof(kmd_magic);
+    HRESULT query_hr = a->pAdapterCallbacks->pfnQueryAdapterInfoCb(a->hAdapter, &query);
+#endif
+    if (FAILED(query_hr) || kmd_magic != HWW_MAGIC) {
+        ulog("hwd3d_umd: Direct3D 9 adapter query failed: hr 0x%08lx magic 0x%08lx\n",
+             (unsigned long)query_hr, (unsigned long)kmd_magic);
+        return FAILED(query_hr) ? query_hr : E_FAIL;
+    }
+    ulog("hwd3d_umd: Direct3D 9 adapter query matched KMD version 0x%08lx\n",
+         (unsigned long)kmd_magic);
+
     d9::Adapter *ad = new d9::Adapter();
     ad->rt = a->hAdapter;
     if (a->pAdapterCallbacks) ad->cb = *a->pAdapterCallbacks;

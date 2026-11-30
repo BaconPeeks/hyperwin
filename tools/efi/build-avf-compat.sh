@@ -20,10 +20,17 @@ iasl -p "$out/osc_ssdt" guest/efi/osc_ssdt.asl >/dev/null
 python3 tools/efi/embed_aml.py "$out/osc_ssdt.h" HyperwinOscSsdt="$out/osc_ssdt.aml"
 iasl -p "$out/gpu_ssdt" guest/efi/gpu_ssdt.asl >/dev/null
 python3 tools/efi/embed_aml.py "$out/gpu_ssdt.h" HyperwinGpuSsdt="$out/gpu_ssdt.aml"
+iasl -p "$out/battery_ssdt" guest/efi/battery_ssdt.asl >/dev/null
+python3 tools/efi/embed_aml.py "$out/battery_ssdt.h" HyperwinBatterySsdt="$out/battery_ssdt.aml"
 $CC -DHWGPU_ACPI_DEVICE -c guest/efi/cpu_acpi.c -o "$out/cpu_acpi.obj"
 $LINK -subsystem:efi_application -entry:SetupBootEntry -out:"$out/BOOTAA64.EFI" "$out/setup_boot.obj" "$out/pci_acpi.obj" "$out/cpu_acpi.obj"
-$CC -c guest/efi/gop_driver.c -o "$out/gop.obj"
+# The boot logo (docs/BOOT-LOGO-PLAN.md) and the firmware name Windows shows (the app's version, today's date).
+python3 -I tools/efi/boot_logo.py app/src/main/res "$out/boot_logo.h"
+ver=$(sed -n 's/.*versionName *= *"\([^"]*\)".*/\1/p' app/build.gradle.kts | head -1)
+$CC -DHYPERWIN_VERSION="\"${ver:-dev}\"" -DHYPERWIN_DATE="\"$(date +%m/%d/%Y)\"" -c guest/efi/gop_driver.c -o "$out/gop.obj"
 $CC -c guest/efi/qemu_ring.c -o "$out/qemu_ring.obj"
 $LINK -subsystem:efi_boot_service_driver -entry:GopDriverEntry -out:"$out/GOP.EFI" "$out/gop.obj" "$out/qemu_ring.obj"
 python3 tools/mkfat12.py "$out/setup-esp.img" --file "$out/BOOTAA64.EFI" EFI/BOOT/BOOTAA64.EFI --file "$out/GOP.EFI" EFI/BOOT/GOP.EFI --file "$out/COMPAT.EFI" EFI/BOOT/COMPAT.EFI
 cp "$out/setup-esp.img" app/src/main/assets/setup-esp.img
+# The same boot files for prepared machines (MachinePrep.refreshLoader puts them on the machine's disk).
+cp "$out/BOOTAA64.EFI" "$out/GOP.EFI" "$out/COMPAT.EFI" app/src/main/assets/machine/efi/

@@ -55,32 +55,38 @@ On the Pixel 6 Pro, before and after the shared heap and the round-trip changes:
 went from 58 to 312 FPS, and its DXVK D3D11 cube from 13 to 104 FPS (Windows' own software renderer:
 282). Measure with the phone cool: once it throttles, the same cube drops to half.
 
-## Phone-side Vulkan drivers (Mali fixes)
+## Phone-side Vulkan drivers and layers
 
 gfxstream opens whatever library `ANDROID_EMU_VK_LOADER_PATH` names. The app points it at a wrapper
 driver in `host/icd`, which loads the real driver underneath: `HWGPU_VK_DRIVER` names a driver `.so`
 (Turnip, other custom builds, Android HAL modules), otherwise the phone's own `libvulkan.so`.
 gfxstream loads its driver once per process, so switching drivers means a new renderer process.
 
-`icd/wrap.cpp` is the shared core: handles pass through, and a fix module replaces only the calls
+`icd/wrap.cpp` is the shared core: handles pass through, and a layer module replaces only the calls
 it needs. `icd/passthrough.cpp` is the empty module. On the Pixel 6 Pro, `ring_test` passes through
 it the same as without it.
 
 `HWGPU_VK_LAYERS` puts Vulkan layers between the wrapper and the driver, top first (a layer's
 `.json` manifest or its `.so`). The core links them as a loader would, so stock layers run as is.
 
-Fix modules for the Mali driver's gaps with DXVK and VKD3D:
+Built-in layers and drivers:
+
+- **`libvulkan_fsr1.so`** (built). FSR 1.0 spatial upscaling with AMD EASU + RCAS, exposed as a
+  selectable Vulkan layer. It advertises a 2/3 render extent when it can virtualize a fixed surface
+  extent, then scales the presented image to the native size. Some renderers keep a separate
+  full-size scene buffer, so they may not reduce scene-render work. See [`host/icd/fsr1`](host/icd/fsr1)
+  for implementation limits and the AMD MIT license.
 
 - **`libvulkan_bcn.so`** (built). BC textures only: decoded on the GPU by
   [bcn_layer](https://github.com/Pipetto-crypto/bcn_layer) (MIT, Granite compute shaders), which
   it loads from beside itself. GameNative ships the same layer, prebuilt, on top of its own closed
   wrapper driver; nothing else here comes from GameNative. The module turns `vkCmdCopyBufferToImage2` into the plain copy, because the layer
-  only watches the plain one and DXVK uses copy2. `icd/bcn_layer.patch` fixes one layer bug: the
+  only watches the plain one and DXVK uses copy2. `icd/bcn_layer.patch` corrects one layer bug: the
   features it strips at device creation pointed at a variable that had gone out of scope, so
   device creation failed. `bctest` on the Pixel 6 Pro (Mali-G78): the phone's driver reports no
   BC; through this wrapper, a BC1 block reads back as the right colour with both copy calls.
   Without the copy2 hook, the copy2 upload reads back the raw block bytes.
-- **`libvulkan_vortek.so`** (built). Vortek's renderer's Mali workarounds (Winlator, LGPL-2.1),
+- **`libvulkan_vortek.so`** (built). Vortek's renderer's Mali compatibility layer (Winlator, LGPL-2.1),
   as driver hooks instead of behind Vortek's transport:
   - features DXVK wants are reported, then dropped at device creation where the driver lacks them;
   - heaps are reported at most 2/3 of the largest;
@@ -96,12 +102,25 @@ Fix modules for the Mali driver's gaps with DXVK and VKD3D:
   `bctest` and `ring_test` pass through it. `scaledtest` draws a triangle from SSCALED vertices
   through it: Vortek's rewrite of the input and the vertex shader runs, and all 16 pixels come
   out right.
+- **`libvulkan_malivk.so`** (optional; source is the sibling `malivk` project). It is bundled in
+  the APK's `lib/arm64-v8a` directory when the built artifact is available; it is not installed
+  into Windows or loaded from guest storage. Build it against this checkout's wrapper core, then
+  package it with:
+
+  ```sh
+  HYPERWIN_ICD="$PWD/gpu/host/icd" /path/to/malivk/build.sh
+  MALIVK=/path/to/malivk/out/libvulkan_malivk.so ./gradlew :app:assembleDebug
+  ```
+
+  The same `MALIVK` input is used by `gpu/host/build-android.sh`. If it is absent, the app omits
+  MaliVK from the selectable game stack and ignores any stale saved entry rather than silently
+  falling back to stock Vulkan. The option returns when a later APK includes the wrapper.
 
 GameNative's wrapper also fakes or hides several extensions on Mali (for example maintenance5,
 push_descriptor, robustness2 faked; extended_dynamic_state 1 and 2 and line_rasterization hidden).
 That binary has no source, and those changes need real games to check, so none are copied yet.
 
-## Two Windows variants
+## Windows Vulkan and OpenGL drivers
 
 **Direct** (`guest/direct`, built). `hwgpu.sys` is a small non-PnP driver. It does not make a GPU
 appear in Windows. A process opens `\\.\HwGpu`, sends one ioctl, and gets its own channel mapped
@@ -109,17 +128,18 @@ into its address space. After that every Vulkan call is plain memory writes with
 Closing the handle, or the process dying, frees the channel. Vulkan only: D3D and OpenGL apps see
 no adapter, and anything that checks for a real display adapter will refuse.
 
-**WDDM** (not started). A render-only WDDM adapter, so Windows, DXGI and Device Manager see a GPU.
-The same `vulkan_hwgpu.dll` would be the adapter's Vulkan driver, with `HwgpuConnection::callLocked`
-going through `D3DKMTEscape` into the kernel driver, which owns the channel. That costs a kernel
-round trip per request, so it is slower than direct. Needed pieces:
+**Triton WDDM adapter** (`guest/triton`, active). Windows sees the ACPI GPU adapter, and the Vulkan
+ICD uses D3DKMT to query the adapter, create a device/context, and open/map its per-process channel
+through Triton's escapes. The same `vulkan_hwgpu.dll` works with Triton and the older `hwgpuw`
+adapter; `hww_user_dual.h` detects Triton first and retains the legacy fallback. The ARM64X DLL serves
+ARM64 and x64 processes; the i686 build is registered for 32-bit programs. `hwtriton.inf` registers
+the ICD for native and WOW Vulkan loaders.
 
-1. WDDM kernel headers (`d3dkmddi.h`, `dispmprt.h`). The mingw-w64 tree here has none. The WDK
-   headers come from Microsoft's WDK NuGet package, which needs your OK on its license.
-2. A render-only KMD on Microsoft's sample's model: adapter start, one node, allocations as host
-   resources, `DxgkDdiEscape` forwarding to the channel, fences from the control page.
-3. The adapter's registry values naming `vulkan_hwgpu.dll` as its Vulkan driver.
-4. D3D later: a D3D UMD, or DXVK and vkd3d-proton in each game on top of the Vulkan driver.
+**OpenGL target path** keeps Zink on the phone: Windows' Mesa OpenGL front end will send Gallium
+state, draws, and NIR through `hwpipe` over the shared-memory ring to the `:gpu` host process, which
+will call Zink and the selected phone Vulkan stack. The host-side Zink probe works on Mali; the Windows
+Gallium driver and ring server remain to be implemented. The older `hwgpuw` package still has a
+Windows-side Zink ICD for comparison, but Triton does not register or package it.
 
 ## Frames to the screen
 
@@ -177,7 +197,7 @@ process and starts another. A new renderer marks the channels the old one served
 programs using the GPU then get errors and must start again; programs started after get the new
 driver. The same happens when the driver crashes the renderer: the app starts another at once.
 
-Settings, Graphics, is the Vulkan stack, top first. Fixes (`Vortek`, `BC textures`) are wrappers
+Settings, Graphics, is the Vulkan stack, top first. Layers (`Vortek`, `BC textures`) are wrappers
 that can be switched on, stacked and dragged into order; under them is exactly one driver, the
 phone's own or one added from a file (a `.so`, or a `.zip` in the AdrenoTools layout such as Turnip
 or PanVK builds). Added drivers have a remove button. The stack reaches the renderer as
@@ -212,14 +232,15 @@ keeps Mesa off its x86 paths there, and gives Mesa's optional entry points `/alt
 fallbacks in the ARM64EC half, since lld resolves weak symbols there to NULL.
 
 Direct3D and OpenGL go over Vulkan, per program (`guest/dx/build.sh`, in `C:\HyperWin\gpu\dx`; Zink also as `zink-x86` for 32-bit programs):
-DXVK 3.1.1 (Direct3D 8 to 11), DXVK-Sarek 1.14.1 (the same, DXVK 1.10 carried on for Vulkan 1.1 and
-mobile GPUs; it runs on Mali without Vortek, though slower here: the D3D11 cube at 26 FPS bare, 34 with
-Vortek, against DXVK's 50), vkd3d-proton 3.1 (Direct3D 12, with DXVK's `dxgi.dll`) and Mesa Zink
-(OpenGL). `use.cmd dxvk|sarek|vkd3d|zink|off <program>` copies them beside a program or takes them away;
-Explorer's Send To menu has the same five. Windows' own DLLs are never replaced. `dx\test` has
+vkd3d-proton 3.1 (Direct3D 12, with DXVK 3.1.1's `dxgi.dll`, kept in `dx\vkd3d`) and Mesa Zink
+(OpenGL). DXVK and DXVK-Sarek as layers in Windows are gone: Direct3D 8 to 11 are translated on the phone
+(HwD3D, d3d/README.md), and the install deletes their old Send To entries for every user. Copies a program
+already got from them stay beside it until removed by hand. `use.cmd vkd3d|zink|hwd3d|off <program>` copies
+the rest beside a program or takes them away; Explorer's Send To menu has the same, plus GPU PhysX's two
+entries (`physx\use.cmd on|off`). Windows' own DLLs are never replaced. `dx\test` has
 `dxtest` (Direct3D 11 and 12: clear, read back) and `gltest` (OpenGL), as ARM64 and x64.
 
-On Mali, DXVK and vkd3d-proton need the Vortek fix: it reports features they insist on and the
+On Mali, DXVK and vkd3d-proton need the Vortek layer: it reports features they insist on and the
 driver lacks (`fillModeNonSolid`, `robustBufferAccess2`, a zero vertex divisor, which pipelines get
 as the largest divisor instead, `geometryShader` for PanVK), drops them again at device creation,
 and offers `VK_KHR_vertex_attribute_divisor` under its old EXT name for vkd3d-proton. Zink gets the

@@ -97,6 +97,9 @@
  * the host advances it) at +0, its copy the delivered counter at +8, then per CPU n desired
  * performance at +16 + 16n and performance-limited flags at +24 + 16n. */
 #define HW_CPPC 0xB00000u
+/* The phone's battery, eight u32 words the app writes for the ACPI battery (guest/efi/battery_ssdt.asl, which holds
+ * the address too). */
+#define HW_BATTERY 0xC00000u
 #define HW_CPPC_REGS (HW_CPPC + 8u)
 #define HW_CPPC_MAX_CPUS 64u
 /* Opt-in guest bridge telemetry, above the PCC per-CPU registers. */
@@ -190,9 +193,53 @@ struct hw_header {
     uint64_t virt_cpufreq_base;
     uint32_t virt_cpufreq_size;
     uint32_t virt_cpufreq_proto;
+    /* The Windows screen modes (gpu/guest/triton, hw/hwvirtio.cpp): the sizes of the shape chosen in the app
+     * and the phone's refresh rate. The host fills them before boot and writes mode_magic last; trailing
+     * fields, so drivers that do not know them never look. Read when the display driver starts: a new list or
+     * rate reaches Windows at its next start. */
+    uint32_t mode_magic;              /* HW_MODE_MAGIC once the fields below are valid */
+    uint16_t mode_refresh_hz;         /* the phone's screen rate (120), or 60 while capped */
+    uint16_t mode_count;              /* entries in modes, at most HW_MODE_MAX */
+    uint16_t mode_default;            /* index of the machine's own size (screen_want_*) */
+    uint16_t mode_shape_w, mode_shape_h;   /* the shape, e.g. 16:9; the phone's own is its pixel size */
+    uint16_t mode_reserved;
+    struct { uint16_t w, h; } modes[16];
+    /* The phone's GPU as the games renderer sees it (the Vulkan driver chosen in the app), for what Windows
+     * shows about the adapter (gpu/guest/triton/hw/hwvirtio.cpp). The renderer writes it at start: gpu_magic
+     * 0 first, then the fields, gpu_seq + 1, gpu_magic last. Strings end in a zero. */
+    uint32_t gpu_magic;               /* HW_GPU_MAGIC once the fields below are valid */
+    uint32_t gpu_seq;                 /* bumped on each write */
+    uint32_t gpu_vendor_id, gpu_device_id;   /* VkPhysicalDeviceProperties */
+    uint32_t gpu_driver_version, gpu_api_version;
+    uint64_t gpu_memory_bytes;        /* what Windows is told the GPU may use (see the writer) */
+    char gpu_name[64];                /* deviceName, e.g. "Mali-G710" */
+    char gpu_maker[32];               /* from the vendor id, e.g. "ARM" */
+    char gpu_driver[64];              /* driverName and driverInfo, e.g. "ARM proprietary driver v1.r44p1" */
+    /* Optional bitmask of host CPUs enabled for Windows in MATCH_HOST VMs (guest/efi/cpu_acpi.c).
+     * 0 = enable all MADT processors. Non-zero = keep CPU 0 (BSP) plus any bit i set; disabled
+     * MADT GICC entries are cleared before Windows boots so Windows only brings up the chosen cores. */
+    uint64_t cpu_enable_mask;
+    /* Total non-desktop game presents counted by hwd3d on the host, for the app's real FPS HUD. */
+    uint32_t game_presents;
+    uint32_t game_presents_pad;
 };
 
+#define HW_MODE_MAGIC 0x444d5748u   /* "HWMD" */
+#define HW_MODE_MAX 16u
+
 _Static_assert(sizeof(struct hw_header) < 0x1000, "header must fit in the first page");
+/* The mode block is appended: no older field moved. */
+_Static_assert(offsetof(struct hw_header, virt_cpufreq_proto) == 2844, "last field before the mode block");
+_Static_assert(offsetof(struct hw_header, mode_magic) == 2848, "mode block offset");
+_Static_assert(offsetof(struct hw_header, modes) == 2864, "mode list offset");
+_Static_assert(offsetof(struct hw_header, gpu_magic) == 2928, "GPU block right after the mode block");
+_Static_assert(offsetof(struct hw_header, gpu_memory_bytes) == 2952, "GPU memory offset");
+_Static_assert(offsetof(struct hw_header, gpu_name) == 2960, "GPU name offset");
+_Static_assert(offsetof(struct hw_header, cpu_enable_mask) == 3120, "CPU enable mask after GPU block");
+_Static_assert(offsetof(struct hw_header, game_presents) == 3128, "game present counter after CPU mask");
+_Static_assert(sizeof(struct hw_header) == 3136, "header size with game present counter");
+
+#define HW_GPU_MAGIC 0x49475748u   /* "HWGI" */
 _Static_assert(offsetof(struct hw_header, seq) == 44, "seq offset");
 _Static_assert(offsetof(struct hw_header, tpm_req) == 128, "tpm request offset");
 

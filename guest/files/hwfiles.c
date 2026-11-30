@@ -1,5 +1,6 @@
 /* HyperWin phone storage: shows each storage volume the phone shares (internal storage, SD cards,
- * USB drives) as a Windows drive.
+ * USB drives) as a Windows drive, and the app's own Fast folder (HWF_VOL_FAST) as F:. When F: is already taken,
+ * the Fast drive gets another letter like any other volume.
  *
  * A WinFsp file system per volume. Every request goes to the phone through the storage slots in
  * the shared window (include/hw_files.h), which hwgpu.sys maps into this process. Big reads and
@@ -22,6 +23,7 @@
 #define AHEAD_MAX 8              /* read-ahead slots for all files together */
 #define AHEAD_BELOW (128u << 10) /* only reads smaller than this start read-ahead */
 #define DRIVE_PREFERRED L'P'     /* internal storage, "P" for phone */
+#define DRIVE_FAST L'F'          /* the app's own storage, kept free of the other volumes */
 
 /* WinFsp, loaded at run time from its install folder. */
 static NTSTATUS (*fsp_create)(PWSTR, const FSP_FSCTL_VOLUME_PARAMS *, const FSP_FILE_SYSTEM_INTERFACE *, FSP_FILE_SYSTEM **);
@@ -529,19 +531,30 @@ static NTSTATUS read_file(FSP_FILE_SYSTEM *fs, PVOID ctx, PVOID buf, UINT64 offs
 {
     struct file *f = ctx;
     NTSTATUS st = STATUS_SUCCESS;
+    /* The lock guards the read-ahead windows, not the read: reads anywhere else in the file go to the phone side by
+     * side, as many as the program has in flight. */
     AcquireSRWLockExclusive(&f->lock);
-    if (!ahead_read(f, buf, offset, length, moved)) {
+    if (ahead_read(f, buf, offset, length, moved)) {
+        ahead_fill(fs, f);
+        f->next = offset + *moved;
+        ReleaseSRWLockExclusive(&f->lock);
+    } else {
         ahead_drop(f);
         int sequential = offset == f->next && length < AHEAD_BELOW;
-        st = transfer(fs, f, 0, buf, offset, length, moved, NULL);
-        if (NT_SUCCESS(st) && sequential && *moved == length) f->ahead_off = offset + length;
-        else sequential = 0;
-        if (sequential) ahead_fill(fs, f);
-    } else {
-        ahead_fill(fs, f);
+        if (!sequential) {
+            f->next = offset + length;
+            ReleaseSRWLockExclusive(&f->lock);
+            st = transfer(fs, f, 0, buf, offset, length, moved, NULL);
+        } else {
+            st = transfer(fs, f, 0, buf, offset, length, moved, NULL);
+            if (NT_SUCCESS(st)) f->next = offset + *moved;
+            if (NT_SUCCESS(st) && *moved == length) {
+                f->ahead_off = offset + length;
+                ahead_fill(fs, f);
+            }
+            ReleaseSRWLockExclusive(&f->lock);
+        }
     }
-    if (NT_SUCCESS(st)) f->next = offset + *moved;
-    ReleaseSRWLockExclusive(&f->lock);
     if (NT_SUCCESS(st) && !*moved && length) return STATUS_END_OF_FILE;
     return st;
 }
@@ -711,7 +724,39 @@ static NTSTATUS read_directory(FSP_FILE_SYSTEM *fs, PVOID ctx, PWSTR pattern, PW
     return STATUS_SUCCESS;
 }
 
+/* A query for one exact name (FindFirstFile of a file, as Explorer and installers do after every copy) asks the
+ * phone about that name alone. Listing the whole folder for it made a copy into a folder slower with every file. */
+static NTSTATUS get_dir_info_by_name(FSP_FILE_SYSTEM *fs, PVOID ctx, PWSTR name, FSP_FSCTL_DIR_INFO *di)
+{
+    struct file *f = ctx;
+    if (!wcscmp(name, L".") || !wcscmp(name, L"..")) return STATUS_OBJECT_NAME_NOT_FOUND;
+    WCHAR path[HWF_PATH];
+    if (swprintf(path, HWF_PATH, L"%ls\\%ls", wcscmp(f->path, L"\\") ? f->path : L"", name) < 0)
+        return STATUS_OBJECT_NAME_INVALID;
+    int i;
+    struct hwf_slot *s = begin(&i, HWF_STAT, vol_of(fs));
+    s->flags = HWF_TRUE_NAME;
+    if (!put_path(s->path, path)) { end(s); return STATUS_OBJECT_NAME_INVALID; }
+    int err = call(s);
+    if (err) { end(s); return status_of(err); }
+    struct hwf_info info = s->info;
+    WCHAR stored[256];
+    int n = s->out_length && s->out_length < 1024
+                ? MultiByteToWideChar(CP_UTF8, 0, (const char *)hwf_data(region, (uint32_t)i), (int)s->out_length, stored, 255)
+                : 0;
+    end(s);
+    const WCHAR *show = n > 0 ? stored : name;
+    if (n <= 0) n = (int)wcslen(name);
+    if (n > 255) return STATUS_OBJECT_NAME_INVALID;
+    memset(di, 0, sizeof *di);
+    di->Size = (UINT16)(sizeof *di + n * sizeof(WCHAR));
+    to_info(&info, &di->FileInfo);
+    memcpy(di->FileNameBuf, show, n * sizeof(WCHAR));
+    return STATUS_SUCCESS;
+}
+
 static FSP_FILE_SYSTEM_INTERFACE fs_interface = {
+    .GetDirInfoByName = get_dir_info_by_name,
     .GetVolumeInfo = get_volume_info,
     .SetVolumeLabel = set_volume_label,
     .GetSecurityByName = get_security_by_name,
@@ -740,6 +785,8 @@ static WCHAR free_drive(uint32_t flags)
     DWORD used = GetLogicalDrives();
     for (uint32_t i = 0; i < HWF_VOLUMES; i++)
         if (volumes[i].fs) used |= 1u << (volumes[i].drive[0] - L'A');
+    if (flags & HWF_VOL_FAST && !(used & (1u << (DRIVE_FAST - L'A')))) return DRIVE_FAST;
+    used |= 1u << (DRIVE_FAST - L'A');
     WCHAR first = flags & HWF_VOL_PRIMARY ? DRIVE_PREFERRED : DRIVE_PREFERRED + 1;
     for (WCHAR c = first; c <= L'Z'; c++)
         if (!(used & (1u << (c - L'A')))) return c;
@@ -768,6 +815,7 @@ static void mount(struct volume *v, const struct hwf_volume *hv)
     p.ReadOnlyVolume = !!(hv->flags & HWF_VOL_READONLY);
     p.PostCleanupWhenModifiedOnly = 1;
     p.UmFileContextIsUserContext2 = 1;
+    p.PassQueryDirectoryFileName = 1;
     /* Some installers and launchers only accept NTFS drives. */
     wcscpy(p.FileSystemName, L"NTFS");
     WCHAR drive = free_drive(hv->flags);
@@ -806,10 +854,10 @@ static void sync_volumes(void)
         for (uint32_t k = 0; k < HWF_VOLUMES; k++) still |= list[k].id == volumes[i].id;
         if (!still) unmount(&volumes[i]);
     }
-    /* The phone's own storage first, so it gets its letter before the others. */
+    /* The Fast drive and the phone's own storage first, so each gets its letter before the others. */
     for (int pass = 0; pass < 2; pass++) {
         for (uint32_t k = 0; k < HWF_VOLUMES; k++) {
-            if (!list[k].id || !!(list[k].flags & HWF_VOL_PRIMARY) != !pass) continue;
+            if (!list[k].id || !!(list[k].flags & (HWF_VOL_PRIMARY | HWF_VOL_FAST)) != !pass) continue;
             int have = 0;
             for (uint32_t i = 0; i < HWF_VOLUMES; i++) have |= volumes[i].fs && volumes[i].id == list[k].id;
             if (have) continue;

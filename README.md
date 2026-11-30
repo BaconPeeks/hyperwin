@@ -54,4 +54,20 @@ The Android app is `dev.hyperwin.app`. It stages the answer file, builds the gfx
 ## Thanks
 
 - [AIO Graphics Test](https://github.com/The412Banner/AIO-Graphics-Test) by The412Banner ([@The412Banner](https://github.com/The412Banner)). The demos in the screenshots come from it, and it is how this project checks Direct3D, Vulkan and OpenGL.
+- [Triton](https://blog.getutm.app/2026/introducing-triton-directx-11-driver-for-qemu/) by the UTM project ([utmapp/viogpu-wddm](https://github.com/utmapp/viogpu-wddm)). The next Windows GPU driver here, still in the works, is built on it. Its kernel part is their kernel driver, which builds on Red Hat's virtio-win work, moved from the virtio GPU card onto this project's shared memory. The Direct3D part, the command format and the phone side are this project's own.
 - [Winlator](https://github.com/brunodev85/winlator) by brunodev85 ([@brunodev85](https://github.com/brunodev85)). It inspired this app. The touch controls and their profile files follow Winlator's format. The Vortek fixes come from its renderer, and it is the reference this project compares against when something goes wrong.
+
+HyperWin also ships code from these projects. Each one's license is in the app under Settings, About, Open source licenses.
+
+- [DXVK](https://github.com/doitsujin/dxvk) and [DXVK-Sarek](https://github.com/pythonlover02/DXVK-Sarek). They draw Direct3D 8 to 11 on the phone.
+- [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton). Direct3D 12.
+- [gfxstream](https://github.com/google/gfxstream) by Google. It carries Vulkan from Windows to the phone's GPU.
+- [Mesa](https://www.mesa3d.org). The Vulkan driver inside Windows, and OpenGL through Zink.
+- [Vulkan Loader](https://github.com/KhronosGroup/Vulkan-Loader) by Khronos.
+- [bcn_layer](https://github.com/Pipetto-crypto/bcn_layer) by Pipetto-crypto. Compressed game textures on Mali.
+- [EDK II](https://github.com/tianocore/edk2) and [edk2-gunyah](https://github.com/Droid-VM/edk2-gunyah) by Droid-VM. The firmware that starts Windows.
+- [VirtIO drivers for Windows](https://github.com/virtio-win/kvm-guest-drivers-windows) by Red Hat. Disk and socket drivers.
+- [Wintun](https://www.wintun.net) by WireGuard. The network adapter in Windows.
+- [WinFsp](https://github.com/winfsp/winfsp) by Bill Zissimopoulos. Phone storage as drives in Windows.
+- [wimlib](https://wimlib.net), [NTFS-3G](https://github.com/tuxera/ntfs-3g), [hivex](https://github.com/libguestfs/hivex) and [cJSON](https://github.com/DaveGamble/cJSON). They build the Windows disk from an ISO on the phone.
+- [Shizuku](https://github.com/RikkaApps/Shizuku) by RikkaApps and [AndroidHiddenApiBypass](https://github.com/LSPosed/AndroidHiddenApiBypass) by LSPosed. They let the app ask for the virtual machine permission.

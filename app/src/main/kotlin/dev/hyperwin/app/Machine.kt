@@ -16,6 +16,8 @@ data class Machine(
     var memoryMb: Int = DEFAULT_MEMORY_MB,
     var cpuCount: Int = 1,
     var screenSize: String = "${AvfPlan.FRAME_WIDTH}x${AvfPlan.FRAME_HEIGHT}",
+    /** The screen's shape (AvfPlan.SHAPES): Windows is offered its sizes, and [screenSize] is the one it starts at. */
+    var aspect: String = "",
     var drivers: List<String> = emptyList(),
     var username: String = "User",
     var password: String = "",
@@ -39,6 +41,10 @@ data class Machine(
         else AvfPlan.FRAME_WIDTH to AvfPlan.FRAME_HEIGHT
     }
 
+    /** [aspect], or for a machine from before shapes, the shape of its size (the phone's when within 1 %). */
+    fun shape(): String =
+        aspect.takeIf { it in AvfPlan.SHAPES } ?: frameSize().let { (w, h) -> AvfPlan.shapeOf(w, h) }
+
     fun save() {
         dir.mkdirs()
         val data = JSONObject()
@@ -52,6 +58,7 @@ data class Machine(
             .put("memoryMb", memoryMb)
             .put("cpuCount", cpuCount)
             .put("screenSize", screenSize)
+            .put("aspect", shape())
             .put("drivers", JSONArray(drivers))
             .put("username", username)
             .put("password", password)
@@ -88,6 +95,7 @@ data class Machine(
                 memoryMb = d.optInt("memoryMb", DEFAULT_MEMORY_MB),
                 cpuCount = d.optInt("cpuCount", 1),
                 screenSize = d.optString("screenSize", "${AvfPlan.FRAME_WIDTH}x${AvfPlan.FRAME_HEIGHT}"),
+                aspect = d.optString("aspect", ""),
                 drivers = (0 until (drivers?.length() ?: 0)).map { drivers!!.getString(it) },
                 username = d.optString("username", "User"),
                 password = d.optString("password"),

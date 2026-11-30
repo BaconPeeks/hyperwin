@@ -6,8 +6,8 @@ import struct
 from pathlib import Path
 
 SECTOR = 512
-VOLUME_SECTORS = 256
-FAT_SECTORS = 1
+VOLUME_SECTORS = 1024   # 512 KiB: GOP.EFI carries the boot logo
+FAT_SECTORS = 3        # 12-bit entries for every cluster
 ROOT_ENTRIES = 16
 ROOT_SECTORS = ROOT_ENTRIES * 32 // SECTOR
 DATA_LBA = 1 + 2 * FAT_SECTORS + ROOT_SECTORS
@@ -122,8 +122,8 @@ def main() -> None:
         for i in range(entry["needed"]):
             cluster = entry["cluster"] + i
             fat12_set(fat, cluster, cluster + 1 if i + 1 < entry["needed"] else 0xFFF)
-    image[SECTOR:2 * SECTOR] = fat
-    image[2 * SECTOR:3 * SECTOR] = fat
+    image[SECTOR:(1 + FAT_SECTORS) * SECTOR] = fat                       # the two FAT copies, back to back
+    image[(1 + FAT_SECTORS) * SECTOR:(1 + 2 * FAT_SECTORS) * SECTOR] = fat
 
     def write_dir(key: tuple[str, ...], node: dict) -> bytearray:
         buf = bytearray(SECTOR)

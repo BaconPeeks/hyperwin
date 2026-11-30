@@ -586,22 +586,16 @@ Putting an ARM64 DXVK beside `dwm.exe`, drawing through the guest Vulkan driver,
   rule of no injected DLLs.
 - The desktop would still depend on one specific DXVK, just inside Windows instead of on the phone.
 
-### The desktop uses the stock Vulkan driver, with no layers
+### The desktop uses the phone's Vulkan driver; game layers stay in `:games`
 
-The user's choice, 2026-11-22. The desktop's DXVK always talks straight to the phone's own
-Vulkan driver. None of the Settings → Graphics entries apply to it: not Vortek, not BC textures,
-not MaliVK, not an added GPU driver. Those are for games only.
+The Settings → Graphics stack is for games. The desktop renderer (`:gpu`) uses the phone's Vulkan
+driver through the passthrough loader; it does not load Vortek, BC textures, MaliVK, or an added
+driver. The games renderer (`:games`) receives the selected wrappers and driver. Changing the
+Graphics stack restarts `:games` only, so DWM keeps its renderer and last valid desktop frame.
 
-- Why: a layer that is wrong for one game must never be able to blank or slow the desktop.
-  It is the same reason as the built-in DXVK, one level lower.
-- Today the driver stack is chosen once for the whole `:gpu` process (`HWGPU_VK_LOADER`, set in
-  `hwd3d.cpp`, from the list in `HwGpu.kt`). That has to become a choice per DXVK instance:
-  the built-in desktop DXVK gets the system loader, the games DXVK gets the chosen stack.
-- If one process cannot hold both loaders cleanly, this waits for the `:gpu-games` process
-  (order step 3). Then `:gpu` is always stock, and only `:gpu-games` loads layers.
-- Check first: the desktop must not need anything a layer gave it. DWM is not expected to use
-  BC textures. Confirm on a cold start with every layer off, then with every layer on for games.
-- Settings shows it as fixed text under the Desktop row: "Phone's own driver, no add-ons".
+This separation matters because a layer or driver that fails for one game must not interrupt the
+desktop. The Graphics screen states that the choices apply to games and that the desktop stays on
+the phone's driver.
 
 ### The desktop does not wait for VSync
 
@@ -756,7 +750,7 @@ Not measured: fullscreen (the AIO build in the guest is v2.1.0 and ignores `--sw
 | `HWD3D_UMDCALLS=1` logs every UMD call (slows a program 2x) | `ulog_call` | off |
 | `dbgrun.exe pid:<n>` attaches to a running program (used on dwm.exe); `guest/tools/dbg/dis.sh`, `pdbget.py` read Windows files with public symbols on the Mac | `guest/tools/` | tools only |
 
-### DWM never serves a window surface (2026-11-23, vsync-on investigation)
+### DWM never serves a window surface (2026-11-23, vsync-on investigation; old driver `hwgpuw`, see the 11-26 section for `hwtriton`)
 
 - `GreGetDxSharedSurface` (win32kfull, read from the file with its public symbols): checks DWM is active, then the window's `DxInfo` (at `[window struct + 0x90] + 0xb8`); if that is null it fails. Otherwise it returns handle `[DxInfo + 0x220]`, luid `[+0x228]`, update id `[+0x44]`, format 87. Our run: always the failure, so handle 0.
 - On the live dwm.exe (debugger attached, a new Notepad and AIO window created meanwhile) none of `NtGdiCreateBitmapFromDxSurface`, `NtGdiCreateBitmapFromDxSurface2`, `NtUserHwndSetRedirectionInfo`, `NtGdiDdDDIPresentRedirected` is called. DWM's message loop sees only a dozen internal messages in 40 s. DWM's UMD log shows no resource of the window's size.
@@ -813,6 +807,172 @@ With `PresCapsOr = 0x10000000` (aperture placement, window bitmaps as DX surface
 
 So the wait now ends when DWM composes (it no longer times out at 30 ms). The rate is DWM's composition rate on this desktop, not yet 60 or 120. What is still wrong with the bit on: every window except the program's own layer is black (DWM samples the new bitmaps, whose pixels we cannot read: `pfnLockCb` fails with E_INVALIDARG, no `MapApertureSegment` operation reaches the driver, so the KMD cannot get the pages either), so the bit stays off by default.
 Dead ends logged above: memory segment (win32k then keeps plain bitmaps); kernel present with only a source (no effect on the wait). The memory-segment switches (`SegFlags`, `SegSteer`) were removed again.
+
+### Windowed vsync on hwtriton: what DWM answers and what a real driver does (2026-11-26)
+
+The 30 ms time-out above (`DwmpDxGetWindowSharedSurface` waiting for DWM) is the **old driver's** symptom (`hwgpuw`).
+On `hwtriton` the same call does not wait: `dbgrun` on a blt-model Present(1) program (`gpu/work/triton-out/d9fs/d11fps.c`,
+640x360, 3 s; break at `dwmapi+0xebe0`, PDB 8A57F7CF867EB01323CA8E837011A8AA1) saw flags 0x11 on every call and all 189 calls
+returned 0x00263008, `DWM_S_GDI_REDIRECTION_SURFACE_BLT_VIA_GDI`: the window has a GDI redirection surface, present it with a
+GDI blt. Same root as 11-23 (DWM gives our windows no DX redirection surface), different symptom.
+
+| d11fps windowed 640x360 (build sys b82b05a9, UMD 49749122) | sync 1 | sync 0 |
+|---|---|---|
+| blt model, today | 43.3 fps | 157.8 fps |
+| blt model, blt staging off (`HWD3D_BLT_NOREADBACK`, debug: window black) | 64.0 | 415.5 |
+| flip model | 113.8 | - |
+
+- Our blt staging (phone read-back plus the CLAIM/STAGE escapes) costs about 4 ms a frame; stack samples find the Present
+  thread in `win32u!NtGdiDdDDIEscape` from our UMD in 3 of 6.
+- The rest of the vsync-on loss is DXGI's pacing of a GDI-redirected present: about two 120 Hz refreshes a frame (64 fps)
+  even with no copy at all.
+- Windows' "optimizations for windowed games" (`SwapEffectUpgradeEnable=1`) did not upgrade the swap chain (45.5 / 160.0).
+- AIO `--cube dx11` (vsync off): 130 FPS on `hwtriton`, 700-745 on the old driver (which showed windows on a phone layer, ruled out by S3b).
+
+What a real driver does: it sets `DXGK_DRIVERCAPS.PresentationCaps.SupportSoftwareDeviceBitmaps` (bit 28; upstream viogpu3d sets
+none), win32k then gives each window a DX redirection surface (a GDISURFACE standard allocation, accepted only in an aperture
+segment, 11-23), DXGI's windowed present becomes a GPU blt into it, DWM composes it and Present(1) is paced at one refresh.
+On `hwtriton` that needs the caps bit (an upstream line) and GDISURFACE allocations backed by memory both Windows' CPU and the
+phone's GPU see (the shared heap), with the UMD's blt into them a phone GPU copy. Proposed as an experiment first; not built.
+
+### Blt staging made cheaper (2026-11-26, proposal A)
+
+Where the 4 ms went (UMD timing around each step, d11fps 640x360): CLAIM escape 0.02 ms, STAGE escape 0.03 ms, the phone
+read-back call 4.8 ms. On the phone (scanout method 3): Map 0.03 ms, the copy out of the mapped staging texture 4.8-5.2 ms:
+it read the uncached staging memory and wrote the shared read-back area one 32-bit word at a time while swapping R and B.
+What is built:
+- the phone copies each row whole into cached memory, swaps it there and copies it out whole (1.1-2.9 ms per frame);
+- the UMD sends the read-back numbered and without waiting; the FINISH that `kernel_present` waits for anyway answers with
+  that read-back's number, result, pitch and rows (`hwt_blt_commit`), and only then is the slot STAGEd. One wait per present
+  instead of two, and the frame staged is always the one being presented;
+- a surface's first blt present is read back even before the kernel has said "wanted" (it only learns that from the first
+  copy), so a program that presents once is shown.
+A first version pipelined the read-back (the previous present's frame) and was as fast, but a window then ended on the
+frame before its last one; it was replaced by the above. Test: `gpu/work/triton-out/d9fs/lastframe.c` (red frames, then
+one green, then idle; and a single green present): the window ends green, 3 of 3 each (`state-0926/bltA2/lf-*.png`).
+
+fps, windowed (UMD fcd03609, libhwd3d ab305a8f; the phone at 85-91 C):
+
+| | now | before (UMD 49749122) |
+|---|---|---|
+| d11fps blt sync 0 | 188, 180, 186 | 167, 127, 152 |
+| d11fps blt sync 1 | 46, 48, 66 | 61, 58, 44 |
+| AIO `--cube dx11` | 166, 166, 162 | 119, 126, 124 |
+
+3a counters after the runs: CLAIM_WAITS 0, CLAIM_TIMEOUTS 0, OFF_THREAD 0, UMD_STALLS 0, STALE 0, FIFO_MAX 3. Vsync on stays
+limited by the GDI-redirected pacing (section above).
+
+### Proposal B, E1: a heap memory segment stops Windows at adapter start (2026-11-26)
+
+E1 as planned: the seam offered upstream a virtio shmem window (the top 128 MiB of the desktop renderer's heap half,
+`vdev->shmem` in `virtio_device_initialize`; the phone stopped handing that range out), so upstream made its segment 2
+(memory, CPU visible, cache coherent, `FillShmemSegment`); plus the caps bit and GDISURFACE TEXTURE kinds as host blobs
+preferring segment 2. Build sys ca539f3e (sha1), UMD unchanged fcd03609, APK `gpu/work/triton-out/state-0926/gdiE1/app.apk`.
+Code: `gpu/work/triton-out/state-0926/gdiE1/e1.diff` (taken out of the tree again).
+- Live install: Windows stopped before any GDISURFACE was asked. Crash record (HW_DIAG): 0x7E, c0000005, at
+  `dxgmms2!VIDMM_GLOBAL::InitPagingProcessVaSpace+0x600` (dxgmms2 0EB9F15E/105000, RVA 0x9e0d0): a VidMm allocation
+  on the paging process's list has a null pointer at +0x40 right before `VidMmGetFullMDL`. The next boot stopped the same
+  way; the start guard then kept the driver off and the boot sync put the shipped build back (Attempts reset by hand).
+- So the win32k question was not reached. A CPU-visible memory segment that is not system memory is what VidMm (GpuMmu,
+  22621) trips on while it maps the paging process; upstream's own segment 2 has the same flags.
+- Shipped set back and checked: UMD fcd03609, DriverVer 0.1.13497.63347, Status OK, APK bltA2/app2.apk.
+
+### Proposal B, probe: win32k gives the window a DX surface on WDDM2 (2026-11-26)
+
+Probe (orchestrator option 1): the caps bit plus GDISURFACE made as upstream makes its staging surface (TYPE_3D,
+coherent, segment 1, guest pages); no segment 2. Live-installed only: sys ab961151 (sha1), DriverVer 0.1.17826.22444,
+UMD fcd03609, shipped APK. Code and debugger logs: `gpu/work/triton-out/state-0926/gdiP/` (probe.diff, dbg-p1..3.txt).
+- `DwmpDxGetWindowSharedSurface` for d11fps (blt model, Present(1), 640x360), 3 runs: 64, 62, 65 calls, every one
+  returned **0x00263005 `DWM_S_GDI_REDIRECTION_SURFACE`** ("GDI redirection surface of the top level window was
+  returned"), where the shipped build answers 0x00263008 (blt via GDI). Flags 0x11 as before.
+- Windows asked for GDISURFACE only of type 6 (`TEXTURE_CPUVISIBLE`): at start 1280x720, 1280x48, 1024x600, 1024x48,
+  16x16, 1x1 (x3), 6.3 MiB in all; then one 656x399 per d11fps window (its outer size), 11 surfaces, 9.3 MiB after 3 runs.
+- The desktop still drew, with black bands right of and above the taskbar for the length of the probe (the user saw them);
+  gone after recovery. The DWM did not die.
+- Recovery: guest restart, boot sync put the shipped build back (UMD fcd03609, DriverVer 0.1.13497.63347, Status OK).
+
+### Proposal B, E1 with the slice as the GPU's memory resource: same stop (2026-11-26)
+
+Candidate (a) for the E1 stop: our range was firmware-reserved RAM that no device owned, where upstream's is a PCI bar.
+Built: a `QWordMemory` for the slice (0x11F000000-0x126FFFFFF) in `HWGP0001`'s `_CRS` (`guest/efi/gpu_ssdt.asl`, carried
+by BOOTAA64.EFI); `CPciResources::Init` reads the first memory range of the translated resources as bar 4 (where
+QEMU puts its host-visible region) and the seam offers it as shmem only when it is exactly the slice. Code:
+`gpu/work/triton-out/state-0926/gdiR2/` (crs.diff, viogpu_pci.diff, NOTE.txt) on top of `gdiE1/e1.diff`; out of the
+tree again.
+- Windows took the resource with no conflict: Status OK, problem none, the device lists IRQ 63 and memory
+  11F000000-126FFFFFF. Windows' RAM map (`RESOURCEMAP\System Resources\Physical Memory`) has 0x100000000-0x112FFFFFF and
+  0x13F000000-... , so the slice is outside RAM before and after. Not new hardware: same instance ACPI\HWGP0001\0, first
+  install date unchanged (11-23), no driver reinstall; the shipped hwtriton started under the new `_CRS`.
+- hwgpuw (the other driver the INF can put on this device) never reads its resource list (no `CmResourceType` in
+  `gpu/guest/wddm`; it maps the heap by its fixed address), so a memory resource changes nothing for it. Reasoned from
+  code, not booted.
+- R1 `Cacheable` (BOOTAA64 58ad99c2) and R2 `Prefetchable` (BOOTAA64 687952f6), driver sys da2dd4d5, UMD fcd03609: each
+  stopped at live install and again on the next boot with **the identical record**: 0x7E, c0000005,
+  `dxgmms2+0x9e0d0` (`VIDMM_GLOBAL::InitPagingProcessVaSpace+0x600`), after 4 control commands. Whether the range is a
+  device resource or not makes no difference, which points at (c) (22621's VidMm with a CPU-visible memory segment
+  under GpuMmu; upstream is written against 26100) or at segment 2 itself, not at (a).
+- What faults: right after `MapPageTablesToVaSpace`, VidMm maps one 4 KiB page of an allocation from a per-adapter
+  list at a fixed GPU address, then `VidMmGetFullMDL` on it; the allocation's pointer at +0x40 is null.
+- Shipped set back: APK bltA2/app2.apk (BOOTAA64 9992e49d again), UMD fcd03609, DriverVer 0.1.13497.63347, Status OK,
+  the memory resource gone.
+
+### Why blt-model Present(1) runs at half the refresh (2026-11-26, shipped build)
+
+Tool: `gpu/work/triton-out/d9fs/d11time.c` (d11fps's loop plus, inside the test program only, a thread timestamping
+`D3DKMTWaitForVerticalBlankEvent`, `DwmGetCompositionTimingInfo` per present, and a ~2 ms stack sampler of the render
+thread). Build UMD fcd03609, DriverVer 0.1.13497.63347. Output: `gpu/work/triton-out/state-0926/vsync-time/`.
+
+| 120 Hz, sync 1, 3 runs | |
+|---|---|
+| fps | 52.6, 53.7, 49.5 |
+| Present p50 | 18.2-20.1 ms; vblanks per present: mostly 2, a third 3 |
+| 1. DXGI waits in `dwmapi!DwmpDxGetWindowSharedSurface` (NtWaitForSingleObject, called from dxgi+0x66644) | p50 11.8-12.7 ms; it ends p50 5.2-6.0 ms (p90 7.6) after a vblank |
+| 2. then our UMD's present: waiting for the phone's FINISH answer (`raw_recv` in `kernel_present`, 1 ms timer polls), escape, GDI blt | p50 5.7-8.2 ms (p90 11) |
+| Present returns | p50 3.4 ms after a vblank |
+
+No `D3DKMTWaitForVerticalBlankEvent`, `DwmFlush` or other wait shows in the samples. Sync 0: no dwmapi wait at all;
+Present p50 4.8 ms, 202 fps. DWM's vblank and ours are the same events (offset p50 0.2 ms); DWM's frame and refresh
+counters advance by one per present.
+
+Reading: DXGI waits until DWM has composed the window's previous update; that signal comes about 5.5 ms after the
+vblank on our stack (DWM's own frame through hwtriton and the phone). Our present path then takes about 6 ms. 5.5 + 6
+is more than one 8.3 ms refresh, so the update lands after the next vblank and DWM takes it one refresh later: two
+refreshes per present, not a missed compose point and not the vsync timer's phase (moving it moves DWM too).
+
+At 60 Hz (Battery game mode, restart; 3 runs): 58.7, 54.6, 54.5 fps, mostly one refresh per present (16.7 ms holds
+both parts), so it is not 30. One refresh per present at 120 Hz needs DWM's compose latency plus our present path
+under 8.3 ms: both are speed work (see the vsync row in `gpu/guest/triton/README.md`, open items).
+
+### x86 user-mode driver on hwtriton (2026-11-27)
+
+32-bit programs now get the hardware device: `hwtriton_umd_x86.dll`, the same `umd.cpp` built for i686 with
+`HWTRITON_UMD` (`gpu/guest/triton/umd/build.sh`), registered as `UserModeDriverNameWow` in `hwtriton.inf`. Windows on ARM
+loads no ARM code into a 32-bit process, so it is a plain i386 file running under Windows' emulator. Shipped through the
+assets: sys c11b662e, inf 74f8fc78 (DriverVer 0.1.35448.19019), UMD e23a04ba, UMD x86 a7a49e0c, stamp e25823a73624dbfd.
+Evidence: `gpu/work/triton-out/state-0926/x86c/`.
+- Layouts pinned in all three builds: `gpu/guest/triton/hw/hwlayout.h` (escape and allocation data the kernel reads),
+  `include/hw_d3d.h` (wire structs, and the Windows structs that cross whole: `HWD3D_WIRE_D3D11_SIZES`,
+  `HWD3D_WIRE_D3D9_SIZES`, checked in `umd.cpp`/`umd9.inc` and on the phone in `hwd3d.cpp`). Sizes were measured
+  for aarch64 and i686 first; all identical.
+- A 32-bit process can only use addresses below 4 GB: the kernel refuses a channel or heap mapping that ends above
+  it (`hwchannel.cpp`, counted in `HW_X_WOW_*`), the UMD refuses one with high bits set. Seen: 78 mappings, highest end
+  0x312F0000, 0 refused.
+- i686 differences fixed: hello `arch` 3, `RRF_SUBKEY_WOW6464KEY` on two registry reads, a full fence after three
+  acquire loads under the emulator (`HWD3D_X86_FENCE`), one log line when a blt present has no read-back area.
+
+| test (3 runs unless said) | result |
+|---|---|
+| 32-bit DXDiag (SysWOW64) | DDraw, D3D, AGP Enabled; "No problems found" |
+| d3d8test (x86, from `C:\HyperWin\gpu\probe`) | PASS 4/4 |
+| Borderlands: The Pre-Sequel (32-bit, DX9, windowed; a repacked copy in which Defender flags ApexFramework_x86.dll as Virus:Win32/Floxif.H, so every Borderlands number here was taken on a possibly altered copy) | main menu 3/3; 3.6-7.3 fps (UMD profile log), bound by the windowed D3D9 read-back (one HWD3D9_READ wait of 120-190 ms a frame); MemAvailable 513-683 MB before, down to about 80-230 MB at the menu; `:games` never killed |
+| Borderlands killed at its menu | the channel and its grant come back (CHAN_BUSY 2 -> 1), `:games` alive, desktop draws |
+| d9time x86 vs ARM64 (fps): windowed vsync off / on, fullscreen off / on, windowed 500 draws | 202-213 vs 210-228 / 26-27 vs 26-28 / 218-230 vs 240-246 / 116-118 vs 118 / 65-69 vs 65-68 |
+| x86 driver's own code on the render thread | 0.1-1.4% (the rest is waiting for the phone or in Windows) |
+
+No regressions on the 64-bit side: DXDiag three lines Enabled 3/3, d11fps blt sync 0 201/194/207 and sync 1 45/44/49, AIO
+`--cube dx11` 172/170/175, flip 112.0/114.5/112.5, fullscreen D3D9 vsync 116.4-116.7 with no lost device, lastframe red30
+and single-present green 3/3, STALE 0, UMD_STALLS 0, Stickman to its menu 3/3 (13.6-14.7 fps there, as on 11-26; a first reading of 44-47 left out the FINISH wait), desktop and Start menu
+normal, boot sync installed the package and the second boot was silent.
 
 ### Reading window bitmaps: where it is parked (2026-11-23)
 
@@ -890,9 +1050,16 @@ Recorded on Pixel 6 Pro (`1C231FDEE004NA`) against the fresh `tiny11a64 r1.iso` 
 - **VSync ON (`26–27 FPS`) root-cause update (2026-11-23)**:
   - Live `hwgpuw.sys` runs in WDDM 1.3 (`dxgmms1.sys`, `Wddm2` unset). The earlier `SupportSoftwareDeviceBitmaps` (`PresCapsOr=0x10000000`) test eliminated the 30 ms `DwmpDxGetWindowSharedSurface` timeout but produced black GDI windows because `pfnLockCb` returned `E_INVALIDARG`.
   - Root cause found in `gpu/guest/wddm/hwgpuw.c:1012,1032`: the Aperture segment sets `Flags.Aperture = 1` **and** `Flags.CpuVisible = 1` with `CpuTranslatedAddress = 0`. In WDDM 1.3, `Aperture + CpuVisible` tells `dxgmms1` to map a physical PCI BAR at `CpuTranslatedAddress`; clearing `d->Flags.CpuVisible = 0` on the Aperture segment (while keeping `ai->Flags.CpuVisible = 1` on `HWW_ALLOC_SHADOW` allocations) lets `dxgmms1` map the allocation's system-memory backing pages on `pfnLockCb`. Shippable fix plan (pending user install authorization): (1) `hwgpuw.c` Aperture `CpuVisible=0` + `SupportSoftwareDeviceBitmaps=1`; (2) `umd.cpp` `pfnLockCb` GDI bitmap sync + `notify_dwm` layer present; (3) `hwidd.cpp` debounce `phone_hz()` + `hwd3d.cpp` `hole_targets` eviction so DWM composes cleanly at the selected 60/120 Hz refresh without swapchain churn or memory exhaustion.
-- **Borderlands: The Pre-Sequel (D3D9) — open (awaiting guest redist install authorization)**:
-  - `BorderlandsPreSequel.exe` exits immediately with `0xC0000135` (`STATUS_DLL_NOT_FOUND`) because `C:\Windows\SysWOW64` lacks the DirectX 9 (`d3dx9_43.dll`, `xinput1_3.dll`, etc.) and VC++ 2010 x86 (`msvcr100.dll`, `msvcp100.dll`) runtimes on the fresh `tiny11a64` install.
-  - `P:\Download\Borderlands - The Pre-Sequel - Remastered\_Redist\dxwebsetup.exe` is present. Windowed/fullscreen visibility, Alt-Tab, desktop recovery, query gate off/on, and matched Winlator comparison remain open in Phase 0 pending those runtimes.
+- **Borderlands: The Pre-Sequel (D3D9) — legacy DLL startup issue bypassed; GPU capability error remains**:
+  - User troubleshooting steps are collected in [Installing legacy DirectX components on Windows on Arm](LEGACY-DIRECTX-ON-ARM.md).
+  - Before installing the optional legacy components, `BorderlandsPreSequel.exe` exited with `0xC0000135` (`STATUS_DLL_NOT_FOUND`) because the fresh `tiny11a64` guest lacked DirectX 9 (`d3dx9_43.dll`, etc.) and VC++ 2010 x86 (`msvcr100.dll`, `msvcp100.dll`) runtimes. The June 2010 DirectX package does not include the VC++ runtime.
+  - **Microsoft's documented DirectX route:** download the [DirectX End-User Runtimes (June 2010)](https://www.microsoft.com/en-us/download/details.aspx?id=8109), extract `directx_Jun2010_redist.exe` to a temporary directory, and run the extracted `DXSETUP.exe`. This deploys legacy side-by-side components; it does not update the Windows DirectX runtime. The Microsoft download page does not list Windows on ARM among its supported operating systems.
+  - **ARM64 deployment result (Pixel 6 Pro VM, 2026-11-24):** the signed Microsoft package extracted successfully and `DXSETUP.exe /silent` (GuestAgent SYSTEM session) exited `0`, but the install log showed only x64 INF processing and the needed x86 DLLs remained absent from `SysWOW64`. This matches the gap in the Download Center page: its listed supported OSes are legacy Windows versions and do not include Windows 10/11 or ARM. Microsoft separately documents that emulated x86 apps can use DirectX 9–12 on Arm; that is distinct from this legacy optional-component installer. See [Microsoft's x86-on-Arm troubleshooting](https://learn.microsoft.com/en-us/windows/arm/apps-on-arm-troubleshooting-x86) and [DirectX setup guidance](https://learn.microsoft.com/en-us/windows/win32/dxtecharts/directx-setup-for-game-developers).
+  - **Tested x86 fallback (2026-11-25):** extracted the required x86 CABs from that same official Microsoft package and copied the DLLs into `C:\Windows\SysWOW64`: `d3dx9_43.dll`, `D3DCompiler_43.dll`, `xactengine3_7.dll`, `XAudio2_7.dll`, `XAPOFX1_5.dll`, and `X3DAudio1_7.dll`. `xinput1_3.dll` was already present. A follow-up launch passed the missing-DLL failure and reported that the video device does not support alpha blending with floating-point render targets (`D3DFMT_A16B16G16R16F`); it did **not** reach the game screen. The user reports the game previously reached its game screen, so this new GPU capability failure still needs comparison against the earlier build/configuration before calling it a regression. Treat CAB extraction and manual placement as a tested workaround for this guest, **not Microsoft's documented installer path**; use only CABs extracted from Microsoft's signed redistributable, keep x86 DLLs in the x86 system directory, and avoid third-party DLL download sites. A current community example uses a script to extract official CABs and copy DLLs to `System32`/`SysWOW64` when DXSETUP fails, but it is not ARM-specific or Microsoft-supported: [Install-DXLegacy](https://github.com/Cooleem/Install-DXLegacy).
+  - **What other Windows-on-Arm users report:** one Surface Pro 11 thread reports both a game-provided prerequisite installer and Microsoft's web installer failing; replies suggest running the game's own `DXSETUP`, bypassing the launcher, or manually copying DLLs. The thread does not establish a general Windows-on-Arm defect, and its manual-copy success report uses DLLs downloaded from unspecified sites, which we do not recommend. [Reddit report](https://www.reddit.com/r/techsupport/comments/1spnp9f/directx_runtime_download_loop_making_it_unable_to/).
+  - Wine-based environments can supply their own built-in implementations (for example, [Wine's D3DX9 43 module](https://github.com/wine-mirror/wine/tree/master/dlls/d3dx9_43) and [XAudio 2.7 module](https://github.com/wine-mirror/wine/tree/master/dlls/xaudio2_7)); [Winetricks](https://github.com/Winetricks/winetricks/blob/master/files/verbs/all.txt) also has verbs for native legacy Microsoft DLLs. That Wine-prefix setup is distinct from installing components into this Windows guest.
+  - For troubleshooting, start with Microsoft's extracted June 2010 package and its `DXSETUP.exe` (the documented DirectSetup path); on this ARM64 guest that installer returned exit code `0` but did not populate the x86 DLLs. Verify the specific missing DLL and architecture after setup rather than relying on installer exit code or `dxdiag`. If a game installer supplies its own DirectX prerequisite folder, use that first. The signed-package CAB workaround above is the tested fallback for this guest. The game's `_Redist\dxwebsetup.exe` is also present but has not been tested here.
+  - Windowed/fullscreen visibility, Alt-Tab, desktop recovery, query gate off/on, and matched Winlator comparison remain open in Phase 0.
 - **Phase 0 active display topology, AIO x64 fixed 60 vs 120 Hz VSync-ON, overlap, and cache A/B baseline control (2026-11-23, existing APK `3f5c94da...`, zero installs)**:
   - **Windows active display topology** (`QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)` in desktop session): 1 active path — `Path[0]: srcLUID=00000000:0000b0f0`, `srcId=0`, `gdi=\\.\DISPLAY2`, `tgtId=256`, `monitor='HyperWin'`, `adapter='\\?\ROOT#DISPLAY#0000#{...}'`, `primary=1`, `1280x720@120.000Hz` (or `60.000Hz` when pinned). Registry: `IddRender=1`, `HWD3D_SYSTEM=dwm.exe,WUDFHost.exe`, `Wddm2` unset (WDDM 1.3 `dxgmms1.sys`).
   - **Loaded guest modules in `AIO-Graphics-Test-64bit.exe`** (PID `1492`, correlated with `:games` `channel 3` DXVK-Sarek + Vortek): `C:\Windows\SYSTEM32\d3d11.dll`, `dxgi.dll`, `d3dcompiler_47.dll`, `vulkan-1.dll`, `OPENGL32.dll`, and `C:\Windows\System32\DriverStore\FileRepository\hwgpuw.inf_arm64_c31da10979cf6732\hwd3d_umd.dll`. Zero WARP (`d3d10warp.dll`) loaded.
@@ -957,3 +1124,47 @@ Recorded on Pixel 6 Pro (`1C231FDEE004NA`) against the fresh `tiny11a64 r1.iso` 
 
 
 
+
+## Borderlands: a render pass per draw (2026-11-27)
+
+Borderlands' main menu went from 3-4 fps to 21-28 fps. The cause and the fix, so the next hunt starts here.
+
+- **Cause.** Our D3D9 driver keeps a phone-side stand-in for each of a program's system-memory vertex and index
+  buffers, and before every draw sends the range that draw reads (`umd9.inc`, `sync_sysmem`). The phone wrote it into
+  a usage-0 DEFAULT buffer, which DXVK keeps in "buffer" map mode: every write became a `copyBuffer` into a GPU-only
+  buffer, and a copy has to end the render pass. Borderlands drew 2,600 times a second, so it got 2,600 render passes,
+  and on Mali every render pass is a round trip through Arm's job builder (`mali-cmar-backe`) and the GPU.
+- **Symptom, not cause.** That job builder ran only on the little cores and the GPU sat at its lowest clock. Moving
+  the thread to the big cores (a performance hint session, `debug.hwd3d.boost`) changed nothing: the round trips were
+  the limit, not the core.
+- **Fix.** The driver marks the stand-ins (`hwd3d9_res.lockable = HWD3D9_LOCKABLE_SHADOW`, `include/hw_d3d.h`). The
+  phone makes them DYNAMIC | WRITEONLY, so DXVK maps them directly, and writes them without a copy (`hwd3d9.inc`,
+  `HWD3D9_WRITE`). Bytes that did not change are skipped. A write that overlaps what was written since the last
+  rename renames the buffer (DISCARD), and the new name is filled with the whole buffer as last written, so an
+  earlier draw never sees its vertices change and a draw that reads beyond its declared range still finds the latest
+  vertices. Above 64 MB there is no copy, and such a buffer is renamed at its first write after each draw.
+- **Check.** `gpu/work/triton-out/d9fs/d9range.c` (`d9range-x86.exe`, `d9range-a64.exe`; `d9reset-*` adds a device
+  Reset): a 2 MB system-memory buffer, a draw whose vertices were written earlier and not again, a DrawIndexedPrimitive
+  whose NumVertices understates its indices, and a rewrite of vertices an earlier draw used. The first version of the
+  fix (a rename at every draw's first write, a copy only below 1 MB) fails it, and the current one passes.
+- **Mismatched driver and phone** (the boot sync can leave them apart for one start). An older phone reads the new
+  value 2 as plain "lockable", which it uses only for render targets, never for buffers. A newer phone given an older
+  driver sees lockable 1 and keeps the old copy path. Slow either way, never wrong.
+
+### Tools for finding where a frame waits on the phone
+
+- **DXVK counters**: `adb shell setprop debug.hwd3d.dxvkstats 1` before the game starts (read once per process).
+  logcat tag `dxvk-stats` prints per device, every 2 s: submits, draws, render passes, barriers, GPU and CS syncs.
+  Draws close to render passes is the shape to look for. Tag `dxvk-spill` prints the callers that end render passes,
+  as `count@caller<caller's caller`, offsets into `libdxvk_d3d9_builtin.so`. Resolve them with `llvm-addr2line -f -C -e`
+  on the unstripped build in `hyperwin-dxvk/work/build-sarek-v1.14.1-builtin/src/d3d9/` (use offset - 4).
+- **simpleperf does not run** on this phone's build (perf_event_open is refused for the app, even through run-as with
+  `security.perf_harden 0`).
+- **perfetto works from the shell.** A config with ftrace `sched/sched_switch`, `sched/sched_waking`,
+  `power/gpu_frequency` and `gpu_mem/gpu_mem_total`, 6 s, then `trace_processor` on the Mac
+  (`curl -L https://get.perfetto.dev/trace_processor`). `thread_state` with `waker_utid` says who wakes a thread. Here,
+  `mali_jd_thread` (job done) waking `mali-cmar-backe` 2,500 times a second was the round trip. `gpu_mem_total`
+  swinging by 2 MB thousands of times a second is the kernel's per-job heap.
+- **Thread states without a profiler**: under `run-as dev.hyperwin.app`, `/proc/<pid>/task/*/stat` gives each thread's
+  state, CPU time and last CPU (field 39). Sampling it shows which thread runs where. `/proc/*/syscall` and `wchan`
+  are closed.

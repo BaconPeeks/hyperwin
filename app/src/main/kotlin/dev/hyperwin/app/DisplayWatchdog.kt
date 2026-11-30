@@ -16,6 +16,7 @@ import java.io.File
 object DisplayWatchdog {
     private const val WAIT_MS = 45_000L
     private const val KEY = "HKLM\\SOFTWARE\\HyperWin\\Gpu"
+    private const val NO_IDD_MONITOR = "HKLM\\SYSTEM\\CurrentControlSet\\Services\\hwgpuw\\Parameters /v Display /t REG_DWORD /f"
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var startedAt = 0L
     @Volatile private var armed = false
@@ -74,9 +75,11 @@ object DisplayWatchdog {
         GuestAgent.exec("cmd /c echo === FALLBACK %DATE% %TIME% === >> C:\\ProgramData\\HyperWin\\watchdog-fallback.log & " +
             "C:\\HyperWin\\gpu\\dispinfo.exe >> C:\\ProgramData\\HyperWin\\watchdog-fallback.log 2>&1 & " +
             "powershell -NoProfile -Command \"Get-Content C:\\ProgramData\\HyperWin\\idd.log -Tail 25\" >> C:\\ProgramData\\HyperWin\\watchdog-fallback.log 2>&1 & " +
-            "reg add $KEY /v IddRender /t REG_DWORD /d 0 /f & pnputil /restart-device ROOT\\DISPLAY\\0000 & " +
+            // hwidd adds no monitor while the GPU is the screen (gpu-install.cmd): give it one back for this start.
+            "reg add $KEY /v IddRender /t REG_DWORD /d 0 /f & reg add $NO_IDD_MONITOR /d 0 /f & " +
+            "pnputil /restart-device ROOT\\DISPLAY\\0000 & " +
             // Only this start runs on the software screen; the next one tries the GPU again.
-            "ping -n 21 127.0.0.1 >nul & reg add $KEY /v IddRender /t REG_DWORD /d 1 /f")
+            "ping -n 21 127.0.0.1 >nul & reg add $KEY /v IddRender /t REG_DWORD /d 1 /f & reg add $NO_IDD_MONITOR /d 1 /f")
         main.post { Toast.makeText(ctx, "The display didn't load. Switched to the software display.", Toast.LENGTH_LONG).show() }
     }
 }

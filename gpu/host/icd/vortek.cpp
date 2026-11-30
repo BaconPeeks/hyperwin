@@ -11,7 +11,7 @@
 // Vortek's SPIR-V passes run unchanged: its shader_inspector.c is built into this library
 // (clip distance, image bound checks on Mali with DXVK, point size export and in/out sizes for
 // DXVK after 2.3.1). Vertex and fragment modules are kept as code until a pipeline needs them,
-// because the scaled-format fix depends on the pipeline's vertex input.
+// because the scaled-format rewrite depends on the pipeline's vertex input.
 //
 // BC textures: Vortek decodes BC1 to BC5 on the CPU. bcn_layer, loaded under this wrapper,
 // decodes BC1 to BC7 on the GPU instead (see bcn.cpp for why copy2 is turned into copy).

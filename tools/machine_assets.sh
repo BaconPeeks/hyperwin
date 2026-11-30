@@ -62,7 +62,8 @@ mkdir -p "$OUT/guest/gpu/cpu-performance"
 cp "$ROOT/build/hwcpufreq/hwcpufreq.sys" "$ROOT/guest/drivers/hwcpufreq/toggle.ps1" "$OUT/guest/gpu/cpu-performance/"
 # The render-only GPU adapter's package (wddm/README.md): driver, INF, and the Vulkan driver the INF
 # registers. Built here when its sources changed (the WDK headers are fetched into gpu/work, never kept).
-for f in "$ROOT"/gpu/guest/wddm/hwgpuw.c "$ROOT"/gpu/guest/wddm/hwgpuw.inf "$ROOT"/gpu/guest/wddm/hwdisplay.inc "$ROOT"/include/hw_wddm.h "$ROOT"/gpu/include/hwgpu_ring.h "$ROOT"/gpu/guest/hwd3d/umd.cpp "$ROOT"/gpu/guest/hwd3d/umd9.inc "$ROOT"/gpu/guest/hwd3d/umd12.inc "$ROOT"/gpu/guest/hwd3d/wire.h; do
+for f in "$ROOT"/gpu/guest/wddm/hwgpuw.c "$ROOT"/gpu/guest/wddm/hwgpuw.inf "$ROOT"/gpu/guest/wddm/hwdisplay.inc "$ROOT"/include/hw_wddm.h "$ROOT"/gpu/include/hwgpu_ring.h "$ROOT"/gpu/guest/hwd3d/umd.cpp "$ROOT"/gpu/guest/hwd3d/umd9.inc "$ROOT"/gpu/guest/hwd3d/umd12.inc "$ROOT"/gpu/guest/hwd3d/wire.h \
+  "$ROOT"/gpu/work/out/vulkan_hwgpu.dll "$ROOT"/gpu/work/out/vulkan_hwgpu_x86.dll; do
   [ "$ROOT/build/hwgpuw/pkg/hwgpuw.sys" -nt "$f" ] || { sh "$ROOT/gpu/guest/wddm/build.sh" >/dev/null; break; }
 done
 mkdir -p "$OUT/guest/gpu/hwgpuw"
@@ -78,14 +79,38 @@ cp "$ROOT"/build/hwidd/pkg/* "$OUT/guest/gpu/hwidd/"
 [ "$ROOT/build/hwusbraw/hwusbraw.sys" -nt "$ROOT/guest/drivers/hwusbraw/hwusbraw.c" ] || sh "$ROOT/guest/drivers/hwusbraw/build.sh" >/dev/null
 mkdir -p "$OUT/guest/gpu/usb"
 cp "$ROOT/build/hwusbraw/hwusbraw.sys" "$OUT/guest/gpu/usb/"
-# usbip-win2 (BSD-2-Clause), the virtual USB host controller for Windows, and the watcher that attaches phone devices.
+# usbip-win2 (BSD-2-Clause), the virtual USB host controller for Windows, which the app tells to attach phone devices.
 [ -f "$ROOT/build/dl/USBip-0.9.8.1-arm64.exe" ] || curl -sL -o "$ROOT/build/dl/USBip-0.9.8.1-arm64.exe" https://github.com/vadimgrn/usbip-win2/releases/download/v.0.9.8.1/USBip-0.9.8.1-arm64.exe
 cp "$ROOT/build/dl/USBip-0.9.8.1-arm64.exe" "$OUT/guest/gpu/usb/usbip-setup.exe"
-perl -pe 's/\r?\n/\r\n/' "$ROOT/guest/drivers/hwusbraw/usbwatch.ps1" > "$OUT/guest/gpu/usb/usbwatch.ps1"
 for f in install-usb.cmd remove-usb.cmd; do perl -pe 's/\r?\n/\r\n/' "$ROOT/guest/drivers/hwusbraw/$f" > "$OUT/guest/gpu/usb/$f"; done
-# Makes the HyperWin screen the only display once, at first logon (guest/tools/dispset.c).
-[ "$ROOT/build/dispset.exe" -nt "$ROOT/guest/tools/dispset.c" ] || "$ROOT/build/third_party/win/llvm-mingw/bin/aarch64-w64-mingw32-clang" -O2 "$ROOT/guest/tools/dispset.c" -o "$ROOT/build/dispset.exe" -luser32
-cp "$ROOT/build/dispset.exe" "$OUT/guest/gpu/"
+# HyperWin Manager, the notification-area program that starts it at sign-in (guest/manager).
+TESTCERT="$ROOT/build/testcert" sh "$ROOT/guest/manager/build.sh" >/dev/null
+cp "$ROOT/build/manager/hwmanager.exe" "$OUT/guest/gpu/"
+# The Triton display driver (gpu/guest/triton): prefer a complete candidate package from build.sh +
+# umd/build.sh; otherwise keep using the last known-good package. TRITON_PKG can select either explicitly.
+TRITON=${TRITON_PKG:-}
+if [ -z "$TRITON" ]; then
+  CANDIDATE=$ROOT/gpu/work/triton-out/pkg
+  if [ ! -f "$CANDIDATE/hwopengl.dll" ] || [ ! -f "$CANDIDATE/hwopengl_x86.dll" ] || \
+     [ ! -f "$CANDIDATE/hwgladio.dll" ] || [ ! -f "$CANDIDATE/hwgladio_x86.dll" ] || \
+     [ ! -f "$CANDIDATE/libgallium_wgl.dll" ] || [ ! -f "$CANDIDATE/libgallium_wgl_x86.dll" ] || \
+     [ ! -f "$CANDIDATE/hwtriton.inf" ]; then
+    bash "$ROOT/gpu/guest/triton/umd/build.sh" >/dev/null
+  fi
+  TRITON=$CANDIDATE
+fi
+if [ -f "$TRITON/hwtriton.inf" ]; then
+  mkdir -p "$OUT/guest/gpu/hwtriton"
+  cp "$TRITON/hwtriton.inf" "$TRITON/hwtriton.sys" "$TRITON/hwtriton_umd.dll" "$TRITON/hwtriton_umd_x86.dll" "$OUT/guest/gpu/hwtriton/"
+  for f in vulkan_hwgpu.dll vulkan_hwgpu.json vulkan_hwgpu_x86.dll vulkan_hwgpu_x86.json \
+      hwopengl.dll hwopengl_x86.dll hwgladio.dll hwgladio_x86.dll libgallium_wgl.dll libgallium_wgl_x86.dll; do
+    if [ -f "$TRITON/$f" ]; then
+      cp "$TRITON/$f" "$OUT/guest/gpu/hwtriton/"
+    elif [ -f "$OUT/guest/gpu/hwgpuw/$f" ]; then
+      cp "$OUT/guest/gpu/hwgpuw/$f" "$OUT/guest/gpu/hwtriton/"
+    fi
+  done
+fi
 # Phone storage as drives: the kernel mapper, the WinFsp service, and the WinFsp installer.
 for f in "$ROOT/guest/files/hwfiles.c" "$ROOT/guest/files/hwfiles_drv.c" "$ROOT/include/hw_files.h" "$ROOT/include/hw_abi.h"; do
   [ "$ROOT/build/files/hwfiles.exe" -nt "$f" ] && [ "$ROOT/build/files/hwfiles.sys" -nt "$f" ] || { sh "$ROOT/guest/files/build.sh" >/dev/null; break; }
@@ -95,16 +120,24 @@ cp "$ROOT/build/files/hwfiles.exe" "$ROOT/build/files/hwfiles.sys" "$ROOT/build/
 for f in "$ROOT"/gpu/guest/hwd3d/* "$ROOT/gpu/host/hwd3d/gen_thunks.py" "$ROOT/include/hw_d3d.h"; do
   [ "$ROOT/gpu/work/out/dx/hwd3d/d3d11.dll" -nt "$f" ] || { bash "$ROOT/gpu/guest/hwd3d/build.sh" >/dev/null; break; }
 done
-# DXVK, vkd3d-proton, Zink and HwD3D, which use.cmd puts beside a program (Send To in Explorer).
+# vkd3d-proton (with DXVK's dxgi) and HwD3D are packaged for use.cmd. OpenGL uses the WDDM-registered Zink or Gladio ICD.
 cp -R "$ROOT/gpu/work/out/dx" "$OUT/guest/gpu/"
-rm -rf "$OUT/guest/gpu/dx/test"   # developer test programs stay out of the app
+rm -rf "$OUT/guest/gpu/dx/test" "$OUT/guest/gpu/dx/dxvk" "$OUT/guest/gpu/dx/sarek"   # test programs stay out, and no DXVK layer
 perl -pe 's/\r?\n/\r\n/' "$ROOT/gpu/guest/dx/use.cmd" > "$OUT/guest/gpu/dx/use.cmd"
 cp "$ROOT/gpu/guest/dx/hasmanifest.ps1" "$OUT/guest/gpu/dx/hasmanifest.ps1"
+# GPU PhysX's Windows side (physx/, built by its own thread, frozen with their sha256 in gpu/work/physx): use.cmd and
+# the stand-in DLLs it puts beside a 32-bit game. They arrive in C:\HyperWin\gpu\physx and nowhere else.
+PHYSX="${PHYSX_DIR:-$ROOT/gpu/work/physx}"
+if [ -f "$PHYSX/guest/use.cmd" ]; then
+  mkdir -p "$OUT/guest/gpu/physx"
+  cp "$PHYSX/guest/nvcuda.dll" "$PHYSX/guest/cudart32_65.dll" "$PHYSX/guest/nvapi.dll" "$OUT/guest/gpu/physx/"
+  perl -pe 's/\r?\n/\r\n/' "$PHYSX/guest/use.cmd" > "$OUT/guest/gpu/physx/use.cmd"
+fi
 # guest/ lands in C:\HyperWin. Batch files need CRLF line ends.
 for f in "$ROOT"/tools/offline/guest/*.cmd; do
   perl -pe 's/\r?\n/\r\n/' "$f" > "$OUT/guest/$(basename "$f")"
 done
-# The app compares this with machine.guestStamp and offers to patch Windows offline before boot when they differ.
+# The app compares this with Windows' own copy at every start and sends what differs (GuestAgent.syncDrivers).
 STAMP=$(cd "$OUT" && { find ./drivers ./guest -type f ! -name stamp.txt; } | LC_ALL=C sort | xargs shasum | shasum | cut -c1-16)
 printf '%s\r\n' "$STAMP" > "$OUT/guest/gpu/stamp.txt"
 find "$OUT" -type f | sort

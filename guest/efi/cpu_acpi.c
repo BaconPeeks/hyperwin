@@ -11,6 +11,8 @@
 #include "hw_abi.h"
 #include "osc_ssdt.h"   /* generated from guest/efi/osc_ssdt.asl: grants Windows CPPC */
 #include "gpu_ssdt.h"   /* generated from guest/efi/gpu_ssdt.asl: the GPU device and its interrupt */
+#include "battery_ssdt.h"   /* generated from guest/efi/battery_ssdt.asl: the phone's battery and charger */
+_Static_assert(HW_WINDOW_PA + HW_BATTERY == 0x137C00000ull, "battery_ssdt.asl has this address");
 
 typedef uint64_t (*efi_fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 
@@ -257,10 +259,14 @@ static uint32_t discover_virt_cpufreq(void *system, struct hw_header *h)
 }
 
 /* The MADT's enabled GIC CPU interfaces, as ACPI processor UIDs.
- * When eff_class != NULL and its count matches the enabled GICC entries, also writes each
- * GICC's ProcessorPowerEfficiencyClass (ACPI 6.0+ offset 76) and updates the MADT checksum. */
-static uint32_t processor_uids(void *system, uint32_t *uid, uint32_t max,
-                               const uint8_t *eff_class, uint32_t eff_count)
+ * When enable_mask != 0, disables any GICC entry i > 0 whose bit is clear in enable_mask so
+ * Windows only boots the requested subset of cores (CPU 0 / BSP is always kept enabled).
+ * When eff_class != NULL and its count matches the original enabled GICC count, also writes each
+ * kept GICC's ProcessorPowerEfficiencyClass (ACPI 6.0+ offset 76) and updates the MADT checksum.
+ * Records each kept entry's original host CPU index in orig_idx[] for per-CPU _CPC lookup. */
+static uint32_t processor_uids(void *system, uint32_t *uid, uint32_t *orig_idx, uint32_t max,
+                               const uint8_t *eff_class, uint32_t eff_count,
+                               uint64_t enable_mask, uint32_t *total_out)
 {
     static const uint8_t acpi20[16] = {
         0x71, 0xe8, 0x68, 0x88, 0xf1, 0xe4, 0xd3, 0x11, 0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81
@@ -268,7 +274,7 @@ static uint32_t processor_uids(void *system, uint32_t *uid, uint32_t max,
     uint64_t n = *(uint64_t *)((uint8_t *)system + 0x68), i, xsdt = 0, count;
     uint8_t *tables = *(uint8_t **)((uint8_t *)system + 0x70);
     uint8_t *madt = 0;
-    uint32_t madt_len = 0, found = 0;
+    uint32_t madt_len = 0, found = 0, kept = 0;
     for (i = 0; i < n && i < 64 && !xsdt; ++i)
         if (guid_is(tables + i * 24, acpi20)) {
             const uint8_t *rsdp = *(const uint8_t **)(tables + i * 24 + 16);
@@ -285,15 +291,31 @@ static uint32_t processor_uids(void *system, uint32_t *uid, uint32_t max,
         madt_len = len;
         for (off = 44; off + 2 <= len && t[off + 1]; off += t[off + 1]) {
             if (t[off] == 0x0b && t[off + 1] >= 16 && (*(const uint32_t *)(t + off + 12) & 1) && found < max)
-                uid[found++] = *(const uint32_t *)(t + off + 8);
+                found++;
         }
     }
-    if (madt && madt_len >= 44 && eff_class && eff_count == found && found > 1) {
+    if (total_out) *total_out = found;
+    if (madt && madt_len >= 44 && found > 0) {
         uint32_t off, idx = 0, patched = 0;
+        int use_eff = eff_class && eff_count == found && found > 1;
         for (off = 44; off + 2 <= madt_len && madt[off + 1]; off += madt[off + 1]) {
-            if (madt[off] == 0x0b && madt[off + 1] >= 77 && (*(const uint32_t *)(madt + off + 12) & 1) && idx < found) {
-                madt[off + 76] = eff_class[idx];
-                patched = 1;
+            if (madt[off] == 0x0b && madt[off + 1] >= 16 && (*(const uint32_t *)(madt + off + 12) & 1) && idx < found) {
+                int keep = (!enable_mask || idx == 0 || (idx < 64 && ((enable_mask >> idx) & 1ULL)));
+                if (keep) {
+                    if (kept < max) {
+                        uid[kept] = *(const uint32_t *)(madt + off + 8);
+                        if (orig_idx) orig_idx[kept] = idx;
+                        kept++;
+                    }
+                    if (use_eff && madt[off + 1] >= 77) {
+                        madt[off + 76] = eff_class[idx];
+                        patched = 1;
+                    }
+                } else {
+                    /* Clear Enabled (bit 0) and OnlineCapable (bit 1) so Windows skips this vCPU. */
+                    *(uint32_t *)(madt + off + 12) &= ~3u;
+                    patched = 1;
+                }
                 idx++;
             }
         }
@@ -304,7 +326,7 @@ static uint32_t processor_uids(void *system, uint32_t *uid, uint32_t max,
             madt[9] = (uint8_t)(0x100 - (sum & 0xff));
         }
     }
-    return found;
+    return kept;
 }
 
 static void checksum(uint8_t *t, uint32_t size)
@@ -369,28 +391,30 @@ int64_t HyperwinInstallCpuSsdt(void *system)
         0xdd, 0x6b, 0xe0, 0xff, 0x07, 0x61, 0xa6, 0x46, 0x7b, 0xb2, 0x5a, 0x9c, 0x7e, 0xc5, 0x27, 0x5c
     };
     static uint8_t table[36 + 64 * 420], body[sizeof table];
-    static uint32_t uid[HW_CPPC_MAX_CPUS];
+    static uint32_t uid[HW_CPPC_MAX_CPUS], orig_idx[HW_CPPC_MAX_CPUS];
     struct hw_header *h = (struct hw_header *)HW_WINDOW_PA;
     void *bs = *(void **)((uint8_t *)system + 0x60), *protocol = 0;
-    uint32_t cpus, i, size, sum = 0, mhz;
+    uint32_t cpus, total_cpus = 0, i, size, sum = 0, mhz;
     uint64_t key = 0;
     uint8_t *p;
     if (h->magic[0] != 'H' || h->magic[1] != 'Y' || h->header_bytes < sizeof *h || !h->cpu_mhz) return -1;
     discover_virt_cpufreq(system, h);
     mhz = h->cpu_mhz;
-    cpus = processor_uids(system, uid, HW_CPPC_MAX_CPUS,
+    cpus = processor_uids(system, uid, orig_idx, HW_CPPC_MAX_CPUS,
                           h->cpu_topo_count > 1 ? h->cpu_eff_class : 0,
-                          h->cpu_topo_count);
+                          h->cpu_topo_count, h->cpu_enable_mask, &total_cpus);
     if (!cpus) return -2;
     p = body + 16;                                        /* devices first, then wrapped in Scope */
     p = put(p, "\\_SB_", 5);
     for (i = 0; i < cpus; ++i) {
+        uint32_t host_i = orig_idx[i];
         uint32_t perf_high = PERF, perf_low = PERF_LOW;
         uint32_t max_mhz = mhz, min_mhz = mhz * PERF_LOW / PERF;
-        if (h->cpu_topo_count == cpus && cpus > 1 && h->cpu_capacity[i] >= 2 && h->cpu_max_mhz[i] > 0) {
-            perf_high = h->cpu_capacity[i];
-            max_mhz = h->cpu_max_mhz[i];
-            min_mhz = h->cpu_min_mhz[i];
+        if (h->cpu_topo_count == total_cpus && total_cpus > 1 && host_i < total_cpus &&
+            h->cpu_capacity[host_i] >= 2 && h->cpu_max_mhz[host_i] > 0) {
+            perf_high = h->cpu_capacity[host_i];
+            max_mhz = h->cpu_max_mhz[host_i];
+            min_mhz = h->cpu_min_mhz[host_i];
             if (min_mhz == 0 || min_mhz >= max_mhz) min_mhz = max_mhz > 10 ? max_mhz / 10 : 1;
             perf_low = perf_high * min_mhz / max_mhz;
             if (perf_low == 0) perf_low = 1;
@@ -423,6 +447,13 @@ int64_t HyperwinInstallCpuSsdt(void *system)
         if ((*(efi_fn *)protocol)((uint64_t)protocol, (uint64_t)osc, sizeof osc, (uint64_t)&key, 0, 0)) return -5;
         key = 0;
         if ((*(efi_fn *)protocol)((uint64_t)protocol, (uint64_t)pcct, n, (uint64_t)&key, 0, 0)) return -6;
+        {
+            /* Without the battery Windows works as before, so a refusal is not an error. */
+            static uint8_t battery[sizeof HyperwinBatterySsdt];
+            for (i = 0; i < sizeof battery; ++i) battery[i] = HyperwinBatterySsdt[i];
+            key = 0;
+            (*(efi_fn *)protocol)((uint64_t)protocol, (uint64_t)battery, sizeof battery, (uint64_t)&key, 0, 0);
+        }
 #ifdef HWGPU_ACPI_DEVICE   /* guest/efi/gpu_ssdt.asl: off until the driver takes that device (wddm/README.md) */
         static uint8_t gpu[sizeof HyperwinGpuSsdt];
         for (i = 0; i < sizeof gpu; ++i) gpu[i] = HyperwinGpuSsdt[i];

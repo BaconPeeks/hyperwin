@@ -71,16 +71,27 @@ rem Older installs also created a synthetic ROOT adapter. Remove it so the singl
 set "GPUID=ACPI\HWGP0001"
 powershell -NoProfile -ExecutionPolicy Bypass -File %G%\install-driver.ps1 hwaudio Root\HwAudio %IFCHG% || set "ERR=1"
 powershell -NoProfile -ExecutionPolicy Bypass -File %G%\install-driver.ps1 hwhid Root\HwHid %IFCHG% || set "ERR=1"
-powershell -NoProfile -ExecutionPolicy Bypass -File %G%\install-driver.ps1 hwgpuw %GPUID% %IFCHG% || set "ERR=1"
+rem The display driver: Triton (gpu/guest/triton) when this app carries it, the older hwgpuw otherwise. Both serve
+rem ACPI\HWGP0001, and -Service makes a Windows that went back to the other one count as changed.
+set "GPUPKG=hwgpuw"
+if exist %G%\hwtriton\hwtriton.inf set "GPUPKG=hwtriton"
+powershell -NoProfile -ExecutionPolicy Bypass -File %G%\install-driver.ps1 %GPUPKG% %GPUID% %IFCHG% -Service %GPUPKG% || set "ERR=1"
 powershell -NoProfile -ExecutionPolicy Bypass -File %G%\install-driver.ps1 hwidd Root\HwIdd %IFCHG% || set "ERR=1"
 rem The desktop on the phone's GPU (wddm/README.md): DWM and the screen driver use the HyperWin GPU, and the
 rem screen driver asks for it. Set once; a value someone changed is left alone.
 reg query HKLM\SOFTWARE\HyperWin\Gpu /v HWD3D_SYSTEM >nul 2>&1 || reg add HKLM\SOFTWARE\HyperWin\Gpu /v HWD3D_SYSTEM /t REG_SZ /d dwm.exe,WUDFHost.exe /f >nul
 reg query HKLM\SOFTWARE\HyperWin\Gpu /v IddRender >nul 2>&1 || reg add HKLM\SOFTWARE\HyperWin\Gpu /v IddRender /t REG_DWORD /d 1 /f >nul
+rem With hwtriton that adapter is the screen, so hwidd must add no monitor of its own: with two, both draw on the
+rem phone's one screen and it flickers between them. hwidd.dll asks this key, named for the older driver.
+if "%GPUPKG%"=="hwtriton" reg add HKLM\SYSTEM\CurrentControlSet\Services\hwgpuw\Parameters /v Display /t REG_DWORD /d 1 /f >nul
 rem The HyperWin screen is the display at every logon, not just the first: Windows can lose its display settings,
 rem and the phone's screen then stays black. Setting the mode again also starts the picture: a screen that is already
 rem right stays black after a boot until this runs.
-reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run /v HyperWinScreen /t REG_SZ /d "%G%\dispset.exe auto" /f >nul
+rem HyperWin Manager does that at sign-in now, from the notification area; the older entry and program go.
+taskkill /f /im dispset.exe >nul 2>&1
+del %G%\dispset.exe >nul 2>&1
+reg delete HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run /v HyperWinScreen /f >nul 2>&1
+reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run /v HyperWinManager /t REG_SZ /d "%G%\hwmanager.exe" /f >nul
 rem The Vulkan loader finds drivers through this key: value name = the driver's manifest, data 0.
 rem Vulkan finds the driver through the adapter's VulkanDriverName. The global key is only for a
 rem machine that has no adapter (wddm/README.md).
@@ -88,7 +99,10 @@ set HWAD=0
 powershell -NoProfile -Command "if (Get-PnpDevice | ? HardwareID -contains '%GPUID%') { exit 0 } else { exit 1 }" && set HWAD=1
 rem With the adapter, Vulkan is found through its own VulkanDriverName: the global key goes. Without it the key is added.
 if "%HWAD%"=="1" (reg delete HKLM\SOFTWARE\Khronos\Vulkan\Drivers /v %G%\vulkan_hwgpu.json /f >nul 2>&1) else (reg add HKLM\SOFTWARE\Khronos\Vulkan\Drivers /v %G%\vulkan_hwgpu.json /t REG_DWORD /d 0 /f)
-rem Send To entries that put DXVK, vkd3d-proton or Zink beside a program (gpu\dx\use.cmd).
+rem The DXVK and DXVK-Sarek layers are no longer sent, so their old folders go (the sync only adds and replaces).
+if exist %G%\dx\dxvk rd /s /q %G%\dx\dxvk
+if exist %G%\dx\sarek rd /s /q %G%\dx\sarek
+rem Send To entries for vkd3d-proton and HwD3D (gpu\dx\use.cmd), and GPU PhysX's.
 for /d %%u in (C:\Users\*) do if exist "%%u\AppData\Roaming\Microsoft\Windows\SendTo" call :sendto "%%u\AppData\Roaming\Microsoft\Windows\SendTo"
 call :sendto "C:\Users\Default\AppData\Roaming\Microsoft\Windows\SendTo"
 rem USB passthrough has its own installer, kept apart so a USB failure never touches the display.
@@ -97,10 +111,14 @@ exit /b %ERR%
 
 :sendto
 if not exist "%~1" mkdir "%~1"
-(echo @call %G%\dx\use.cmd dxvk %%*^& timeout /t 3 ^>nul)> "%~1\GPU - DXVK, Direct3D 8 to 11.cmd"
-(echo @call %G%\dx\use.cmd sarek %%*^& timeout /t 3 ^>nul)> "%~1\GPU - DXVK-Sarek, Direct3D 8 to 11.cmd"
+rem DXVK and DXVK-Sarek in Windows are gone (Direct3D is translated on the phone): their old entries go too.
+del /f /q "%~1\GPU - DXVK, Direct3D 8 to 11.cmd" "%~1\GPU - DXVK-Sarek, Direct3D 8 to 11.cmd" 2>nul
+rem OpenGL is selected in HyperWin Manager through the WDDM ICD; no per-game Zink DLL copy action.
+del /f /q "%~1\GPU - Zink, OpenGL.cmd" 2>nul
 (echo @call %G%\dx\use.cmd vkd3d %%*^& timeout /t 3 ^>nul)> "%~1\GPU - vkd3d-proton, Direct3D 12.cmd"
-(echo @call %G%\dx\use.cmd zink %%*^& timeout /t 3 ^>nul)> "%~1\GPU - Zink, OpenGL.cmd"
 (echo @call %G%\dx\use.cmd hwd3d %%*^& timeout /t 3 ^>nul)> "%~1\GPU - HwD3D, Direct3D 11 on the phone.cmd"
 (echo @call %G%\dx\use.cmd off %%*^& timeout /t 3 ^>nul)> "%~1\GPU - Windows default.cmd"
+rem GPU PhysX (physx\use.cmd): our stand-in DLLs beside a 32-bit PhysX game, or taken away again.
+(echo @call %G%\physx\use.cmd on %%*^& timeout /t 5 ^>nul)> "%~1\GPU - PhysX effects (pxvk).cmd"
+(echo @call %G%\physx\use.cmd off %%*^& timeout /t 5 ^>nul)> "%~1\GPU - PhysX effects off.cmd"
 exit /b 0

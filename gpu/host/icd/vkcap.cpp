@@ -21,6 +21,10 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <thread>
 #include <atomic>
 #include <cctype>
 #include <map>
@@ -255,6 +259,10 @@ struct CmdBufRec {
     std::vector<std::pair<uint64_t, VkImageLayout>> layout_transitions;
     uint32_t draw_count = 0;
     uint32_t rp_count = 0;
+    // Counting mode (debug.hwgpu.vkcap.stats): the targets of the pass last ended in this command buffer, what
+    // came between its end and now, the targets of the first pass and whether anything came before it.
+    uint64_t last_end_key = 0, first_key = 0;
+    bool xfer_since_end = false, barrier_since_end = false, op_before_first = false, ends_in_pass = false;
     void clear() {
         cmds.clear();
         copy_bufs.clear();
@@ -262,6 +270,8 @@ struct CmdBufRec {
         layout_transitions.clear();
         draw_count = 0;
         rp_count = 0;
+        last_end_key = first_key = 0;
+        xfer_since_end = barrier_since_end = op_before_first = ends_in_pass = false;
     }
 };
 
@@ -311,6 +321,27 @@ struct CapDevice {
     uint32_t cap_total_rps = 0;
     std::string cap_path;
     uint64_t submit_counter = 0;
+
+    // Counting mode: totals since the last report, printed every 2 s (debug.hwgpu.vkcap.stats=1).
+    struct Stats {
+        uint64_t submits, cbs, passes, draws, dispatches, barriers, pipes, buf_img_bytes, img_buf_bytes, img_copies,
+            blits, clears, buf_copies;
+        uint64_t c_load, c_clear, c_dc_load, c_store, c_dc_store, d_load, d_clear, d_dc_load, d_store, d_dc_store;
+        uint64_t load_bytes, store_bytes;
+        uint64_t split_xfer, split_barrier, split_nothing, split_submit;
+    } st{};
+    std::map<uint64_t, uint64_t> pass_sizes;   // width << 32 | height -> passes
+    uint64_t st_t0 = 0, last_submit_end_key = 0;
+    // GPU queue busy time: after every submit, an empty submit with a fence of ours; a thread waits for each fence
+    // and adds the span from the submit (or the previous signal, if later) to the signal. The queue runs in order,
+    // so the merged spans are the time the queue had work it had not finished.
+    std::mutex fmu;
+    std::condition_variable fcv;
+    std::deque<std::pair<VkFence, uint64_t>> fpending;
+    std::vector<VkFence> ffree;
+    std::thread fwatch;
+    bool fstop = false;
+    uint64_t busy_ns = 0, last_signal_ns = 0, fence_waits = 0;
 
     template <class M> uint64_t id_of(const M& m, uint64_t h) const {
         if (!h) return 0;
@@ -630,6 +661,118 @@ static CapDevice* dev_of_cmd(VkCommandBuffer cb) {
 static CapDevice* dev_of_queue(VkQueue q) {
     VkDevice d = wrap::device_of(q);
     return d ? dev_of(d) : nullptr;
+}
+
+// ---- counting mode (debug.hwgpu.vkcap.stats=1, read when a device is made) ----
+static bool g_stats;
+static uint64_t copy_region_bytes(VkFormat fmt, const VkBufferImageCopy& reg);
+
+static uint64_t now_ns_st() { return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+// The targets of a framebuffer, as one number: equal for two passes on the same attachments.
+static uint64_t fb_key(CapDevice* cd, VkFramebuffer fb) {
+    auto it = cd->fbs.find((uint64_t)fb);
+    if (it == cd->fbs.end()) return (uint64_t)fb;
+    uint64_t k = 1469598103934665603ull;
+    for (uint64_t v : it->second.view_ids) k = (k ^ v) * 1099511628211ull;
+    return k ? k : 1;
+}
+
+// A transfer or other non-draw GPU operation recorded in this command buffer (it ends a pass on a tile GPU).
+static void st_xfer(CapDevice* cd, VkCommandBuffer cb) {
+    auto& cr = cd->cmdbufs[(uint64_t)cb];
+    cr.xfer_since_end = true;
+    cr.ends_in_pass = false;
+    if (!cr.first_key) cr.op_before_first = true;
+}
+
+static void st_report(CapDevice* cd) {
+    uint64_t now = now_ns_st();
+    if (!cd->st_t0) { cd->st_t0 = now; return; }
+    if (now - cd->st_t0 < 2000000000ull) return;
+    double s = double(now - cd->st_t0) / 1e9;
+    auto& t = cd->st;
+    auto r = [&](uint64_t v) { return double(v) / s; };
+    LOG("stats %s: per second: %.0f submits, %.0f command buffers, %.0f passes, %.0f draws, %.0f dispatches, %.0f barriers, "
+        "%.0f pipelines made, %.1f MB uploaded to images, %.2f MB read back from images, %.0f image copies, %.0f blits, "
+        "%.0f clears outside passes, %.0f buffer copies",
+        cd->app_name.c_str(), r(t.submits), r(t.cbs), r(t.passes), r(t.draws), r(t.dispatches), r(t.barriers), r(t.pipes),
+        r(t.buf_img_bytes) / 1e6, r(t.img_buf_bytes) / 1e6, r(t.img_copies), r(t.blits), r(t.clears), r(t.buf_copies));
+    LOG("stats %s: per second: colour load %.0f clear %.0f dontcare %.0f / store %.0f dontcare %.0f; depth load %.0f clear %.0f "
+        "dontcare %.0f / store %.0f dontcare %.0f; tile loads %.1f MB, stores %.1f MB; passes split on the same targets by a "
+        "transfer %.0f, a barrier %.0f, nothing %.0f, a submit %.0f",
+        cd->app_name.c_str(), r(t.c_load), r(t.c_clear), r(t.c_dc_load), r(t.c_store), r(t.c_dc_store), r(t.d_load), r(t.d_clear),
+        r(t.d_dc_load), r(t.d_store), r(t.d_dc_store), r(t.load_bytes) / 1e6, r(t.store_bytes) / 1e6, r(t.split_xfer),
+        r(t.split_barrier), r(t.split_nothing), r(t.split_submit));
+    std::vector<std::pair<uint64_t, uint64_t>> top;
+    for (auto& kv : cd->pass_sizes) top.push_back({kv.second, kv.first});
+    std::sort(top.rbegin(), top.rend());
+    std::string sizes;
+    for (size_t i = 0; i < top.size() && i < 6; i++) {
+        char b[64];
+        snprintf(b, sizeof b, "%s%ux%u: %.0f/s", i ? ", " : "", unsigned(top[i].second >> 32), unsigned(top[i].second & 0xffffffffu), r(top[i].first));
+        sizes += b;
+    }
+    LOG("stats %s: pass sizes %s", cd->app_name.c_str(), sizes.c_str());
+    {
+        std::lock_guard<std::mutex> fl(cd->fmu);
+        LOG("stats %s: GPU queue busy %.0f ms per second (%.0f%%), %.0f fences signalled per second", cd->app_name.c_str(),
+            double(cd->busy_ns) / 1e6 / s, 100.0 * double(cd->busy_ns) / 1e9 / s, double(cd->fence_waits) / s);
+        cd->busy_ns = 0;
+        cd->fence_waits = 0;
+    }
+    t = CapDevice::Stats{};
+    cd->pass_sizes.clear();
+    cd->st_t0 = now;
+}
+
+static void fence_watch(CapDevice* cd) {
+    VkDevice dev = cd->dev;
+    for (;;) {
+        std::pair<VkFence, uint64_t> e;
+        {
+            std::unique_lock<std::mutex> l(cd->fmu);
+            cd->fcv.wait(l, [&] { return cd->fstop || !cd->fpending.empty(); });
+            if (cd->fpending.empty()) return;
+            e = cd->fpending.front();
+            cd->fpending.pop_front();
+        }
+        VkResult r = NEXT_D(dev, vkWaitForFences)(dev, 1, &e.first, VK_TRUE, 3000000000ull);
+        uint64_t now = now_ns_st();
+        NEXT_D(dev, vkResetFences)(dev, 1, &e.first);
+        std::lock_guard<std::mutex> l(cd->fmu);
+        if (r == VK_SUCCESS) {
+            uint64_t start = std::max(e.second, cd->last_signal_ns);
+            if (now > start) cd->busy_ns += now - start;
+            cd->last_signal_ns = now;
+            cd->fence_waits++;
+        }
+        cd->ffree.push_back(e.first);
+    }
+}
+
+// After a submit of the program's (its queue is held by the caller): an empty submit with a fence of ours.
+static void fence_after_submit(CapDevice* cd, VkQueue queue, uint64_t t_submit) {
+    VkDevice dev = cd->dev;
+    VkFence f = VK_NULL_HANDLE;
+    {
+        std::lock_guard<std::mutex> l(cd->fmu);
+        if (cd->fstop) return;
+        if (!cd->fwatch.joinable()) cd->fwatch = std::thread(fence_watch, cd);
+        if (!cd->ffree.empty()) { f = cd->ffree.back(); cd->ffree.pop_back(); }
+    }
+    if (!f) {
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        if (NEXT_D(dev, vkCreateFence)(dev, &fi, nullptr, &f) != VK_SUCCESS) return;
+    }
+    if (NEXT_D(dev, vkQueueSubmit)(queue, 0, nullptr, f) != VK_SUCCESS) {
+        std::lock_guard<std::mutex> l(cd->fmu);
+        cd->ffree.push_back(f);
+        return;
+    }
+    std::lock_guard<std::mutex> l(cd->fmu);
+    cd->fpending.push_back({f, t_submit});
+    cd->fcv.notify_one();
 }
 
 // ---- hooks: memory, buffers, images ----
@@ -1052,6 +1195,12 @@ VKAPI_ATTR VkResult VKAPI_CALL h_CreateGraphicsPipelines(VkDevice device, VkPipe
                                                          const VkGraphicsPipelineCreateInfo* infos,
                                                          const VkAllocationCallbacks* alloc, VkPipeline* pipes) {
     VkResult r = NEXT_D(device, vkCreateGraphicsPipelines)(device, cache, count, infos, alloc, pipes);
+    if (g_stats && r == VK_SUCCESS) {
+        if (auto* cd = dev_of(device)) {
+            std::lock_guard<std::mutex> lk(cd->mu);
+            cd->st.pipes += count;
+        }
+    }
     if (r != VK_SUCCESS) {
         if (auto* cd = dev_of(device)) {
             static std::atomic<uint32_t> nfail{0};
@@ -1422,6 +1571,36 @@ VKAPI_ATTR void VKAPI_CALL h_CmdBeginRenderPass(VkCommandBuffer cb, const VkRend
         std::lock_guard<std::mutex> lk(cd->mu);
         auto& cr = cd->cmdbufs[(uint64_t)cb];
         cr.rp_count++;
+        if (g_stats) {
+            auto& t = cd->st;
+            t.passes++;
+            uint64_t key = fb_key(cd, info->framebuffer);
+            if (cr.last_end_key && cr.last_end_key == key) {
+                if (cr.xfer_since_end) t.split_xfer++;
+                else if (cr.barrier_since_end) t.split_barrier++;
+                else t.split_nothing++;
+            }
+            if (!cr.first_key) cr.first_key = key;
+            uint32_t w = info->renderArea.extent.width, h = info->renderArea.extent.height;
+            cd->pass_sizes[(uint64_t)w << 32 | h]++;
+            auto rp = cd->rps.find((uint64_t)info->renderPass);
+            if (rp != cd->rps.end()) {
+                int depth_ix = -1;
+                for (auto& sp : rp->second.subpasses) if (sp.has_depth) depth_ix = int(sp.depth.attachment);
+                for (size_t i = 0; i < rp->second.attachments.size(); i++) {
+                    const auto& a = rp->second.attachments[i];
+                    bool d = int(i) == depth_ix;
+                    uint64_t bytes = uint64_t(w) * h * 4;
+                    (a.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD ? (d ? t.d_load : t.c_load) : a.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? (d ? t.d_clear : t.c_clear) : (d ? t.d_dc_load : t.c_dc_load))++;
+                    (a.storeOp == VK_ATTACHMENT_STORE_OP_STORE ? (d ? t.d_store : t.c_store) : (d ? t.d_dc_store : t.c_dc_store))++;
+                    if (a.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) t.load_bytes += bytes;
+                    if (a.storeOp == VK_ATTACHMENT_STORE_OP_STORE) t.store_bytes += bytes;
+                }
+            }
+            cr.xfer_since_end = cr.barrier_since_end = false;
+            cr.ends_in_pass = false;
+            cr.last_end_key = key;   // until the pass ends, a pass on the same targets is a continuation
+        }
         if (cd->cap_fp) {
             Writer w;
             w.u64(cd->id_of(cd->rps, (uint64_t)info->renderPass));
@@ -1439,6 +1618,11 @@ VKAPI_ATTR void VKAPI_CALL h_CmdBeginRenderPass(VkCommandBuffer cb, const VkRend
 VKAPI_ATTR void VKAPI_CALL h_CmdEndRenderPass(VkCommandBuffer cb) {
     if (auto* cd = dev_of_cmd(cb)) {
         std::lock_guard<std::mutex> lk(cd->mu);
+        if (g_stats) {
+            auto& cr = cd->cmdbufs[(uint64_t)cb];
+            cr.xfer_since_end = cr.barrier_since_end = false;
+            cr.ends_in_pass = true;
+        }
         if (cd->cap_fp) rec_cmd(cd, cb, REC_CMD_END_RP, Writer{});
     }
     NEXT_D(wrap::device_of(cb), vkCmdEndRenderPass)(cb);
@@ -1622,6 +1806,7 @@ VKAPI_ATTR void VKAPI_CALL h_CmdDraw(VkCommandBuffer cb, uint32_t vc, uint32_t i
     if (auto* cd = dev_of_cmd(cb)) {
         std::lock_guard<std::mutex> lk(cd->mu);
         cd->cmdbufs[(uint64_t)cb].draw_count++;
+        if (g_stats) cd->st.draws++;
         if (cd->cap_fp) { Writer w; w.u32(vc); w.u32(ic); w.u32(fv); w.u32(fi); rec_cmd(cd, cb, REC_CMD_DRAW, std::move(w)); }
     }
     NEXT_D(wrap::device_of(cb), vkCmdDraw)(cb, vc, ic, fv, fi);
@@ -1631,6 +1816,7 @@ VKAPI_ATTR void VKAPI_CALL h_CmdDrawIndexed(VkCommandBuffer cb, uint32_t ic, uin
     if (auto* cd = dev_of_cmd(cb)) {
         std::lock_guard<std::mutex> lk(cd->mu);
         cd->cmdbufs[(uint64_t)cb].draw_count++;
+        if (g_stats) cd->st.draws++;
         if (cd->cap_fp) { Writer w; w.u32(ic); w.u32(inc); w.u32(fi); w.i32(vo); w.u32(fins); rec_cmd(cd, cb, REC_CMD_DRAW_INDEXED, std::move(w)); }
     }
     NEXT_D(wrap::device_of(cb), vkCmdDrawIndexed)(cb, ic, inc, fi, vo, fins);
@@ -1639,6 +1825,7 @@ VKAPI_ATTR void VKAPI_CALL h_CmdDrawIndexed(VkCommandBuffer cb, uint32_t ic, uin
 VKAPI_ATTR void VKAPI_CALL h_CmdDispatch(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z) {
     if (auto* cd = dev_of_cmd(cb)) {
         std::lock_guard<std::mutex> lk(cd->mu);
+        if (g_stats) { cd->st.dispatches++; st_xfer(cd, cb); }
         if (cd->cap_fp) { Writer w; w.u32(x); w.u32(y); w.u32(z); rec_cmd(cd, cb, REC_CMD_DISPATCH, std::move(w)); }
     }
     NEXT_D(wrap::device_of(cb), vkCmdDispatch)(cb, x, y, z);
@@ -1661,6 +1848,7 @@ VKAPI_ATTR void VKAPI_CALL h_CmdClearColorImage(VkCommandBuffer cb, VkImage img,
                                                 const VkClearColorValue* col, uint32_t rc, const VkImageSubresourceRange* rng) {
     if (auto* cd = dev_of_cmd(cb)) {
         std::lock_guard<std::mutex> lk(cd->mu);
+        if (g_stats) { cd->st.clears++; st_xfer(cd, cb); }
         if (cd->cap_fp) {
             Writer w; w.u64(cd->id_of(cd->imgs, (uint64_t)img)); w.u32(uint32_t(lay)); w.pod(*col);
             w.u32(rc); for (uint32_t i = 0; i < rc; i++) w.pod(rng[i]);
@@ -1674,6 +1862,7 @@ VKAPI_ATTR void VKAPI_CALL h_CmdClearDepthStencilImage(VkCommandBuffer cb, VkIma
                                                        const VkClearDepthStencilValue* ds, uint32_t rc, const VkImageSubresourceRange* rng) {
     if (auto* cd = dev_of_cmd(cb)) {
         std::lock_guard<std::mutex> lk(cd->mu);
+        if (g_stats) { cd->st.clears++; st_xfer(cd, cb); }
         if (cd->cap_fp) {
             Writer w; w.u64(cd->id_of(cd->imgs, (uint64_t)img)); w.u32(uint32_t(lay)); w.pod(*ds);
             w.u32(rc); for (uint32_t i = 0; i < rc; i++) w.pod(rng[i]);
@@ -1686,8 +1875,9 @@ VKAPI_ATTR void VKAPI_CALL h_CmdClearDepthStencilImage(VkCommandBuffer cb, VkIma
 VKAPI_ATTR void VKAPI_CALL h_CmdCopyBuffer(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, uint32_t rc, const VkBufferCopy* regs) {
     if (auto* cd = dev_of_cmd(cb)) {
         std::lock_guard<std::mutex> lk(cd->mu);
+        if (g_stats) { cd->st.buf_copies++; st_xfer(cd, cb); }
         uint64_t sid = cd->id_of(cd->bufs, (uint64_t)src), did = cd->id_of(cd->bufs, (uint64_t)dst);
-        cd->cmdbufs[(uint64_t)cb].copy_bufs.push_back({sid, did, std::vector<VkBufferCopy>(regs, regs + rc)});
+        if (!g_stats) cd->cmdbufs[(uint64_t)cb].copy_bufs.push_back({sid, did, std::vector<VkBufferCopy>(regs, regs + rc)});
         if (cd->cap_fp) {
             Writer w; w.u64(sid); w.u64(did); w.u32(rc);
             for (uint32_t i = 0; i < rc; i++) w.pod(regs[i]);
@@ -1701,8 +1891,15 @@ VKAPI_ATTR void VKAPI_CALL h_CmdCopyBufferToImage(VkCommandBuffer cb, VkBuffer s
                                                   uint32_t rc, const VkBufferImageCopy* regs) {
     if (auto* cd = dev_of_cmd(cb)) {
         std::lock_guard<std::mutex> lk(cd->mu);
+        if (g_stats) {
+            st_xfer(cd, cb);
+            VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
+            auto im = cd->imgs.find((uint64_t)dst);
+            if (im != cd->imgs.end()) fmt = im->second.ci.format;
+            for (uint32_t i = 0; i < rc; i++) cd->st.buf_img_bytes += copy_region_bytes(fmt, regs[i]);
+        }
         uint64_t sid = cd->id_of(cd->bufs, (uint64_t)src), did = cd->id_of(cd->imgs, (uint64_t)dst);
-        cd->cmdbufs[(uint64_t)cb].copy_imgs.push_back({sid, did, lay, std::vector<VkBufferImageCopy>(regs, regs + rc)});
+        if (!g_stats) cd->cmdbufs[(uint64_t)cb].copy_imgs.push_back({sid, did, lay, std::vector<VkBufferImageCopy>(regs, regs + rc)});
         if (cd->cap_fp) {
             Writer w; w.u64(sid); w.u64(did); w.u32(uint32_t(lay)); w.u32(rc);
             for (uint32_t i = 0; i < rc; i++) w.pod(regs[i]);
@@ -1716,6 +1913,7 @@ VKAPI_ATTR void VKAPI_CALL h_CmdCopyImage(VkCommandBuffer cb, VkImage src, VkIma
                                           uint32_t rc, const VkImageCopy* regs) {
     if (auto* cd = dev_of_cmd(cb)) {
         std::lock_guard<std::mutex> lk(cd->mu);
+        if (g_stats) { cd->st.img_copies++; st_xfer(cd, cb); }
         if (cd->cap_fp) {
             Writer w; w.u64(cd->id_of(cd->imgs, (uint64_t)src)); w.u32(uint32_t(sl));
             w.u64(cd->id_of(cd->imgs, (uint64_t)dst)); w.u32(uint32_t(dl));
@@ -1730,6 +1928,7 @@ VKAPI_ATTR void VKAPI_CALL h_CmdBlitImage(VkCommandBuffer cb, VkImage src, VkIma
                                           uint32_t rc, const VkImageBlit* regs, VkFilter filter) {
     if (auto* cd = dev_of_cmd(cb)) {
         std::lock_guard<std::mutex> lk(cd->mu);
+        if (g_stats) { cd->st.blits++; st_xfer(cd, cb); }
         if (cd->cap_fp) {
             Writer w; w.u64(cd->id_of(cd->imgs, (uint64_t)src)); w.u32(uint32_t(sl));
             w.u64(cd->id_of(cd->imgs, (uint64_t)dst)); w.u32(uint32_t(dl));
@@ -1744,6 +1943,7 @@ VKAPI_ATTR void VKAPI_CALL h_CmdResolveImage(VkCommandBuffer cb, VkImage src, Vk
                                              uint32_t rc, const VkImageResolve* regs) {
     if (auto* cd = dev_of_cmd(cb)) {
         std::lock_guard<std::mutex> lk(cd->mu);
+        if (g_stats) { cd->st.img_copies++; st_xfer(cd, cb); }
         if (cd->cap_fp) {
             Writer w; w.u64(cd->id_of(cd->imgs, (uint64_t)src)); w.u32(uint32_t(sl));
             w.u64(cd->id_of(cd->imgs, (uint64_t)dst)); w.u32(uint32_t(dl));
@@ -1754,9 +1954,26 @@ VKAPI_ATTR void VKAPI_CALL h_CmdResolveImage(VkCommandBuffer cb, VkImage src, Vk
     NEXT_D(wrap::device_of(cb), vkCmdResolveImage)(cb, src, sl, dst, dl, rc, regs);
 }
 
+// Not recorded for replay; counted (a read-back ends a pass on a tile GPU).
+VKAPI_ATTR void VKAPI_CALL h_CmdCopyImageToBuffer(VkCommandBuffer cb, VkImage src, VkImageLayout lay, VkBuffer dst,
+                                                  uint32_t rc, const VkBufferImageCopy* regs) {
+    if (g_stats) {
+        if (auto* cd = dev_of_cmd(cb)) {
+            std::lock_guard<std::mutex> lk(cd->mu);
+            st_xfer(cd, cb);
+            VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
+            auto im = cd->imgs.find((uint64_t)src);
+            if (im != cd->imgs.end()) fmt = im->second.ci.format;
+            for (uint32_t i = 0; i < rc; i++) cd->st.img_buf_bytes += copy_region_bytes(fmt, regs[i]);
+        }
+    }
+    NEXT_D(wrap::device_of(cb), vkCmdCopyImageToBuffer)(cb, src, lay, dst, rc, regs);
+}
+
 VKAPI_ATTR void VKAPI_CALL h_CmdUpdateBuffer(VkCommandBuffer cb, VkBuffer dst, VkDeviceSize off, VkDeviceSize sz, const void* data) {
     if (auto* cd = dev_of_cmd(cb)) {
         std::lock_guard<std::mutex> lk(cd->mu);
+        if (g_stats) { cd->st.buf_copies++; st_xfer(cd, cb); }
         if (cd->cap_fp) {
             Writer w; w.u64(cd->id_of(cd->bufs, (uint64_t)dst)); w.u64(off); w.u64(sz); w.put(data, size_t(sz));
             rec_cmd(cd, cb, REC_CMD_UPDATE_BUF, std::move(w));
@@ -1768,6 +1985,7 @@ VKAPI_ATTR void VKAPI_CALL h_CmdUpdateBuffer(VkCommandBuffer cb, VkBuffer dst, V
 VKAPI_ATTR void VKAPI_CALL h_CmdFillBuffer(VkCommandBuffer cb, VkBuffer dst, VkDeviceSize off, VkDeviceSize sz, uint32_t data) {
     if (auto* cd = dev_of_cmd(cb)) {
         std::lock_guard<std::mutex> lk(cd->mu);
+        if (g_stats) { cd->st.buf_copies++; st_xfer(cd, cb); }
         if (cd->cap_fp) {
             Writer w; w.u64(cd->id_of(cd->bufs, (uint64_t)dst)); w.u64(off); w.u64(sz); w.u32(data);
             rec_cmd(cd, cb, REC_CMD_FILL_BUF, std::move(w));
@@ -1783,6 +2001,12 @@ VKAPI_ATTR void VKAPI_CALL h_CmdPipelineBarrier(VkCommandBuffer cb, VkPipelineSt
     if (auto* cd = dev_of_cmd(cb)) {
         std::lock_guard<std::mutex> lk(cd->mu);
         auto& cr = cd->cmdbufs[(uint64_t)cb];
+        if (g_stats) {
+            cd->st.barriers++;
+            cr.barrier_since_end = true;
+            cr.ends_in_pass = false;
+            if (!cr.first_key) cr.op_before_first = true;
+        }
         for (uint32_t i = 0; i < ic; i++) {
             uint64_t iid = cd->id_of(cd->imgs, (uint64_t)ib[i].image);
             if (iid) cr.layout_transitions.push_back({iid, ib[i].newLayout});
@@ -1882,8 +2106,23 @@ VKAPI_ATTR VkResult VKAPI_CALL h_QueueSubmit(VkQueue queue, uint32_t submitCount
             }
         }
 
+        if (g_stats) {
+            auto& t = cd->st;
+            t.submits++;
+            for (uint32_t s2 = 0; s2 < submitCount; s2++)
+                for (uint32_t c = 0; c < submits[s2].commandBufferCount; c++) {
+                    auto it = cd->cmdbufs.find((uint64_t)submits[s2].pCommandBuffers[c]);
+                    t.cbs++;
+                    if (it == cd->cmdbufs.end()) continue;
+                    auto& cr = it->second;
+                    // The previous command buffer ended in a pass, and this one starts with a pass on the same targets.
+                    if (cr.first_key && !cr.op_before_first && cd->last_submit_end_key == cr.first_key) t.split_submit++;
+                    cd->last_submit_end_key = cr.ends_in_pass ? cr.last_end_key : 0;
+                }
+            st_report(cd);
+        }
         // 2. If NOT capturing, track host->device uploads & image layouts in RAM for future snapshot
-        if (!cd->cap_fp) {
+        if (!cd->cap_fp && !g_stats) {
             for (uint32_t s = 0; s < submitCount; s++) {
                 for (uint32_t c = 0; c < submits[s].commandBufferCount; c++) {
                     auto it = cd->cmdbufs.find((uint64_t)submits[s].pCommandBuffers[c]);
@@ -1973,7 +2212,11 @@ VKAPI_ATTR VkResult VKAPI_CALL h_QueueSubmit(VkQueue queue, uint32_t submitCount
             if (cd->cap_submits_left == 0) cd->end_capture();
         }
     }
-    return NEXT_D(wrap::device_of(queue), vkQueueSubmit)(queue, submitCount, submits, fence);
+    uint64_t t_submit = g_stats ? now_ns_st() : 0;
+    VkResult res = NEXT_D(wrap::device_of(queue), vkQueueSubmit)(queue, submitCount, submits, fence);
+    if (g_stats && res == VK_SUCCESS)
+        if (auto* cd = dev_of_queue(queue)) fence_after_submit(cd, queue, t_submit);
+    return res;
 }
 
 const wrap::Hook kHooks[] = {
@@ -2048,6 +2291,7 @@ const wrap::Hook kHooks[] = {
     {"vkCmdCopyImage", (PFN_vkVoidFunction)h_CmdCopyImage},
     {"vkCmdBlitImage", (PFN_vkVoidFunction)h_CmdBlitImage},
     {"vkCmdResolveImage", (PFN_vkVoidFunction)h_CmdResolveImage},
+    {"vkCmdCopyImageToBuffer", (PFN_vkVoidFunction)h_CmdCopyImageToBuffer},
     {"vkCmdUpdateBuffer", (PFN_vkVoidFunction)h_CmdUpdateBuffer},
     {"vkCmdFillBuffer", (PFN_vkVoidFunction)h_CmdFillBuffer},
     {"vkCmdPipelineBarrier", (PFN_vkVoidFunction)h_CmdPipelineBarrier},
@@ -2102,6 +2346,8 @@ void on_device(VkPhysicalDevice pd, VkDevice device, const VkDeviceCreateInfo* i
             return;
         }
     }
+    vkcap::g_stats = vkcap::get_prop("debug.hwgpu.vkcap.stats") == "1";
+    if (vkcap::g_stats) LOG("counting mode for %s: totals every 2 s, no capture snapshots kept", app.c_str());
     auto cd = std::make_unique<vkcap::CapDevice>();
     cd->dev = device;
     cd->pd = pd;
@@ -2130,6 +2376,16 @@ void on_device_destroy(VkDevice device) {
         }
     }
     if (dead && dead->cap_fp) dead->end_capture();
+    if (dead && dead->fwatch.joinable()) {
+        {
+            std::lock_guard<std::mutex> l(dead->fmu);
+            dead->fstop = true;
+        }
+        dead->fcv.notify_all();
+        dead->fwatch.join();   // waits out the fences still pending (each at most 3 s)
+        for (VkFence f : dead->ffree) NEXT_D(device, vkDestroyFence)(device, f, nullptr);
+        for (auto& e : dead->fpending) NEXT_D(device, vkDestroyFence)(device, e.first, nullptr);
+    }
 }
 
 }  // namespace wrap

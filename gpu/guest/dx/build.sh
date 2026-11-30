@@ -2,11 +2,11 @@
 # Builds the Direct3D and OpenGL layers that run on top of vulkan_hwgpu.dll, as ARM64X DLLs: one
 # file holds native ARM64 code for ARM64 apps and ARM64EC code for x64 apps under emulation, so the
 # same DLL works in both (llvm-mingw's -marm64x). 32-bit x86 apps are not covered.
-#   gpu/guest/dx/build.sh [workdir] [dxvk|sarek|vkd3d|zink ...]
+#   gpu/guest/dx/build.sh [workdir] [dxvk|vkd3d|zink ...]
 # Output in gpu/work/out/dx/:
-#   dxvk/   d3d8 d3d9 d3d10core d3d11 dxgi  (DXVK: Direct3D 8 to 11)
-#   sarek/  the same from DXVK-Sarek: DXVK 1.10 carried on for Vulkan 1.1/1.2 and mobile GPUs
-#   vkd3d/  d3d12 d3d12core                 (vkd3d-proton: Direct3D 12, needs DXVK's dxgi)
+#   vkd3d/  d3d12 d3d12core                 (vkd3d-proton: Direct3D 12)
+#           dxgi                            (the part "dxvk": only DXVK's dxgi, which vkd3d-proton needs. Direct3D 8
+#                                            to 11 are translated on the phone, so DXVK's own layer is not shipped)
 #   zink/   opengl32 libgallium_wgl         (Mesa Zink: OpenGL)
 # Needs meson, ninja, glslangValidator, bison 3, mako, pyyaml, and llvm-mingw in build/third_party/win.
 set -euo pipefail
@@ -14,11 +14,10 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
 WORK=${1:-$ROOT/gpu/work}
 shift || true
-PARTS=${*:-dxvk sarek vkd3d zink}
+PARTS=${*:-dxvk vkd3d zink}
 T=$ROOT/build/third_party/win/llvm-mingw/bin
 DXVK_TAG=v3.1.1
 VKD3D_TAG=v3.1
-SAREK_TAG=v1.14.1
 OUT=$WORK/out/dx
 mkdir -p "$OUT"
 
@@ -34,20 +33,9 @@ dxvk)
   [ -d "$WORK/dxvk-build" ] || meson setup "$WORK/dxvk-build" "$WORK/dxvk" --cross-file "$WORK/arm64x.ini" \
     --buildtype release -Dbuild_id=false
   ninja -C "$WORK/dxvk-build"
-  mkdir -p "$OUT/dxvk"
-  for d in d3d8 d3d9 d3d10core d3d11 dxgi; do
-    "$T/llvm-strip" -o "$OUT/dxvk/$d.dll" "$(find "$WORK/dxvk-build/src" -name "$d.dll" | head -1)"
-  done ;;
-sarek)
-  fetch https://github.com/pythonlover02/DXVK-Sarek.git $SAREK_TAG "$WORK/dxvk-sarek"
-  # libc++ wants <algorithm> spelled out where Sarek uses std::transform.
-  git -C "$WORK/dxvk-sarek" apply --check "$HERE/sarek.patch" 2>/dev/null && git -C "$WORK/dxvk-sarek" apply "$HERE/sarek.patch"
-  [ -d "$WORK/sarek-build" ] || meson setup "$WORK/sarek-build" "$WORK/dxvk-sarek" --cross-file "$WORK/arm64x.ini" \
-    --buildtype release -Dbuild_id=false
-  ninja -C "$WORK/sarek-build"
-  rm -rf "$OUT/sarek"
-  mkdir -p "$OUT/sarek"
-  for f in $(find "$WORK/sarek-build/src" -name '*.dll'); do "$T/llvm-strip" -o "$OUT/sarek/$(basename "$f")" "$f"; done ;;
+  rm -rf "$OUT/dxvk" "$OUT/sarek"
+  mkdir -p "$OUT/vkd3d"
+  "$T/llvm-strip" -o "$OUT/vkd3d/dxgi.dll" "$(find "$WORK/dxvk-build/src" -name dxgi.dll | head -1)" ;;
 vkd3d)
   fetch https://github.com/HansKristian-Work/vkd3d-proton.git $VKD3D_TAG "$WORK/vkd3d-proton"
   [ -d "$WORK/vkd3d-build" ] || meson setup "$WORK/vkd3d-build" "$WORK/vkd3d-proton" --cross-file "$WORK/arm64x.ini" \

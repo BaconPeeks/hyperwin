@@ -8,6 +8,7 @@ import android.os.storage.StorageManager
 import android.os.storage.StorageVolume
 import android.provider.Settings
 import android.util.Log
+import java.io.File
 import java.nio.ByteBuffer
 
 /**
@@ -17,11 +18,18 @@ import java.nio.ByteBuffer
  * that when a card or drive comes or goes.
  *
  * Needs the all-files permission, which the user grants in the system settings.
+ *
+ * Always shared, with no switch and no permission: files/fast, one folder of the app's own storage, as
+ * drive F: "Fast" (no FUSE in between). Nothing else of the app's files can be reached through it (files.c).
  */
 object FileShare {
     private const val TAG = "HyperWin"
     const val PREF = "share_storage"
     private const val PRIMARY_ID = 1
+    private const val FAST_ID = Int.MAX_VALUE
+    private const val FAST_FLAG = 8   // HWF_VOL_FAST
+    private const val FAST_DIR = "fast"
+    private const val FAST_README = "Read me.txt"
 
     init { System.loadLibrary("hyperwin") }
 
@@ -65,7 +73,8 @@ object FileShare {
     /** Tells Windows which volumes to show now. */
     fun publish(ctx: Context) {
         if (appContext == null) return
-        val volumes = if (enabled(ctx) && permitted()) mounted(ctx) else emptyList()
+        val shared = if (enabled(ctx) && permitted()) mounted(ctx) else emptyList()
+        val volumes = (listOfNotNull(fast(ctx)) + shared).take(8)
         Log.i(TAG, "sharing storage: " + volumes.joinToString { "${it.label} at ${it.root}" })
         nativeSetVolumes(
             volumes.map { it.id }.toIntArray(),
@@ -89,7 +98,17 @@ object FileShare {
             if (state == Environment.MEDIA_MOUNTED_READ_ONLY) flags = flags or 4
             val label = if (v.isPrimary) "Phone" else v.getDescription(ctx)
             Shared(id, flags, fit(label), root)
-        }.take(8)
+        }
+
+    /** The Fast drive's folder, made if it is missing, with a note in it. Null if it cannot be made. */
+    private fun fast(ctx: Context): Shared? = runCatching {
+        val dir = File(ctx.filesDir, FAST_DIR)
+        check((dir.isDirectory || dir.mkdir()) && dir.canonicalFile == File(ctx.filesDir.canonicalFile, FAST_DIR))
+        nativeCasefold(dir.path)   // only works while it is empty, so before the note
+        val note = File(dir, FAST_README)
+        if (!note.exists()) note.writeText("Files here are deleted if the HyperWin app is uninstalled.\r\n")
+        Shared(FAST_ID, FAST_FLAG, "Fast", dir.path)
+    }.onFailure { Log.e(TAG, "no Fast drive", it) }.getOrNull()
 
     /** At most 31 bytes of UTF-8, cut between characters. */
     private fun fit(label: String): String {
@@ -100,5 +119,6 @@ object FileShare {
 
     @JvmStatic private external fun nativeStart(window: ByteBuffer)
     @JvmStatic private external fun nativeStop()
+    @JvmStatic private external fun nativeCasefold(dir: String)
     @JvmStatic private external fun nativeSetVolumes(ids: IntArray, flags: IntArray, labels: Array<String>, roots: Array<String>)
 }

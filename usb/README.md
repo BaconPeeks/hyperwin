@@ -261,9 +261,9 @@ driver instead; bulk data stays in the arena and never comes to the program.
 
 The app runs a USB/IP server (`app/src/main/cpp/usbipd.c`) on 127.0.0.1:3240. The guest reaches it as 10.0.2.2:3240.
 Windows uses usbip-win2 (BSD-2-Clause, signed ARM64 drivers), fetched at build time by `tools/machine_assets.sh`.
-`guest/drivers/hwusbraw/usbwatch.ps1` runs at every boot as a SYSTEM task, attaches each device the app exports and
-leaves it alone once attached. Plugging in is plug and play: Android's own prompt is the consent, the app offers the
-device, the watcher attaches it within two seconds. Unplugging closes the connection and Windows drops the port.
+The app tells Windows to attach each device it exports (`UsbBridge.kt`, `GuestAgent.attachUsb`): when it is
+plugged in, and at Windows' start for what is plugged in already. Nothing in Windows waits or asks. Plugging in is
+plug and play: Android's own prompt is the consent, the app offers the device and Windows attaches it. Unplugging closes the connection and Windows drops the port.
 Input devices and hubs stay with Android. The ring mode stays as `usb_mode=ring`. Phase 3 (a UdeCx driver) is dropped.
 
 ## DisplayLink dock test, 2026-11-23 (Plugable UD-6950PDZ, 17e9:6011)

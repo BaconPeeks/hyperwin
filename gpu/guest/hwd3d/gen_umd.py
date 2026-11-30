@@ -40,6 +40,19 @@ open(os.path.join(out, "umd_tables.inc"), "w").write("\n".join(inc) + "\n")
 open(os.path.join(out, "umd_proto.txt"), "w").write("\n".join(txt) + "\n")
 print(len(inc), "table entries")
 
+# D3D11.1 retrieves the video table as a sub-object, separately from the ordinary device tables. Keep
+# every entry pointed at a correctly typed stub until the phone backend is implemented; the UMD then
+# overrides only the video queries it deliberately supports.
+m = re.search(r"typedef\s+struct\s+D3D11_1DDI_VIDEODEVICEFUNCS\s*\{(.*?)\}\s*D3D11_1DDI_VIDEODEVICEFUNCS\s*;", src, flags=re.S)
+if not m:
+    sys.exit("no table D3D11_1DDI_VIDEODEVICEFUNCS")
+body = re.sub(r"#\s*\w+[^\n]*", "", m.group(1))
+video_names = [fm.group(1) for fm in re.finditer(r"PFN\w+\s+(pfn\w+)\s*;", body)]
+if not video_names:
+    sys.exit("empty D3D11_1DDI_VIDEODEVICEFUNCS")
+open(os.path.join(out, "umd_video_tables.inc"), "w").write("".join("UMD_VIDEO_FILL(%s)\n" % n for n in video_names))
+print(len(video_names), "D3D11.1 video entries")
+
 # The Direct3D 9 driver's table (wddm/README.md phase 7).
 if len(sys.argv) > 3:
     s9 = open(sys.argv[3], encoding="utf-8", errors="replace").read()

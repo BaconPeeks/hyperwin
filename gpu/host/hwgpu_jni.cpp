@@ -4,8 +4,37 @@
 #include <jni.h>
 #include <android/native_window_jni.h>
 #include <android/surface_control_jni.h>
+#include <link.h>
+
+#include <string>
+#include <vector>
 
 #include "hwgpu_host.h"
+
+namespace {
+int collect_loaded_library(struct dl_phdr_info* info, size_t, void* data) {
+    const char* name = info->dlpi_name;
+    if (name && *name) static_cast<std::vector<std::string>*>(data)->emplace_back(name);
+    return 0;
+}
+}  // namespace
+
+extern "C" JNIEXPORT jobjectArray JNICALL Java_dev_hyperwin_app_GpuService_nativeLoadedLibraries(JNIEnv* env, jobject) {
+    std::vector<std::string> libraries;
+    dl_iterate_phdr(collect_loaded_library, &libraries);
+    jclass string_class = env->FindClass("java/lang/String");
+    if (!string_class) return nullptr;
+    jobjectArray result = env->NewObjectArray(jsize(libraries.size()), string_class, nullptr);
+    if (!result) return nullptr;
+    for (jsize i = 0; i < jsize(libraries.size()); ++i) {
+        jstring name = env->NewStringUTF(libraries[size_t(i)].c_str());
+        if (name) {
+            env->SetObjectArrayElement(result, i, name);
+            env->DeleteLocalRef(name);
+        }
+    }
+    return result;
+}
 
 extern "C" JNIEXPORT jint JNICALL Java_dev_hyperwin_app_GpuService_nativeStart(JNIEnv* env, jobject, jobject window,
                                                                               jobject heap, jint flags, jint width,
@@ -34,6 +63,26 @@ extern "C" JNIEXPORT void JNICALL Java_dev_hyperwin_app_GpuService_nativeSetLaye
 
 extern "C" JNIEXPORT void JNICALL Java_dev_hyperwin_app_GpuService_nativeSetVsync(JNIEnv*, jobject, jboolean on) {
     hwgpu_host_set_vsync(on ? 1 : 0);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_hyperwin_app_GpuService_nativeSetFrameRate(JNIEnv*, jobject, jfloat hz) {
+    hwgpu_host_set_frame_rate(float(hz));
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_hyperwin_app_GpuService_nativeSetBoost(JNIEnv*, jobject, jboolean on) {
+    hwgpu_host_set_boost(on ? 1 : 0);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_hyperwin_app_GpuService_nativeSetPin(JNIEnv*, jobject, jboolean on) {
+    hwgpu_host_set_pin(on ? 1 : 0);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_hyperwin_app_GpuService_nativeSetSubmitPin(JNIEnv*, jobject, jboolean on) {
+    hwgpu_host_set_submit_pin(on ? 1 : 0);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_hyperwin_app_GpuService_nativeSetHud(JNIEnv*, jobject, jint mode) {
+    hwgpu_host_set_hud(int(mode));
 }
 
 // HwD3D's layer and a Surface on it, or nulls.

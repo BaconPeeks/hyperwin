@@ -1,0 +1,42 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>HyperWin H.264 playback check</title>
+<style>
+  body { margin: 24px; font: 16px system-ui, sans-serif; background: #171a21; color: #f5f7fa; }
+  video { width: min(960px, 90vw); background: #000; }
+  pre { position: fixed; right: 8px; bottom: 8px; z-index: 10; width: min(520px, 42vw); max-height: 32vh; overflow: auto; margin: 0; padding: 10px; white-space: pre-wrap; font: 14px ui-monospace, monospace; background: #10131acc; border: 1px solid #8993a4; }
+</style>
+<h1>HyperWin H.264 / NV12 playback check</h1>
+<video id="video" autoplay muted controls loop playsinline src="hyperwin_video_probe.mp4"></video>
+<pre id="status">starting…</pre>
+<script>
+const video = document.querySelector('#video');
+const status = document.querySelector('#status');
+let presented = 0;
+let capability = 'MediaCapabilities: pending';
+function update() {
+  const q = video.getVideoPlaybackQuality?.();
+  status.textContent = [
+    `state=${video.error ? `error-${video.error.code}` : video.paused ? 'paused' : 'playing'}`,
+    `time=${video.currentTime.toFixed(3)}s size=${video.videoWidth}x${video.videoHeight}`,
+    `readyState=${video.readyState} presented=${q?.totalVideoFrames ?? presented}`,
+    `dropped=${q?.droppedVideoFrames ?? 'n/a'} decoded=${q?.totalVideoFrames ?? 'n/a'}`,
+    capability
+  ].join('\n');
+  document.title = `H.264 ${video.paused ? 'paused' : 'playing'} ${video.currentTime.toFixed(3)}s`;
+}
+for (const event of ['loadedmetadata', 'canplay', 'playing', 'pause', 'error'])
+  video.addEventListener(event, update);
+video.requestVideoFrameCallback?.(function tick() { presented++; update(); video.requestVideoFrameCallback(tick); });
+update();
+if (navigator.mediaCapabilities) {
+  navigator.mediaCapabilities.decodingInfo({
+    type: 'file',
+    video: { contentType: 'video/mp4; codecs="avc1.42E01E"', width: 320, height: 240, bitrate: 1541660, framerate: 30 }
+  }).then(info => {
+    capability = `MediaCapabilities: supported=${info.supported} smooth=${info.smooth} powerEfficient=${info.powerEfficient}`;
+    update();
+    document.title += ` | supported=${info.supported} smooth=${info.smooth} powerEfficient=${info.powerEfficient}`;
+  }).catch(error => { capability = `MediaCapabilities error=${error}`; update(); });
+}
+</script>

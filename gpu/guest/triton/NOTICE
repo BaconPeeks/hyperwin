@@ -1,0 +1,57 @@
+HyperWin GPU, Triton kernel driver: third-party notices
+
+The files under upstream/ come from https://github.com/utmapp/viogpu-wddm, branch "neptune", commit
+d25bb08 (2026-11-16), itself derived from https://github.com/virtio-win/kvm-guest-drivers-windows.
+They are used under the BSD license in upstream/LICENSE (Red Hat, Inc. and/or its affiliates) and, for
+upstream/VirtIO, upstream/VirtIO/LICENSE (Red Hat, Google, IBM). Every copyright header is kept as it was.
+
+Not taken: common/viogpu_pci.cpp and common/viogpu_pci.h (the .cpp is under the GNU GPL version 2), the
+VirtIO library's .c files, viogpudo, viogpuap, viogpusc, the build files. hw/viogpu_pci.h and
+hw/hwvirtio.cpp are HyperWin's own and replace them.
+
+Changed from upstream (each change is inside #ifdef HWTRITON):
+  upstream/viogpu3d/viogpu_adapter.cpp  VioGpuAdapter::CheckHardware
+
+Files taken. Those marked * carry no license header upstream and are covered by the repository's LICENSE:
+* upstream/VirtIO/VirtIO.h
+* upstream/VirtIO/kdebugprint.h
+* upstream/VirtIO/linux/types.h
+  upstream/VirtIO/linux/virtio_config.h
+  upstream/VirtIO/linux/virtio_types.h
+* upstream/VirtIO/osdep.h
+  upstream/VirtIO/virtio_pci.h
+  upstream/VirtIO/virtio_pci_common.h
+  upstream/VirtIO/virtio_ring.h
+* upstream/common/baseobj.cpp
+* upstream/common/baseobj.h
+* upstream/common/bitops.cpp
+* upstream/common/bitops.h
+* upstream/common/edid.cpp
+* upstream/common/edid.h
+* upstream/common/handle.h
+  upstream/common/helper.h
+* upstream/common/linked_list.h
+  upstream/common/venus_hw.h
+  upstream/common/viogpu.h
+  upstream/common/viogpu_idr.cpp
+  upstream/common/viogpu_idr.h
+  upstream/common/viogpu_pnp_fixup.cpp
+  upstream/common/viogpu_pnp_fixup.h
+  upstream/common/viogpu_queue.cpp
+  upstream/common/viogpu_queue.h
+* upstream/common/virgl_hw.h
+  upstream/shared/viogpum.h
+  upstream/viogpu3d/driver.cpp
+  upstream/viogpu3d/driver.h
+* upstream/viogpu3d/resource.h
+* upstream/viogpu3d/trace.h
+  upstream/viogpu3d/viogpu_adapter.cpp
+  upstream/viogpu3d/viogpu_adapter.h
+* upstream/viogpu3d/viogpu_allocation.cpp
+* upstream/viogpu3d/viogpu_allocation.h
+* upstream/viogpu3d/viogpu_command.cpp
+* upstream/viogpu3d/viogpu_command.h
+* upstream/viogpu3d/viogpu_device.cpp
+* upstream/viogpu3d/viogpu_device.h
+* upstream/viogpu3d/viogpu_vidpn.cpp
+* upstream/viogpu3d/viogpu_vidpn.h

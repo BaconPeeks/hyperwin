@@ -75,10 +75,10 @@ index cdb4369..530a66c 100644
 +__attribute__((weak)) void virtGpuHostMemoryWasWritten() {}
 +#endif
 diff --git a/src/gfxstream/guest/platform/include/VirtGpu.h b/src/gfxstream/guest/platform/include/VirtGpu.h
-index 68885b3..15f3976 100644
+index 68885b3..6afe500 100644
 --- a/src/gfxstream/guest/platform/include/VirtGpu.h
 +++ b/src/gfxstream/guest/platform/include/VirtGpu.h
-@@ -202,6 +202,26 @@ class VirtGpuDevice {
+@@ -202,6 +202,30 @@ class VirtGpuDevice {
      enum VirtGpuCapset mCapset;
  };
  
@@ -92,14 +92,18 @@ index 68885b3..15f3976 100644
 +};
 +
 +#if defined(_WIN32)
-+// HyperWin scanout (sgpu_proto.h SGPU_CMD_SCANOUT), for the win32 WSI.
++// HyperWin scanout (sgpu_proto.h SGPU_CMD_SCANOUT / SGPU_CMD_SCANOUT_WINDOW), for the win32 WSI.
 +bool virtGpuScanoutSupported();                                         // the phone offers it
 +int virtGpuScanout(uint32_t resourceId, uint32_t index, uint32_t seq,
-+                   uint32_t flags = 0);  // resource 0 hides; flags SGPU_SCANOUT_*; 0 or -EIO
++                   uint32_t flags = 0, bool async = false);  // resource 0 hides; flags SGPU_SCANOUT_*; 0 or -EIO
++int virtGpuScanoutWindow(uint32_t resourceId, uint32_t index, uint32_t seq,
++                         uint32_t flags, int32_t x, int32_t y, uint32_t cw, uint32_t ch,
++                         const uint32_t crop[4], bool async = false);
++bool virtGpuWindowOverlayOk(void* hwnd, int32_t client_rect[4], uint32_t vis_crop[4]);
 +uint32_t virtGpuScanoutFree(uint32_t index);  // seq of the last show of index the screen let go of
 +bool virtGpuScanoutVsync();  // the phone wants every scanout frame paced to its screen
 +bool virtGpuScanoutDesktop(); // the phone is showing the Windows DWM desktop
-+void virtGpuScanoutCursor(void* hwnd); // updates cursor position/shape for fullscreen scanout (null to stop)
++void virtGpuScanoutCursor(void* hwnd, bool overlay = false); // updates cursor position/shape (null to stop)
 +#endif
 +
  VirtGpuDevice* kumquatCreateVirtGpuDevice(enum VirtGpuCapset capset = kCapsetNone, int fd = -1);
@@ -477,10 +481,10 @@ index 9113d96..39ea41a 100644
 +    return transfer(false, x, y, w, h);
  }
 diff --git a/src/gfxstream/guest/platform/windows/WindowsVirtGpuDevice.cpp b/src/gfxstream/guest/platform/windows/WindowsVirtGpuDevice.cpp
-index 9d8b83b..c2d1b67 100644
+index 9d8b83b..2f0aea9 100644
 --- a/src/gfxstream/guest/platform/windows/WindowsVirtGpuDevice.cpp
 +++ b/src/gfxstream/guest/platform/windows/WindowsVirtGpuDevice.cpp
-@@ -3,37 +3,555 @@
+@@ -3,37 +3,632 @@
   * SPDX-License-Identifier: MIT
   */
  
@@ -514,6 +518,9 @@ index 9d8b83b..c2d1b67 100644
 +            out.slot = wo.slot;
 +            out.generation = wo.generation;
 +        } else {
++            // A failed channel open may follow a successful CreateDevice/CTX_INIT; tear that down
++            // before falling back to the legacy device path.
++            hww_close(w);
 +            delete w;
 +            w = nullptr;
 +            dev = CreateFileW(HWGPU_USER_PATH, GENERIC_READ | GENERIC_WRITE, 0, nullptr,
@@ -538,6 +545,7 @@ index 9d8b83b..c2d1b67 100644
 +        if (!hwgpu_alive(hwgpu_chan_ctl(chan), out.generation) || !c->hello()) {
 +            mesa_loge("hwgpu: the phone did not answer on channel %u", out.slot);
 +            if (dev != INVALID_HANDLE_VALUE) CloseHandle(dev);
++            if (w) { hww_close(w); delete w; c->setAdapter(nullptr); }
 +            delete c;
 +            return;
 +        }
@@ -553,9 +561,8 @@ index 9d8b83b..c2d1b67 100644
 +    if (mBroken) return {};
 +    uint32_t n = uint32_t(len + tail_len);
 +    std::vector<uint8_t> r;
-+    if (hwgpu_write_all(mChan, mGeneration, 1, &n, sizeof(n)) &&
-+        hwgpu_write_all(mChan, mGeneration, 1, req, len) &&
-+        (!tail_len || hwgpu_write_all(mChan, mGeneration, 1, tail, tail_len)) &&
++    const struct hwgpu_iovec request[] = {{&n, sizeof(n)}, {req, len}, {tail, tail_len}};
++    if (hwgpu_writev_all(mChan, mGeneration, 1, request, 3) &&
 +        hwgpu_read_all(mChan, mGeneration, 1, &n, sizeof(n)) && n >= sizeof(vgpu_hdr) &&
 +        n <= (256u << 20)) {
 +        r.resize(n);
@@ -620,9 +627,8 @@ index 9d8b83b..c2d1b67 100644
 +    if (mBroken) return -EIO;
 +    uint64_t t0 = qpc_us();
 +    uint32_t n = uint32_t(len + tail_len);
-+    bool ok = hwgpu_write_all(mChan, mGeneration, 1, &n, sizeof(n)) &&
-+              hwgpu_write_all(mChan, mGeneration, 1, req, len) &&
-+              (!tail_len || hwgpu_write_all(mChan, mGeneration, 1, tail, tail_len));
++    const struct hwgpu_iovec request[] = {{&n, sizeof(n)}, {req, len}, {tail, tail_len}};
++    bool ok = hwgpu_writev_all(mChan, mGeneration, 1, request, 3);
 +    hwgpu_stat(reinterpret_cast<const vgpu_hdr*>(req)->type, qpc_us() - t0);
 +    if (ok) return 0;
 +    mesa_loge("hwgpu: channel %u lost", mSlot);
@@ -651,7 +657,17 @@ index 9d8b83b..c2d1b67 100644
 +    cc.context_init = uint32_t(capset == kCapsetNone ? kCapsetGfxStreamVulkan : capset) &
 +                      VGPU_CONTEXT_INIT_CAPSET_ID_MASK;
 +    char path[MAX_PATH] = {};
-+    GetModuleFileNameA(nullptr, path, sizeof(path));
++    DWORD path_len = GetModuleFileNameA(nullptr, path, sizeof(path));
++    if (path_len && path_len < sizeof(path)) {
++        sgpu_program program = {};
++        program.hdr.type = SGPU_CMD_PROGRAM;
++        program.hdr.flags = SGPU_FLAG_NO_REPLY;
++        program.path_bytes = path_len;
++        if (post(&program, sizeof(program), path, path_len)) {
++            mesa_loge("hwgpu: could not send the program path for the shader cache");
++            return 0;
++        }
++    }
 +    const char* name = strrchr(path, '\\') ? strrchr(path, '\\') + 1 : path;
 +    cc.nlen = uint32_t(std::min(strlen(name), sizeof(cc.debug_name) - 1));
 +    memcpy(cc.debug_name, name, cc.nlen);
@@ -755,14 +771,35 @@ index 9d8b83b..c2d1b67 100644
 +    c->post(&cur, sizeof(cur), rgba, size_t(w) * h * 4);
 +}
 +
-+void virtGpuScanoutCursor(void* hwnd) {
++void virtGpuScanoutCursor(void* hwnd, bool overlay) {
 +    auto* c = HwgpuConnection::get();
 +    if (!c || !c->chan()) return;
-+    if (hwnd) hwgpu_update_fullscreen_cursor(hwgpu_chan_ctl(c->chan()), static_cast<HWND>(hwnd), send_sgpu_cursor);
-+    else hwgpu_stop_fullscreen_watch(hwgpu_chan_ctl(c->chan()));
++    if (hwnd)
++        hwgpu_update_cursor_ex(hwgpu_chan_ctl(c->chan()), static_cast<HWND>(hwnd),
++                               send_sgpu_cursor, overlay ? 1 : 0);
++    else
++        hwgpu_stop_fullscreen_watch(hwgpu_chan_ctl(c->chan()));
 +}
 +
-+int virtGpuScanout(uint32_t resourceId, uint32_t index, uint32_t seq, uint32_t flags) {
++bool virtGpuWindowOverlayOk(void* hwnd, int32_t client_rect[4], uint32_t vis_crop[4]) {
++    RECT cr = {}, vr = {};
++    if (!hwgpu_window_overlay_ok(static_cast<HWND>(hwnd), &cr, &vr)) return false;
++    if (client_rect) {
++        client_rect[0] = cr.left;
++        client_rect[1] = cr.top;
++        client_rect[2] = cr.right;
++        client_rect[3] = cr.bottom;
++    }
++    if (vis_crop) {
++        vis_crop[0] = uint32_t(vr.left);
++        vis_crop[1] = uint32_t(vr.top);
++        vis_crop[2] = uint32_t(vr.right);
++        vis_crop[3] = uint32_t(vr.bottom);
++    }
++    return true;
++}
++
++int virtGpuScanout(uint32_t resourceId, uint32_t index, uint32_t seq, uint32_t flags, bool async) {
 +    auto* c = HwgpuConnection::get();
 +    if (!c) return -EIO;
 +    sgpu_scanout s = {};
@@ -771,6 +808,38 @@ index 9d8b83b..c2d1b67 100644
 +    s.index = index;
 +    s.seq = seq;
 +    s.flags = flags;
++    if (async && resourceId) {
++        s.hdr.flags = SGPU_FLAG_NO_REPLY;
++        return c->post(&s, sizeof(s));
++    }
++    return c->simple(&s, sizeof(s));
++}
++
++int virtGpuScanoutWindow(uint32_t resourceId, uint32_t index, uint32_t seq, uint32_t flags,
++                         int32_t x, int32_t y, uint32_t cw, uint32_t ch, const uint32_t crop[4],
++                         bool async) {
++    auto* c = HwgpuConnection::get();
++    if (!c) return -EIO;
++    sgpu_scanout_window s = {};
++    s.hdr.type = SGPU_CMD_SCANOUT_WINDOW;
++    s.resource_id = resourceId;
++    s.index = index;
++    s.seq = seq;
++    s.flags = flags;
++    s.x = x;
++    s.y = y;
++    s.cw = cw;
++    s.ch = ch;
++    if (crop) {
++        s.crop[0] = crop[0];
++        s.crop[1] = crop[1];
++        s.crop[2] = crop[2];
++        s.crop[3] = crop[3];
++    }
++    if (async && resourceId) {
++        s.hdr.flags = SGPU_FLAG_NO_REPLY;
++        return c->post(&s, sizeof(s));
++    }
 +    return c->simple(&s, sizeof(s));
 +}
 +
@@ -810,6 +879,12 @@ index 9d8b83b..c2d1b67 100644
 +    // bytes per message.
 +    std::vector<uint8_t> body;
 +    auto push = [&]() {
++        if (!pull) {
++            h.flags = SGPU_FLAG_NO_REPLY;
++            bool ok = post(&h, sizeof(h), body.data(), body.size()) == 0;
++            body.clear();
++            return ok;
++        }
 +        h.flags = 0;
 +        auto r = callLocked(&h, sizeof(h), body.data(), body.size());
 +        body.clear();
@@ -844,8 +919,11 @@ index 9d8b83b..c2d1b67 100644
 +        }
 +    }
 +    if (!pull) {
++        // This push is immediately followed by the command that consumes these bytes. Ring order
++        // guarantees the host applies it first, so waiting for an acknowledgement only stalls submit.
 +        if (!body.empty()) {
-+            if (!push()) mesa_loge("hwgpu: sync failed");
++            h.flags = SGPU_FLAG_NO_REPLY;
++            if (post(&h, sizeof(h), body.data(), body.size())) mesa_loge("hwgpu: sync push failed");
 +        } else if (mHeapMaps.load() > 0) {
 +            // Shared ranges only: nothing to answer, and the phone takes it before the bytes that follow.
 +            h.flags = SGPU_FLAG_NO_REPLY;
@@ -1025,7 +1103,10 @@ index 9d8b83b..c2d1b67 100644
 +        s.hdr.ring_idx = uint8_t(execbuffer.ring_idx);
 +    }
 +    s.size = execbuffer.command_size;
-+    int ret = c->simple(&s, sizeof(s), execbuffer.command, execbuffer.command_size);
++    // A queue submit is already the batch boundary for the encoded Vulkan draw calls. The host
++    // consumes it in ring order; no result is needed until a later explicit wait/query.
++    s.hdr.flags |= SGPU_FLAG_NO_REPLY;
++    int ret = c->post(&s, sizeof(s), execbuffer.command, execbuffer.command_size);
 +    if (execbuffer.flags & kFenceOut) {
 +        // No sync handles yet. Commands complete in order.
 +        execbuffer.handle.osHandle = -1;
@@ -1069,10 +1150,10 @@ index cce4cf1..8e358c4 100644
      VK_EXT_DEBUG_UTILS_EXTENSION_NAME,
  };
 diff --git a/src/gfxstream/guest/vulkan/gfxstream_vk_wsi.cpp b/src/gfxstream/guest/vulkan/gfxstream_vk_wsi.cpp
-index f45a199..af9f598 100644
+index f45a199..224a3aa 100644
 --- a/src/gfxstream/guest/vulkan/gfxstream_vk_wsi.cpp
 +++ b/src/gfxstream/guest/vulkan/gfxstream_vk_wsi.cpp
-@@ -7,6 +7,75 @@
+@@ -7,6 +7,93 @@
  #include "gfxstream_vk_private.h"
  #include "wsi_common.h"
  
@@ -1131,9 +1212,25 @@ index f45a199..af9f598 100644
 +}
 +
 +static VkResult hwgpu_scanout_present(VkDevice, uint32_t resource, uint32_t index, uint32_t seq,
-+                                      bool vsync) {
-+    return virtGpuScanout(resource, index, seq, vsync ? 1u /* SGPU_SCANOUT_VSYNC */ : 0) ? VK_ERROR_SURFACE_LOST_KHR
-+                                                                                 : VK_SUCCESS;
++                                      bool vsync, bool async) {
++    return virtGpuScanout(resource, index, seq, vsync ? 1u /* SGPU_SCANOUT_VSYNC */ : 0, async)
++               ? VK_ERROR_SURFACE_LOST_KHR
++               : VK_SUCCESS;
++}
++
++static VkResult hwgpu_scanout_window_present(VkDevice, uint32_t resource, uint32_t index,
++                                             uint32_t seq, bool vsync, int32_t x, int32_t y,
++                                             uint32_t cw, uint32_t ch, const uint32_t crop[4],
++                                             bool async) {
++    return virtGpuScanoutWindow(resource, index, seq, vsync ? 1u /* SGPU_SCANOUT_VSYNC */ : 0,
++                                x, y, cw, ch, crop, async)
++               ? VK_ERROR_SURFACE_LOST_KHR
++               : VK_SUCCESS;
++}
++
++static bool hwgpu_window_overlay_ok_cb(VkDevice, void* hwnd, int32_t client_rect[4],
++                                       uint32_t vis_crop[4]) {
++    return virtGpuWindowOverlayOk(hwnd, client_rect, vis_crop);
 +}
 +
 +static uint32_t hwgpu_scanout_released(VkDevice, uint32_t index) {
@@ -1142,13 +1239,15 @@ index f45a199..af9f598 100644
 +
 +static bool hwgpu_scanout_vsync(VkDevice) { return virtGpuScanoutVsync(); }
 +static bool hwgpu_scanout_desktop(VkDevice) { return virtGpuScanoutDesktop(); }
-+static void hwgpu_scanout_cursor(VkDevice, void* hwnd) { virtGpuScanoutCursor(hwnd); }
++static void hwgpu_scanout_cursor(VkDevice, void* hwnd, bool overlay) {
++    virtGpuScanoutCursor(hwnd, overlay);
++}
 +#endif
 +
  static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
  gfxstream_vk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char* pName) {
      VK_FROM_HANDLE(gfxstream_vk_physical_device, pdevice, physicalDevice);
-@@ -17,8 +86,9 @@ VkResult gfxstream_vk_wsi_init(struct gfxstream_vk_physical_device* physical_dev
+@@ -17,8 +104,9 @@ VkResult gfxstream_vk_wsi_init(struct gfxstream_vk_physical_device* physical_dev
      VkResult result = (VkResult)0;
  
      const struct wsi_device_options options = {
@@ -1159,7 +1258,7 @@ index f45a199..af9f598 100644
          .sw_device = true,
  #else
          .sw_device = false,
-@@ -34,6 +104,17 @@ VkResult gfxstream_vk_wsi_init(struct gfxstream_vk_physical_device* physical_dev
+@@ -34,6 +122,19 @@ VkResult gfxstream_vk_wsi_init(struct gfxstream_vk_physical_device* physical_dev
      // Support wsi_image_create_info::scanout
      physical_device->wsi_device.supports_scanout = true;
  
@@ -1168,6 +1267,8 @@ index f45a199..af9f598 100644
 +    physical_device->wsi_device.win32.hwgpu_scanout_alloc = hwgpu_scanout_alloc;
 +    physical_device->wsi_device.win32.hwgpu_scanout_free = hwgpu_scanout_free;
 +    physical_device->wsi_device.win32.hwgpu_scanout_present = hwgpu_scanout_present;
++    physical_device->wsi_device.win32.hwgpu_scanout_window_present = hwgpu_scanout_window_present;
++    physical_device->wsi_device.win32.hwgpu_window_overlay_ok = hwgpu_window_overlay_ok_cb;
 +    physical_device->wsi_device.win32.hwgpu_scanout_released = hwgpu_scanout_released;
 +    physical_device->wsi_device.win32.hwgpu_scanout_vsync = hwgpu_scanout_vsync;
 +    physical_device->wsi_device.win32.hwgpu_scanout_desktop = hwgpu_scanout_desktop;
@@ -1560,10 +1661,10 @@ index e7e077f..c1945e3 100644
     img_mem_barriers[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
     img_mem_barriers[0].dstAccessMask = 0;
 diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
-index fef8aee..47a8f35 100644
+index fef8aee..f65d072 100644
 --- a/src/vulkan/wsi/wsi_common.h
 +++ b/src/vulkan/wsi/wsi_common.h
-@@ -149,6 +149,28 @@ struct wsi_device {
+@@ -149,6 +149,36 @@ struct wsi_device {
        VkResult (*create_image_memory)(VkDevice device, void *resource,
                                        const VkAllocationCallbacks *alloc,
                                        VkDeviceMemory *out);
@@ -1580,19 +1681,27 @@ index fef8aee..47a8f35 100644
 +      void (*hwgpu_scanout_free)(VkDevice device, uint32_t resource);
 +      /* Shows resource as buffer index for the seq-th time. Resource 0 hides the layer. */
 +      VkResult (*hwgpu_scanout_present)(VkDevice device, uint32_t resource, uint32_t index,
-+                                        uint32_t seq, bool vsync);
++                                        uint32_t seq, bool vsync, bool async);
++      /* Shows resource on a windowed overlay layer at (x,y,cw,ch) clipped to crop[4]. Resource 0 hides. */
++      VkResult (*hwgpu_scanout_window_present)(VkDevice device, uint32_t resource, uint32_t index,
++                                               uint32_t seq, bool vsync, int32_t x, int32_t y,
++                                               uint32_t cw, uint32_t ch, const uint32_t crop[4],
++                                               bool async);
++      /* Whether hwnd's client rect is unobstructed for a windowed overlay layer. */
++      bool (*hwgpu_window_overlay_ok)(VkDevice device, void *hwnd, int32_t client_rect[4],
++                                      uint32_t vis_crop[4]);
 +      /* The seq of the last show of buffer index that the screen has let go of. */
 +      uint32_t (*hwgpu_scanout_released)(VkDevice device, uint32_t index);
 +      /* The phone wants every scanout frame paced to its screen, whatever the present mode. */
 +      bool (*hwgpu_scanout_vsync)(VkDevice device);
 +      /* The phone is showing the Windows DWM desktop (only true fullscreen windows may scan out). */
 +      bool (*hwgpu_scanout_desktop)(VkDevice device);
-+      /* Updates the cursor overlay over a fullscreen scanout window (null hwnd stops watching). */
-+      void (*hwgpu_scanout_cursor)(VkDevice device, void *hwnd);
++      /* Updates the cursor overlay over a scanout/overlay window (null hwnd stops watching). */
++      void (*hwgpu_scanout_cursor)(VkDevice device, void *hwnd, bool overlay);
     } win32;
  
     struct {
-@@ -218,6 +240,7 @@ struct wsi_device {
+@@ -218,6 +248,7 @@ struct wsi_device {
     WSI_CB(BindImageMemory);
     WSI_CB(BeginCommandBuffer);
     WSI_CB(CmdPipelineBarrier);
@@ -1624,7 +1733,7 @@ index 58b592a..68714f1 100644
     wsi_memory_type_select_cb select_blit_dst_memory_type;
  
 diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win32.cpp
-index 0622857..f5abc5d 100644
+index 0622857..9b0a8d8 100644
 --- a/src/vulkan/wsi/wsi_common_win32.cpp
 +++ b/src/vulkan/wsi/wsi_common_win32.cpp
 @@ -27,6 +27,8 @@
@@ -1679,18 +1788,20 @@ index 0622857..f5abc5d 100644
  };
  
  struct wsi_win32_swapchain {
-@@ -109,6 +126,10 @@ struct wsi_win32_swapchain {
+@@ -109,6 +126,12 @@ struct wsi_win32_swapchain {
     VkExtent2D                 extent;
     HWND wnd;
     HDC chain_dc;
 +   bool scanout;            /* frames go to the phone's screen, not through GDI */
-+   bool scanout_able;       /* GDI chain that could scan out: say SUBOPTIMAL once it fills the screen */
++   bool scanout_able;       /* GDI chain that could scan out: say SUBOPTIMAL once eligible */
 +   bool scanout_suggested;
++   bool scanout_live;       /* at least one synchronous present succeeded in the current mode */
++   bool scanout_overlay;    /* currently presenting on the windowed overlay layer */
 +   uint32_t scanout_next;   /* where the search for a free image starts */
     struct wsi_win32_image     images[0];
  };
  
-@@ -368,6 +389,10 @@ wsi_win32_surface_get_formats(VkIcdSurfaceBase *icd_surface,
+@@ -368,6 +391,10 @@ wsi_win32_surface_get_formats(VkIcdSurfaceBase *icd_surface,
     get_sorted_vk_formats(wsi_device, sorted_formats);
  
     for (unsigned i = 0; i < ARRAY_SIZE(sorted_formats); i++) {
@@ -1701,7 +1812,7 @@ index 0622857..f5abc5d 100644
        vk_outarray_append_typed(VkSurfaceFormatKHR, &out, f) {
           f->format = sorted_formats[i];
           f->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-@@ -390,6 +415,8 @@ wsi_win32_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
+@@ -390,6 +417,8 @@ wsi_win32_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
     get_sorted_vk_formats(wsi_device, sorted_formats);
  
     for (unsigned i = 0; i < ARRAY_SIZE(sorted_formats); i++) {
@@ -1710,7 +1821,7 @@ index 0622857..f5abc5d 100644
        vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, f) {
           assert(f->sType == VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR);
           f->surfaceFormat.format = sorted_formats[i];
-@@ -401,6 +428,9 @@ wsi_win32_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
+@@ -401,6 +430,9 @@ wsi_win32_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
  }
  
  static const VkPresentModeKHR present_modes_gdi[] = {
@@ -1720,7 +1831,7 @@ index 0622857..f5abc5d 100644
     VK_PRESENT_MODE_FIFO_KHR,
  };
  static const VkPresentModeKHR present_modes_dxgi[] = {
-@@ -529,6 +559,8 @@ wsi_dxgi_image_needs_blit(const struct wsi_device *wsi,
+@@ -529,6 +561,8 @@ wsi_dxgi_image_needs_blit(const struct wsi_device *wsi,
                            const struct wsi_dxgi_image_params *params,
                            VkDevice device)
  {
@@ -1729,7 +1840,7 @@ index 0622857..f5abc5d 100644
     if (wsi->win32.requires_blits && wsi->win32.requires_blits(device))
        return WSI_SWAPCHAIN_IMAGE_BLIT;
     else if (params->storage_image)
-@@ -536,6 +568,89 @@ wsi_dxgi_image_needs_blit(const struct wsi_device *wsi,
+@@ -536,6 +570,89 @@ wsi_dxgi_image_needs_blit(const struct wsi_device *wsi,
     return WSI_SWAPCHAIN_NO_BLIT;
  }
  
@@ -1819,7 +1930,7 @@ index 0622857..f5abc5d 100644
  VkResult
  wsi_dxgi_configure_image(const struct wsi_swapchain *chain,
                           const VkSwapchainCreateInfoKHR *pCreateInfo,
-@@ -547,7 +662,14 @@ wsi_dxgi_configure_image(const struct wsi_swapchain *chain,
+@@ -547,7 +664,14 @@ wsi_dxgi_configure_image(const struct wsi_swapchain *chain,
     if (result != VK_SUCCESS)
        return result;
  
@@ -1835,7 +1946,7 @@ index 0622857..f5abc5d 100644
  
     if (chain->blit.type != WSI_SWAPCHAIN_NO_BLIT) {
        wsi_configure_image_blit_image(chain, info);
-@@ -567,14 +689,19 @@ wsi_win32_image_init(VkDevice device_h,
+@@ -567,14 +691,19 @@ wsi_win32_image_init(VkDevice device_h,
  {
     VkResult result = wsi_create_image(&chain->base, &chain->base.image_info,
                                        &image->base);
@@ -1857,7 +1968,7 @@ index 0622857..f5abc5d 100644
        return VK_SUCCESS;
  
     chain->chain_dc = GetDC(chain->wnd);
-@@ -616,6 +743,20 @@ wsi_win32_image_finish(struct wsi_win32_swapchain *chain,
+@@ -616,6 +745,25 @@ wsi_win32_image_finish(struct wsi_win32_swapchain *chain,
     if(image->sw.bmp)
        DeleteObject(image->sw.bmp);
     wsi_destroy_image(&chain->base, &image->base);
@@ -1869,16 +1980,21 @@ index 0622857..f5abc5d 100644
 +static void
 +wsi_win32_scanout_hide(struct wsi_win32_swapchain *chain)
 +{
++   bool was_overlay = chain->scanout_overlay;
++   chain->scanout_live = false;
++   chain->scanout_overlay = false;
 +   if (chain->surface->scanout_chain != chain)
 +      return;
 +   if (chain->wsi->wsi->win32.hwgpu_scanout_cursor)
-+      chain->wsi->wsi->win32.hwgpu_scanout_cursor(chain->base.device, NULL);
-+   chain->wsi->wsi->win32.hwgpu_scanout_present(chain->base.device, 0, 0, 0, false);
++      chain->wsi->wsi->win32.hwgpu_scanout_cursor(chain->base.device, NULL, false);
++   chain->wsi->wsi->win32.hwgpu_scanout_present(chain->base.device, 0, 0, 0, false, false);
 +   chain->surface->scanout_chain = NULL;
++   if (was_overlay && chain->wnd && IsWindow(chain->wnd))
++      InvalidateRect(chain->wnd, NULL, FALSE);
  }
  
  static VkResult
-@@ -625,6 +766,9 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
+@@ -625,6 +773,9 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
     struct wsi_win32_swapchain *chain =
        (struct wsi_win32_swapchain *) drv_chain;
  
@@ -1888,7 +2004,7 @@ index 0622857..f5abc5d 100644
     for (uint32_t i = 0; i < chain->base.image_count; i++)
        wsi_win32_image_finish(chain, allocator, &chain->images[i]);
  
-@@ -742,6 +886,61 @@ wsi_win32_acquire_idle_cpu_image(struct wsi_win32_swapchain *chain,
+@@ -742,6 +893,61 @@ wsi_win32_acquire_idle_cpu_image(struct wsi_win32_swapchain *chain,
     return result;
  }
  
@@ -1950,7 +2066,7 @@ index 0622857..f5abc5d 100644
  static VkResult
  wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
                               const VkAcquireNextImageInfoKHR *info,
-@@ -754,6 +953,9 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
+@@ -754,6 +960,9 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
     if (chain->status != VK_SUCCESS)
        return chain->status;
  
@@ -1960,7 +2076,7 @@ index 0622857..f5abc5d 100644
     /* acquire timeout has to be explicitly handled for sw wsi */
     if (!chain->dxgi)
        return wsi_win32_acquire_idle_cpu_image(chain, info, image_index);
-@@ -823,6 +1025,145 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
+@@ -823,6 +1032,190 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
     return VK_SUCCESS;
  }
  
@@ -2026,16 +2142,35 @@ index 0622857..f5abc5d 100644
 +   return true;
 +}
 +
-+static bool
-+wsi_win32_scanout_wanted(const struct wsi_device *wsi, VkDevice device, HWND wnd)
++/* Returns 0 (GDI), 1 (fullscreen direct scanout), or 2 (zero-readback windowed overlay). */
++static int
++wsi_win32_scanout_mode(const struct wsi_device *wsi, VkDevice device, HWND wnd,
++                       VkExtent2D extent, int32_t out_cr[4], uint32_t out_crop[4])
 +{
 +   int env = wsi_win32_scanout_env();
 +   if (env == 0)
-+      return false;
++      return 0;
 +   bool desktop = wsi->win32.hwgpu_scanout_desktop && wsi->win32.hwgpu_scanout_desktop(device);
 +   if (env == 1 && !desktop)
-+      return true;
-+   return wsi_win32_window_fills_screen(wnd);
++      return 1;
++   if (wsi_win32_window_fills_screen(wnd))
++      return 1;
++   if (wsi->win32.hwgpu_scanout_window_present && wsi->win32.hwgpu_window_overlay_ok) {
++      int32_t cr[4] = {};
++      uint32_t crop[4] = {};
++      if (wsi->win32.hwgpu_window_overlay_ok(device, wnd, cr, crop)) {
++         uint32_t cw = (uint32_t)(cr[2] - cr[0]);
++         uint32_t ch = (uint32_t)(cr[3] - cr[1]);
++         if (cw > 0 && ch > 0 &&
++             ((extent.width == 0 && extent.height == 0) ||
++              (cw == extent.width && ch == extent.height))) {
++            if (out_cr) memcpy(out_cr, cr, sizeof(cr));
++            if (out_crop) memcpy(out_crop, crop, sizeof(crop));
++            return 2;
++         }
++      }
++   }
++   return 0;
 +}
 +
 +/* Whether a swapchain like this one could scan out, the window aside. */
@@ -2068,17 +2203,24 @@ index 0622857..f5abc5d 100644
 +{
 +   const struct wsi_device *wsi = chain->wsi->wsi;
 +   struct wsi_win32_image *image = &chain->images[image_index];
++   int32_t cr[4] = {};
++   uint32_t crop[4] = {};
++   int mode = wsi_win32_scanout_mode(wsi, chain->base.device, chain->wnd, chain->extent, cr, crop);
 +
-+   /* The window went to the background or out of fullscreen: GDI again, in a new swapchain. */
-+   if (!wsi_win32_scanout_wanted(wsi, chain->base.device, chain->wnd)) {
++   /* The window was occluded, resized, minimized, or closed: hide and recreate (GDI or new size). */
++   if (mode == 0) {
 +      wsi_win32_scanout_hide(chain);
 +      wsi_win32_set_image_idle(chain, image);
 +      chain->status = VK_ERROR_OUT_OF_DATE_KHR;
 +      return chain->status;
 +   }
 +
++   bool want_overlay = (mode == 2);
++   if (chain->scanout_live && chain->scanout_overlay != want_overlay)
++      chain->scanout_live = false;
++
 +   if (wsi->win32.hwgpu_scanout_cursor)
-+      wsi->win32.hwgpu_scanout_cursor(chain->base.device, chain->wnd);
++      wsi->win32.hwgpu_scanout_cursor(chain->base.device, chain->wnd, want_overlay);
 +
 +   /* wsi_common_queue_present waited for this image's blit (a sw device always does), so the
 +    * buffer holds the whole frame. */
@@ -2090,13 +2232,33 @@ index 0622857..f5abc5d 100644
 +   bool vsync = chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR ||
 +                chain->base.present_mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR ||
 +                (wsi->win32.hwgpu_scanout_vsync && wsi->win32.hwgpu_scanout_vsync(chain->base.device));
-+   if (wsi->win32.hwgpu_scanout_present(chain->base.device, image->scanout.resource,
-+                                        image_index, seq, vsync) != VK_SUCCESS) {
++   /* The first synchronous present verifies host support. After that, every present is one-way,
++    * including FIFO: the host applies the requested pacing, and scanout_free prevents the guest
++    * from reusing an image until the host consumes its scanout request. Ring order preserves FIFO. */
++   bool async = chain->scanout_live;
++   VkResult res;
++   if (want_overlay) {
++      uint32_t cw = (uint32_t)(cr[2] - cr[0]);
++      uint32_t ch = (uint32_t)(cr[3] - cr[1]);
++      res = wsi->win32.hwgpu_scanout_window_present(chain->base.device, image->scanout.resource,
++                                                    image_index, seq, vsync, cr[0], cr[1], cw, ch,
++                                                    crop, async);
++   } else {
++      res = wsi->win32.hwgpu_scanout_present(chain->base.device, image->scanout.resource,
++                                             image_index, seq, vsync, async);
++   }
++   if (res != VK_SUCCESS) {
 +      chain->wsi->scanout.broken = true;
++      wsi_win32_scanout_hide(chain);
 +      wsi_win32_set_image_idle(chain, image);
 +      chain->status = VK_ERROR_OUT_OF_DATE_KHR;
 +      return chain->status;
 +   }
++   if (want_overlay && (!chain->scanout_live || !chain->scanout_overlay) &&
++       chain->wnd && IsWindow(chain->wnd))
++      InvalidateRect(chain->wnd, NULL, FALSE);
++   chain->scanout_live = true;
++   chain->scanout_overlay = want_overlay;
 +   chain->wsi->scanout.seq[image_index] = seq;
 +   chain->surface->scanout_chain = chain;
 +   wsi_win32_set_image_idle(chain, image);
@@ -2106,7 +2268,7 @@ index 0622857..f5abc5d 100644
  static VkResult
  wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
                          uint32_t image_index,
-@@ -837,6 +1178,8 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
+@@ -837,6 +1230,8 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
  
     if (chain->dxgi)
        return wsi_win32_queue_present_dxgi(chain, image, damage);
@@ -2115,14 +2277,15 @@ index 0622857..f5abc5d 100644
  
     char *ptr = (char *)image->base.cpu_map;
     char *dptr = (char *)image->sw.ppvBits;
-@@ -851,6 +1194,18 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
+@@ -851,6 +1246,19 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
  
     wsi_win32_set_image_idle(chain, image);
  
-+   /* The window now fills the screen: a new swapchain would scan out. Suggest SUBOPTIMAL first,
++   /* The window is now eligible for direct scanout or windowed overlay: suggest SUBOPTIMAL first,
 +    * then OUT_OF_DATE if the caller kept presenting on the GDI chain anyway. */
 +   if (chain->status == VK_SUCCESS && chain->scanout_able &&
-+       wsi_win32_scanout_wanted(chain->wsi->wsi, chain->base.device, chain->wnd)) {
++       wsi_win32_scanout_mode(chain->wsi->wsi, chain->base.device, chain->wnd, chain->extent,
++                              NULL, NULL) != 0) {
 +      if (!chain->scanout_suggested) {
 +         chain->scanout_suggested = true;
 +         return VK_SUBOPTIMAL_KHR;
@@ -2134,7 +2297,7 @@ index 0622857..f5abc5d 100644
     return chain->status;
  }
  
-@@ -929,12 +1284,14 @@ wsi_win32_surface_create_swapchain_dxgi(
+@@ -929,12 +1337,14 @@ wsi_win32_surface_create_swapchain_dxgi(
  }
  
  static VkResult
@@ -2150,7 +2313,7 @@ index 0622857..f5abc5d 100644
     struct wsi_swapchain **swapchain_out)
  {
     wsi_win32_surface *surface = (wsi_win32_surface *)icd_surface;
-@@ -972,6 +1329,7 @@ wsi_win32_surface_create_swapchain(
+@@ -972,6 +1382,7 @@ wsi_win32_surface_create_swapchain(
        { WSI_IMAGE_TYPE_DXGI },
     };
     dxgi_image_params.storage_image = (image_usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
@@ -2158,7 +2321,7 @@ index 0622857..f5abc5d 100644
  
     struct wsi_cpu_image_params cpu_image_params = {
        { WSI_IMAGE_TYPE_CPU },
-@@ -980,7 +1338,7 @@ wsi_win32_surface_create_swapchain(
+@@ -980,7 +1391,7 @@ wsi_win32_surface_create_swapchain(
     bool supports_dxgi = wsi->dxgi.factory &&
                          wsi->dxgi.dcomp &&
                          wsi->wsi->win32.get_d3d12_command_queue;
@@ -2167,7 +2330,7 @@ index 0622857..f5abc5d 100644
        &dxgi_image_params.base : &cpu_image_params.base;
  
     VkResult result = wsi_swapchain_init(wsi_device, &chain->base, device,
-@@ -1005,8 +1363,10 @@ wsi_win32_surface_create_swapchain(
+@@ -1005,8 +1416,10 @@ wsi_win32_surface_create_swapchain(
     chain->status = VK_SUCCESS;
  
     chain->surface = surface;
@@ -2179,7 +2342,7 @@ index 0622857..f5abc5d 100644
        result = wsi_win32_surface_create_swapchain_dxgi(surface, device, wsi, create_info, chain);
        if (result != VK_SUCCESS)
           goto fail;
-@@ -1036,6 +1396,33 @@ fail:
+@@ -1036,6 +1449,34 @@ fail:
     return result;
  }
  
@@ -2197,7 +2360,8 @@ index 0622857..f5abc5d 100644
 +   HWND wnd = ((VkIcdSurfaceWin32 *)icd_surface)->hwnd;
 +
 +   bool able = wsi_win32_scanout_possible(wsi, device, create_info);
-+   bool scanout = able && wsi_win32_scanout_wanted(wsi_device, device, wnd);
++   bool scanout = able &&
++      wsi_win32_scanout_mode(wsi_device, device, wnd, create_info->imageExtent, NULL, NULL) != 0;
 +   VkResult result =
 +      wsi_win32_surface_create_swapchain_mode(icd_surface, device, wsi_device, create_info,
 +                                              allocator, scanout, able, swapchain_out);
