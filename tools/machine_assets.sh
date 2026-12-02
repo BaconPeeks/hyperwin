@@ -23,14 +23,14 @@ cp "$ROOT/tools/offline/unattend.xml" "$OUT/unattend.xml"
 WIN=$ROOT/build/third_party/win
 mkdir -p "$OUT/guest"
 cp "$ROOT/build/agent/hwagent.exe" "$WIN/wintun/wintun/bin/arm64/wintun.dll" "$ROOT/build/testcert/hyperwin-ca.cer" "$ROOT/build/testcert/hyperwin-pkg.cer" "$OUT/guest/"
-# GPU (gpu/README.md): the ring driver and the Vulkan driver Windows apps load. Built here when
-# missing; the Mesa build takes a while the first time.
+# GPU (gpu/README.md): the ring driver and direct-channel Vulkan driver Windows apps load.
 [ -f "$ROOT/gpu/work/direct/hwgpu.sys" ] || sh "$ROOT/gpu/guest/direct/build.sh"
-[ -f "$ROOT/gpu/work/out/vulkan_hwgpu.dll" ] && [ -f "$ROOT/gpu/work/out/vulkan_hwgpu_x86.dll" ] || bash "$ROOT/gpu/guest/mesa/build.sh"
+[ -f "$ROOT/gpu/work/out/hwvk/vulkan_hwvk.dll" ] && [ -f "$ROOT/gpu/work/out/hwvk/vulkan_hwvk_x86.dll" ] || bash "$ROOT/gpu/guest/hwvk/build.sh"
+[ -f "$ROOT/gpu/work/out/hwgl/hwopengl.dll" ] && [ -f "$ROOT/gpu/work/out/hwgl/hwopengl_x86.dll" ] || bash "$ROOT/gpu/guest/hwgl/build.sh"
 [ -f "$ROOT/gpu/work/out/vulkan-1.dll" ] && [ -f "$ROOT/gpu/work/out/vulkan-1_x86.dll" ] || bash "$ROOT/gpu/guest/loader/build.sh"
-[ -f "$ROOT/gpu/work/out/dx/zink/opengl32.dll" ] || bash "$ROOT/gpu/guest/dx/build.sh"
+[ -f "$ROOT/gpu/work/out/dx/vkd3d/d3d12.dll" ] || bash "$ROOT/gpu/guest/dx/build.sh"
 mkdir -p "$OUT/guest/gpu"
-cp "$ROOT/gpu/work/direct/hwgpu.sys" "$ROOT/gpu/work/out/vulkan_hwgpu.dll" "$ROOT/gpu/work/out/vulkan_hwgpu.json" \
+cp "$ROOT/gpu/work/direct/hwgpu.sys" "$ROOT/gpu/work/out/hwvk/vulkan_hwvk.dll" "$ROOT/gpu/work/out/hwvk/vulkan_hwvk.json" \
    "$ROOT/gpu/work/out/vulkan-1.dll" "$ROOT/gpu/work/out/vulkan-1_x86.dll" "$OUT/guest/gpu/"
 # The input driver too, so machines made before a change get it (gpu-install.cmd swaps it in;
 # it loads at the next start). New machines already have it from drivers.json.
@@ -63,7 +63,7 @@ cp "$ROOT/build/hwcpufreq/hwcpufreq.sys" "$ROOT/guest/drivers/hwcpufreq/toggle.p
 # The render-only GPU adapter's package (wddm/README.md): driver, INF, and the Vulkan driver the INF
 # registers. Built here when its sources changed (the WDK headers are fetched into gpu/work, never kept).
 for f in "$ROOT"/gpu/guest/wddm/hwgpuw.c "$ROOT"/gpu/guest/wddm/hwgpuw.inf "$ROOT"/gpu/guest/wddm/hwdisplay.inc "$ROOT"/include/hw_wddm.h "$ROOT"/gpu/include/hwgpu_ring.h "$ROOT"/gpu/guest/hwd3d/umd.cpp "$ROOT"/gpu/guest/hwd3d/umd9.inc "$ROOT"/gpu/guest/hwd3d/umd12.inc "$ROOT"/gpu/guest/hwd3d/wire.h \
-  "$ROOT"/gpu/work/out/vulkan_hwgpu.dll "$ROOT"/gpu/work/out/vulkan_hwgpu_x86.dll; do
+  "$ROOT"/gpu/work/out/hwvk/vulkan_hwvk.dll "$ROOT"/gpu/work/out/hwvk/vulkan_hwvk_x86.dll; do
   [ "$ROOT/build/hwgpuw/pkg/hwgpuw.sys" -nt "$f" ] || { sh "$ROOT/gpu/guest/wddm/build.sh" >/dev/null; break; }
 done
 mkdir -p "$OUT/guest/gpu/hwgpuw"
@@ -92,8 +92,10 @@ TRITON=${TRITON_PKG:-}
 if [ -z "$TRITON" ]; then
   CANDIDATE=$ROOT/gpu/work/triton-out/pkg
   if [ ! -f "$CANDIDATE/hwopengl.dll" ] || [ ! -f "$CANDIDATE/hwopengl_x86.dll" ] || \
-     [ ! -f "$CANDIDATE/hwgladio.dll" ] || [ ! -f "$CANDIDATE/hwgladio_x86.dll" ] || \
-     [ ! -f "$CANDIDATE/libgallium_wgl.dll" ] || [ ! -f "$CANDIDATE/libgallium_wgl_x86.dll" ] || \
+     [ "$ROOT/gpu/work/out/hwgl/hwopengl.dll" -nt "$CANDIDATE/hwopengl.dll" ] || \
+     [ "$ROOT/gpu/work/out/hwgl/hwopengl_x86.dll" -nt "$CANDIDATE/hwopengl_x86.dll" ] || \
+     [ "$ROOT/gpu/guest/triton/hwtriton.inf" -nt "$CANDIDATE/hwtriton.inf" ] || \
+     [ ! -f "$CANDIDATE/vulkan_hwvk.dll" ] || [ ! -f "$CANDIDATE/vulkan_hwvk_x86.dll" ] || \
      [ ! -f "$CANDIDATE/hwtriton.inf" ]; then
     bash "$ROOT/gpu/guest/triton/umd/build.sh" >/dev/null
   fi
@@ -102,8 +104,8 @@ fi
 if [ -f "$TRITON/hwtriton.inf" ]; then
   mkdir -p "$OUT/guest/gpu/hwtriton"
   cp "$TRITON/hwtriton.inf" "$TRITON/hwtriton.sys" "$TRITON/hwtriton_umd.dll" "$TRITON/hwtriton_umd_x86.dll" "$OUT/guest/gpu/hwtriton/"
-  for f in vulkan_hwgpu.dll vulkan_hwgpu.json vulkan_hwgpu_x86.dll vulkan_hwgpu_x86.json \
-      hwopengl.dll hwopengl_x86.dll hwgladio.dll hwgladio_x86.dll libgallium_wgl.dll libgallium_wgl_x86.dll; do
+  for f in vulkan_hwvk.dll vulkan_hwvk.json vulkan_hwvk_x86.dll vulkan_hwvk_x86.json \
+      hwopengl.dll hwopengl_x86.dll; do
     if [ -f "$TRITON/$f" ]; then
       cp "$TRITON/$f" "$OUT/guest/gpu/hwtriton/"
     elif [ -f "$OUT/guest/gpu/hwgpuw/$f" ]; then
@@ -122,7 +124,7 @@ for f in "$ROOT"/gpu/guest/hwd3d/* "$ROOT/gpu/host/hwd3d/gen_thunks.py" "$ROOT/i
 done
 # vkd3d-proton (with DXVK's dxgi) and HwD3D are packaged for use.cmd. OpenGL uses the WDDM-registered Zink or Gladio ICD.
 cp -R "$ROOT/gpu/work/out/dx" "$OUT/guest/gpu/"
-rm -rf "$OUT/guest/gpu/dx/test" "$OUT/guest/gpu/dx/dxvk" "$OUT/guest/gpu/dx/sarek"   # test programs stay out, and no DXVK layer
+rm -rf "$OUT/guest/gpu/dx/test" "$OUT/guest/gpu/dx/dxvk" "$OUT/guest/gpu/dx/sarek" "$OUT/guest/gpu/dx/zink" "$OUT/guest/gpu/dx/zink-x86"   # test programs stay out, and no DXVK/guest-Zink layer
 perl -pe 's/\r?\n/\r\n/' "$ROOT/gpu/guest/dx/use.cmd" > "$OUT/guest/gpu/dx/use.cmd"
 cp "$ROOT/gpu/guest/dx/hasmanifest.ps1" "$OUT/guest/gpu/dx/hasmanifest.ps1"
 # GPU PhysX's Windows side (physx/, built by its own thread, frozen with their sha256 in gpu/work/physx): use.cmd and

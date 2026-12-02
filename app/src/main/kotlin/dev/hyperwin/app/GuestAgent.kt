@@ -36,8 +36,11 @@ object GuestAgent {
     private const val TOUCH = 12
     private const val CPU_MHZ = 13
     private const val CURSOR = 14
-    private const val VERSION = 5
+    private const val KEYBOARD = 15
+    private const val SESSION_LOCK = 16
+    private const val VERSION = 8
     const val ACTION_EXEC = "dev.hyperwin.app.EXEC"
+    const val ACTION_SHAPE = "dev.hyperwin.app.SHAPE"
     const val ACTION_PUSH = "dev.hyperwin.app.PUSH"
     /** Debug builds: --ei dx, dy, buttons, wheel, n (repeats, 2 ms apart) as relative mouse input. */
     const val ACTION_MOUSE = "dev.hyperwin.app.MOUSE"
@@ -45,6 +48,8 @@ object GuestAgent {
     const val ACTION_PAD = "dev.hyperwin.app.PAD"
     /** Debug builds: --es zip /sdcard/Download/x.zip adds a DXVK and switches to it; --es use shipped|<id> switches. */
     const val ACTION_DXVK = "dev.hyperwin.app.DXVK"
+    /** Debug builds: --es backend zink|gladio switches the phone-side OpenGL backend and restarts :games. */
+    const val ACTION_OPENGL = "dev.hyperwin.app.OPENGL"
 
     private val writeLock = Any()
     @Volatile private var vm: Any? = null
@@ -64,6 +69,9 @@ object GuestAgent {
     private val gameModeWatchGen = java.util.concurrent.atomic.AtomicInteger(0)
     /** Told when a game in Windows starts or stops wanting mouse-look (HW_AGENT_CURSOR). */
     @Volatile var onCursor: ((Boolean) -> Unit)? = null
+    /** Where Windows' touch keyboard is (HW_AGENT_KEYBOARD), in 0..65535 of the desktop; null while hidden. */
+    @Volatile var windowsKeyboard: android.graphics.Rect? = null
+        private set
     /** Told when a post-patch PnP driver update needs a Windows restart to take effect. */
     @Volatile var onGuestRebootNeeded: (() -> Unit)? = null
     @Volatile var guestRebootNeeded = false
@@ -113,12 +121,6 @@ object GuestAgent {
         if (connected) startNet()
     }
 
-    /** Selects the installed WDDM OpenGL ICD used by Windows' system opengl32.dll. */
-    fun applyOpenGlBackend(backend: String) {
-        if (backend != HwGpu.OPENGL_ZINK && backend != HwGpu.OPENGL_GLADIO) return
-        if (connected) exec("reg add HKLM\\SOFTWARE\\HyperWin\\Gpu /v OpenGLBackend /t REG_SZ /d $backend /f", hidden = true)
-    }
-
     private fun startNet() {
         val ctx = appContext ?: return
         net?.close()
@@ -130,10 +132,19 @@ object GuestAgent {
     }
 
     private fun connectLoop(machine: Any) {
+        var lastConnectError = 0L
         while (vm === machine) {
-            val pfd = runCatching {
-                machine.javaClass.getMethod("connectVsock", Long::class.javaPrimitiveType).invoke(machine, PORT) as ParcelFileDescriptor
-            }.getOrNull()
+            val pfd = try {
+                machine.javaClass.getMethod("connectVsock", Long::class.javaPrimitiveType)
+                    .invoke(machine, PORT) as ParcelFileDescriptor
+            } catch (e: Exception) {
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (now - lastConnectError >= 10_000) {
+                    Log.w(TAG, "vsock connect to guest agent failed: ${e.cause?.message ?: e.message}")
+                    lastConnectError = now
+                }
+                null
+            }
             if (pfd == null) { Thread.sleep(1000); continue }
             try {
                 out = FileOutputStream(pfd.fileDescriptor)
@@ -145,12 +156,16 @@ object GuestAgent {
                 Log.i(TAG, "link dropped: ${e.message}")
             } finally {
                 connected = false
+                // Once the guest link is gone its session state is unknowable. Hide app GPU
+                // surfaces until the next agent connection reports the active console state.
+                HwGpu.setWindowsLocked(true)
                 if (gameMode) {
                     gameMode = false
                     onGameModeChanged?.invoke(false)
                 }
                 ExperimentalCpuPerformance.disconnected()
                 agentVersion = 0
+                windowsKeyboard = null
                 out = null
                 doneWatchers.keys.toList().forEach { doneWatchers.remove(it)?.invoke(-1) }
                 fileResultOk = false
@@ -220,6 +235,17 @@ object GuestAgent {
                 }
             }
             CURSOR -> if (len >= 1) onCursor?.invoke(buf[0].toInt() != 0)
+            KEYBOARD -> if (len >= 8) {
+                val b = ByteBuffer.wrap(buf, 0, 8).order(ByteOrder.LITTLE_ENDIAN)
+                val r = android.graphics.Rect(b.short.toInt() and 0xffff, b.short.toInt() and 0xffff,
+                    b.short.toInt() and 0xffff, b.short.toInt() and 0xffff)
+                windowsKeyboard = if (r.isEmpty) null else r
+            }
+            SESSION_LOCK -> if (len >= 1) {
+                val locked = buf[0].toInt() != 0
+                Log.i(TAG, "Windows console session locked=$locked")
+                HwGpu.setWindowsLocked(locked)
+            }
             PORTS -> {
                 val b = ByteBuffer.wrap(buf, 0, len).order(ByteOrder.LITTLE_ENDIAN)
                 val tcp = (0 until (b.short.toInt() and 0xffff)).map { b.short.toInt() and 0xffff }.toSet()
@@ -291,6 +317,8 @@ object GuestAgent {
 
     /** Settings, Advanced: off leaves Windows' HyperWin files alone, for someone who installs their own drivers. */
     const val PREF_UPDATES = "manager_updates"
+    /** Plus a machine's id: its disk image grew and C: has not taken the room yet (AvfLaunch). */
+    const val PREF_GROW = "grow_disk_"
     /** Settings, Advanced: off leaves the Windows display size alone. */
     const val PREF_SCREEN = "manager_screen"
 
@@ -378,6 +406,19 @@ object GuestAgent {
         exec(cmd, hidden = true)
     }
 
+    /** After the disk image grew: C: is the last partition, so Windows extends it in place. */
+    private fun growSystemDrive(ctx: Context) {
+        val machine = Machine.active(ctx) ?: return
+        val prefs = ctx.getSharedPreferences("hyperwin", Context.MODE_PRIVATE)
+        if (!prefs.getBoolean(PREF_GROW + machine.dir.name, false)) return
+        val script = "\$ErrorActionPreference='Stop'; Update-Disk 0; \$max=(Get-PartitionSupportedSize -DriveLetter C).SizeMax; " +
+            "if (\$max - (Get-Partition -DriveLetter C).Size -gt 64MB) { Resize-Partition -DriveLetter C -Size \$max }"
+        val (rc, out) = run("powershell -NoProfile -EncodedCommand " +
+            android.util.Base64.encodeToString(script.toByteArray(Charsets.UTF_16LE), android.util.Base64.NO_WRAP), 300)
+        if (rc == 0) prefs.edit().remove(PREF_GROW + machine.dir.name).apply()
+        else Log.w(TAG, "could not extend C: (exit $rc): $out")
+    }
+
     /**
      * Brings C:\\HyperWin in step with this app's machine/guest files and installs what changed, inside
      * Windows (HyperWin Manager in the notification area shows the state). Files go over this link, so
@@ -391,9 +432,8 @@ object GuestAgent {
         val root = "C:\\HyperWin"
         val stamp = MachinePrep.gpuStamp(ctx)
         applyManagerSettings(ctx)
-        val openGlBackend = HwGpu.openGlBackend(ctx)
-        run("reg add HKLM\\SOFTWARE\\HyperWin\\Gpu /v OpenGLBackend /t REG_SZ /d $openGlBackend /f", 10)
-        run("cmd /c if exist $root\\gpu\\pending.install ($root\\gpu-install.cmd && del /q $root\\gpu\\pending.install)", 900)
+        growSystemDrive(ctx)
+        run("$root\\gpu\\hwmanager.exe gpu-install-pending", 900)
         if (!ctx.getSharedPreferences("hyperwin", Context.MODE_PRIVATE).getBoolean(PREF_UPDATES, true)) {
             Log.i(TAG, "driver update: turned off in settings; Windows keeps the files it has")
             return
@@ -420,7 +460,7 @@ object GuestAgent {
         val changed = walk("machine/guest").map { it.removePrefix("machine/guest/") }
             .filter { it != "hwagent.exe" && it != "gpu/stamp.txt" }
             .filter { have[it.replace('/', '\\').lowercase()] != sha256(ctx.assets.open("machine/guest/$it")) }
-        // The driver on the HyperWin GPU, as gpu-install.cmd chooses it. Not told by the PowerShell listing.
+        // The driver on the HyperWin GPU, as gpu-install chooses it. Not told by the PowerShell listing.
         val wantDisplay = if (ctx.assets.list("machine/guest/gpu/hwtriton").orEmpty().isNotEmpty()) "hwtriton" else "hwgpuw"
         val display = listing.lines().firstOrNull { it.startsWith("display ") }?.substring(8)?.trim()
         val wrongDisplay = display != null && !display.equals(wantDisplay, ignoreCase = true)
@@ -443,11 +483,11 @@ object GuestAgent {
             }
             changed.firstOrNull { !replace(it) }?.let { Log.e(TAG, "driver update stopped at $it"); return }
             // The .old copies must be gone before the installer hashes its package folders.
-            val (irc, out) = run("cmd /c del /s /q $root\\gpu\\*.old >nul 2>nul & del /q $root\\gpu\\reboot.needed 2>nul & $root\\gpu-install.cmd", 900)
+            val (irc, out) = run("$root\\gpu\\hwmanager.exe gpu-install", 900)
             out.lines().forEach { if (it.isNotBlank()) Log.i(TAG, "install| ${it.trimEnd()}") }
-            if (irc != 0) { Log.e(TAG, "driver update: gpu-install.cmd exit $irc; it runs again at the next start"); return }
+            if (irc != 0) { Log.e(TAG, "driver update: gpu-install exit $irc; it runs again at the next start"); return }
             if (!replace("gpu/stamp.txt")) return
-            run("cmd /c del /q $root\\gpu\\pending.install $root\\*.old 2>nul & del /s /q $root\\gpu\\*.old >nul 2>nul")
+            run("$root\\gpu\\hwmanager.exe cleanup")
             Machine.active(ctx)?.let { it.guestStamp = stamp; it.save() }
             Log.i(TAG, "driver update installed, stamp $stamp")
             val stop = if ("gpu/hwmanager.exe" in changed) "taskkill /f /im hwmanager.exe >nul 2>&1 & " else ""
@@ -511,6 +551,7 @@ object GuestAgent {
      * Debug builds take commands from adb:
      *   am broadcast -a dev.hyperwin.app.EXEC --es cmd "ipconfig /all" [--ez desktop true]
      *   am broadcast -a dev.hyperwin.app.PUSH --es src /data/local/tmp/x.exe --es dst "C:\\HyperWin\\x.exe"
+     *   am broadcast -a dev.hyperwin.app.SHAPE --es shape 16:9      (phone, 16:9, 16:10, 4:3)
      */
     private fun registerDebugCommands(ctx: Context) {
         if (receiver != null || ctx.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE == 0) return
@@ -536,6 +577,17 @@ object GuestAgent {
                                 Log.i(TAG, "dxvk now ${HwGpu.dxvkName(c)}; have ${HwGpu.dxvkList(c).map { it.id }}")
                             }
                         }
+                        ACTION_OPENGL -> intent.getStringExtra("backend")?.let { backend ->
+                            if (backend == HwGpu.OPENGL_ZINK || backend == HwGpu.OPENGL_GLADIO) {
+                                HwGpu.setOpenGlBackend(c, backend)
+                                Log.i(TAG, "opengl backend now ${HwGpu.openGlBackend(c)}")
+                            } else {
+                                Log.w(TAG, "ignoring unknown opengl backend: $backend")
+                            }
+                        }
+                        ACTION_SHAPE -> intent.getStringExtra("shape")?.takeIf { it in AvfPlan.SHAPES }?.let { shape ->
+                            Machine.active(c)?.let { Log.i(TAG, "shape $shape: Windows told ${AvfLaunch.setShape(c, it, shape)}") }
+                        }
                         ACTION_PAD -> if (intent.hasExtra("kind")) {
                             c.getSharedPreferences("hyperwin", Context.MODE_PRIVATE).edit()
                                 .putString(GamepadInput.PLAYER1, intent.getStringExtra("kind")).apply()
@@ -551,6 +603,6 @@ object GuestAgent {
                 }.start()
             }
         }
-        ctx.registerReceiver(receiver, IntentFilter().apply { addAction(ACTION_EXEC); addAction(ACTION_PUSH); addAction(ACTION_MOUSE); addAction(ACTION_PAD); addAction(ACTION_DXVK) }, Context.RECEIVER_EXPORTED)
+        ctx.registerReceiver(receiver, IntentFilter().apply { addAction(ACTION_EXEC); addAction(ACTION_PUSH); addAction(ACTION_MOUSE); addAction(ACTION_PAD); addAction(ACTION_DXVK); addAction(ACTION_OPENGL); addAction(ACTION_SHAPE) }, Context.RECEIVER_EXPORTED)
     }
 }

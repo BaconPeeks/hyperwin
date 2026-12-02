@@ -1,8 +1,8 @@
 diff --git a/common/base/heap_memory.cpp b/common/base/heap_memory.cpp
-index e06d785f..060f81f2 100644
+index e06d785..c572aa9 100644
 --- a/common/base/heap_memory.cpp
 +++ b/common/base/heap_memory.cpp
-@@ -26,6 +26,20 @@
+@@ -26,9 +26,35 @@
  
  #include "gfxstream/Macros.h"
  
@@ -12,6 +12,9 @@ index e06d785f..060f81f2 100644
 +// keeping a copy in step. A free hook returns nonzero when the address was its own.
 +void* (*g_alloc_hook)(size_t alignment, size_t size);
 +int (*g_free_hook)(void* addr);
++// HyperWin: host-visible memory of a type without HOST_CACHED is marked, so the app can have Windows
++// map it uncached (write-combined, as such types are on a PC): it then needs no cache upkeep.
++void (*g_uncached_hook)(void* addr);
 +}  // namespace
 +
 +extern "C" __attribute__((visibility("default"))) void gfxstream_set_host_memory_allocator(
@@ -20,10 +23,22 @@ index e06d785f..060f81f2 100644
 +    g_free_hook = release;
 +}
 +
++extern "C" __attribute__((visibility("default"))) void gfxstream_set_host_memory_uncached_hook(
++    void (*uncached)(void* addr)) {
++    g_uncached_hook = uncached;
++}
++
  namespace gfxstream {
  namespace base {
  
-@@ -41,6 +55,7 @@ HeapMemory::HeapMemory(size_t alignment, size_t size) {
++void HeapMemoryMarkUncached(void* addr) {
++    if (g_uncached_hook && addr) g_uncached_hook(addr);
++}
++
+ HeapMemory::HeapMemory(size_t alignment, size_t size) {
+     if (alignment == 0 || size == 0) {
+         return;
+@@ -41,6 +67,7 @@ HeapMemory::HeapMemory(size_t alignment, size_t size) {
          return;
      }
      size = ALIGN(size, alignment);
@@ -31,7 +46,7 @@ index e06d785f..060f81f2 100644
  #ifdef _WIN32
      mAddr = _aligned_malloc(size, alignment);
  #else
-@@ -62,6 +77,10 @@ HeapMemory& HeapMemory::operator=(HeapMemory&& other) noexcept {
+@@ -62,6 +89,10 @@ HeapMemory& HeapMemory::operator=(HeapMemory&& other) noexcept {
  }
  
  void HeapMemory::reset() {
@@ -42,8 +57,27 @@ index e06d785f..060f81f2 100644
      if (mAddr) {
  #ifdef _WIN32
          _aligned_free(mAddr);
+diff --git a/common/base/include/gfxstream/memory/heap_memory.h b/common/base/include/gfxstream/memory/heap_memory.h
+index 03c7abd..c025e50 100644
+--- a/common/base/include/gfxstream/memory/heap_memory.h
++++ b/common/base/include/gfxstream/memory/heap_memory.h
+@@ -14,10 +14,14 @@
+ #pragma once
+ 
+ #include <cstddef>
++#include <cstdint>
+ 
+ namespace gfxstream {
+ namespace base {
+ 
++// HyperWin (heap_memory.cpp): marks hook-allocated memory the guest may map uncached.
++void HeapMemoryMarkUncached(void* addr);
++
+ class HeapMemory {
+    public:
+     HeapMemory(size_t alignment, size_t size);
 diff --git a/host/gl/glestranslator/common/gl_dispatch.cpp b/host/gl/glestranslator/common/gl_dispatch.cpp
-index f2b9f422..d03c1c11 100644
+index f2b9f42..d03c1c1 100644
 --- a/host/gl/glestranslator/common/gl_dispatch.cpp
 +++ b/host/gl/glestranslator/common/gl_dispatch.cpp
 @@ -21,7 +21,7 @@
@@ -56,7 +90,7 @@ index f2b9f422..d03c1c11 100644
  #elif defined(WIN32)
  #include <windows.h>
 diff --git a/host/include/gfxstream/virtio-gpu-gfxstream-renderer-unstable.h b/host/include/gfxstream/virtio-gpu-gfxstream-renderer-unstable.h
-index 7d8d4314..b3806abd 100644
+index 7d8d431..b3806ab 100644
 --- a/host/include/gfxstream/virtio-gpu-gfxstream-renderer-unstable.h
 +++ b/host/include/gfxstream/virtio-gpu-gfxstream-renderer-unstable.h
 @@ -117,6 +117,10 @@ struct GfxstreamMetrics {
@@ -71,7 +105,7 @@ index 7d8d4314..b3806abd 100644
  }  // extern "C"
  #endif
 diff --git a/host/meson.build b/host/meson.build
-index 0bd599ef..6e710321 100644
+index 0bd599e..6e71032 100644
 --- a/host/meson.build
 +++ b/host/meson.build
 @@ -160,6 +160,11 @@ elif host_machine.system() == 'darwin'
@@ -87,7 +121,7 @@ index 0bd599ef..6e710321 100644
    deps_gfxstream_backend += [
      qnx_egl_dep,
 diff --git a/host/native_window/meson.build b/host/native_window/meson.build
-index fe6a556c..296a0996 100644
+index fe6a556..296a099 100644
 --- a/host/native_window/meson.build
 +++ b/host/native_window/meson.build
 @@ -14,7 +14,7 @@ includes_lib_host_native_window = [
@@ -99,8 +133,37 @@ index fe6a556c..296a0996 100644
    files_lib_host_native_window += files('native_sub_window_stub.cpp')
  elif host_machine.system() == 'darwin'
    files_lib_host_native_window += files('native_sub_window_cocoa.mm')
+diff --git a/host/render_thread.cpp b/host/render_thread.cpp
+index 4bddefb..f749b2a 100644
+--- a/host/render_thread.cpp
++++ b/host/render_thread.cpp
+@@ -25,6 +25,9 @@
+ 
+ #include "channel_stream.h"
+ #include "frame_buffer.h"
++#ifdef ANDROID
++#include <dlfcn.h>
++#endif
+ #include "read_buffer.h"
+ #include "render_channel_impl.h"
+ #if GFXSTREAM_ENABLE_HOST_GLES
+@@ -354,6 +357,14 @@ intptr_t RenderThread::main() {
+ 
+     std::shared_ptr<const ProcessResources> processResources;
+     if (mContextId && mContextId != INVALID_CONTEXT_ID) {
++#ifdef ANDROID
++        // HyperWin: tell the app which program this thread works for, so its pipeline cache is per game.
++        static const auto adopt = [] {
++            void* host = dlopen("libhwgpu.so", RTLD_NOW | RTLD_NOLOAD);
++            return reinterpret_cast<void (*)(uint32_t)>(host ? dlsym(host, "hwgpu_host_adopt_context") : nullptr);
++        }();
++        if (adopt) adopt(mContextId);
++#endif
+         tInfo->setPuid(mContextId);
+         processResources = FrameBuffer::getFB()->getProcessResources(mContextId);
+         tInfo->setProcessResources(processResources);
 diff --git a/host/virtio_gpu_context.cpp b/host/virtio_gpu_context.cpp
-index 320a1166..07437197 100644
+index 320a116..0743719 100644
 --- a/host/virtio_gpu_context.cpp
 +++ b/host/virtio_gpu_context.cpp
 @@ -14,6 +14,8 @@
@@ -127,7 +190,7 @@ index 320a1166..07437197 100644
      mAttachedResources.insert(resource.GetId());
  }
 diff --git a/host/virtio_gpu_gfxstream_renderer.cpp b/host/virtio_gpu_gfxstream_renderer.cpp
-index d6315ea3..73c84d32 100644
+index d6315ea..73c84d3 100644
 --- a/host/virtio_gpu_gfxstream_renderer.cpp
 +++ b/host/virtio_gpu_gfxstream_renderer.cpp
 @@ -22,6 +22,9 @@ extern "C" {
@@ -165,7 +228,7 @@ index d6315ea3..73c84d32 100644
      GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_STREAM_RENDERER_CATEGORY, "stream_renderer_flush()");
  
 diff --git a/host/virtio_gpu_pipe.cpp b/host/virtio_gpu_pipe.cpp
-index 896a9d6b..ddb952dc 100644
+index 896a9d6..ddb952d 100644
 --- a/host/virtio_gpu_pipe.cpp
 +++ b/host/virtio_gpu_pipe.cpp
 @@ -15,6 +15,7 @@
@@ -196,7 +259,7 @@ index 896a9d6b..ddb952dc 100644
              } else if (result != RenderChannel::IoResult::Ok) {
                  GFXSTREAM_ERROR("Failed to read data from RenderChannel.");
 diff --git a/host/virtio_gpu_resource.cpp b/host/virtio_gpu_resource.cpp
-index 4531a514..83bfe4ec 100644
+index 4531a51..83bfe4e 100644
 --- a/host/virtio_gpu_resource.cpp
 +++ b/host/virtio_gpu_resource.cpp
 @@ -522,6 +522,9 @@ int VirtioGpuResource::TransferRead(uint64_t offset, stream_renderer_box* box,
@@ -210,7 +273,7 @@ index 4531a514..83bfe4ec 100644
          GFXSTREAM_ERROR("Failed to transfer: failed to sync with backend resource.");
          return ret;
 diff --git a/host/vulkan/vk_common_operations.cpp b/host/vulkan/vk_common_operations.cpp
-index 7ecd8ea3..1494dd80 100644
+index 7ecd8ea..1494dd8 100644
 --- a/host/vulkan/vk_common_operations.cpp
 +++ b/host/vulkan/vk_common_operations.cpp
 @@ -1651,9 +1651,12 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
@@ -230,7 +293,7 @@ index 7ecd8ea3..1494dd80 100644
  
      GFXSTREAM_VERBOSE("Vulkan global emulation state successfully initialized.");
 diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
-index d737c56a..8bdac257 100644
+index d737c56..6faa957 100644
 --- a/host/vulkan/vk_decoder_global_state.cpp
 +++ b/host/vulkan/vk_decoder_global_state.cpp
 @@ -2581,7 +2581,9 @@ class VkDecoderGlobalState::Impl {
@@ -244,8 +307,22 @@ index d737c56a..8bdac257 100644
  #endif
  
          const auto r2features = m_vkEmulation->getRobustness2Features();
+@@ -7108,6 +7110,13 @@ class VkDecoderGlobalState::Impl {
+             memoryInfo.sharedMemory.emplace(std::move(*shmem));
+         } else if (auto* heapMem = std::get_if<gfxstream::base::HeapMemory>(&plan.backing)) {
+             memoryInfo.heapMemory.emplace(std::move(*heapMem));
++            // HyperWin: a type without HOST_CACHED may be mapped uncached in the guest.
++            const auto& guestProps = allocInputs.memoryProperties->getGuestMemoryProperties();
++            if (pAllocateInfo->memoryTypeIndex < guestProps.memoryTypeCount &&
++                !(guestProps.memoryTypes[pAllocateInfo->memoryTypeIndex].propertyFlags &
++                  VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) {
++                gfxstream::base::HeapMemoryMarkUncached(memoryInfo.heapMemory->getAddr());
++            }
+         }
+ 
+         if (!plan.isHostVisible()) {
 diff --git a/host/vulkan/vk_memory_allocation_helper.cpp b/host/vulkan/vk_memory_allocation_helper.cpp
-index 8e0079ed..b9754a73 100644
+index 8e0079e..b9754a7 100644
 --- a/host/vulkan/vk_memory_allocation_helper.cpp
 +++ b/host/vulkan/vk_memory_allocation_helper.cpp
 @@ -674,7 +674,8 @@ VkResult VkMemoryAllocationHelper::selectStrategy(
@@ -274,7 +351,7 @@ index 8e0079ed..b9754a73 100644
      return allocFlagsInfo.has_value() || opaqueCaptureAddressInfo.has_value() ||
              dedicatedAllocInfo.has_value() ||
 diff --git a/host/vulkan/vk_memory_allocation_helper.h b/host/vulkan/vk_memory_allocation_helper.h
-index 551671d3..5b732ab7 100644
+index 551671d..5b732ab 100644
 --- a/host/vulkan/vk_memory_allocation_helper.h
 +++ b/host/vulkan/vk_memory_allocation_helper.h
 @@ -235,6 +235,7 @@ struct VkMemoryAllocationPlan {
@@ -285,32 +362,3 @@ index 551671d3..5b732ab7 100644
  
      // Materializes the VkMemoryAllocateInfo and its pNext chain on the stack for the duration
      // of `fn(const VkMemoryAllocateInfo&)`.
-diff --git a/host/render_thread.cpp b/host/render_thread.cpp
-index 4bddefb..f749b2a 100644
---- a/host/render_thread.cpp
-+++ b/host/render_thread.cpp
-@@ -25,6 +25,9 @@
- 
- #include "channel_stream.h"
- #include "frame_buffer.h"
-+#ifdef ANDROID
-+#include <dlfcn.h>
-+#endif
- #include "read_buffer.h"
- #include "render_channel_impl.h"
- #if GFXSTREAM_ENABLE_HOST_GLES
-@@ -354,6 +357,14 @@ intptr_t RenderThread::main() {
- 
-     std::shared_ptr<const ProcessResources> processResources;
-     if (mContextId && mContextId != INVALID_CONTEXT_ID) {
-+#ifdef ANDROID
-+        // HyperWin: tell the app which program this thread works for, so its pipeline cache is per game.
-+        static const auto adopt = [] {
-+            void* host = dlopen("libhwgpu.so", RTLD_NOW | RTLD_NOLOAD);
-+            return reinterpret_cast<void (*)(uint32_t)>(host ? dlsym(host, "hwgpu_host_adopt_context") : nullptr);
-+        }();
-+        if (adopt) adopt(mContextId);
-+#endif
-         tInfo->setPuid(mContextId);
-         processResources = FrameBuffer::getFB()->getProcessResources(mContextId);
-         tInfo->setProcessResources(processResources);

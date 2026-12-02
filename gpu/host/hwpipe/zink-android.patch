@@ -1,5 +1,274 @@
+diff --git a/src/gallium/drivers/zink/zink_bo.c b/src/gallium/drivers/zink/zink_bo.c
+index fa5410b..3e51839 100644
+--- a/src/gallium/drivers/zink/zink_bo.c
++++ b/src/gallium/drivers/zink/zink_bo.c
+@@ -258,6 +258,12 @@ bo_create_internal(struct zink_screen *screen,
+    /* all non-suballocated bo can cache */
+    init_pb_cache = !pNext;
+ 
++#if DETECT_OS_ANDROID
++   bool is_ahb = pNext && vk_find_struct_const(pNext, IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID) != NULL;
++#else
++   bool is_ahb = false;
++#endif
++
+    alignment = get_optimal_alignment(screen, size, alignment);
+ 
+    VkMemoryAllocateFlagsInfo ai;
+@@ -265,7 +271,7 @@ bo_create_internal(struct zink_screen *screen,
+    ai.pNext = pNext;
+    ai.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    ai.deviceMask = 0;
+-   if (screen->info.have_KHR_buffer_device_address)
++   if (!is_ahb && screen->info.have_KHR_buffer_device_address)
+       pNext = &ai;
+ 
+    VkMemoryPriorityAllocateInfoEXT prio = {
+@@ -281,7 +287,7 @@ bo_create_internal(struct zink_screen *screen,
+    mai.pNext = pNext;
+    mai.allocationSize = size;
+    mai.memoryTypeIndex = mem_type_idx;
+-   if (screen->info.mem_props.memoryTypes[mai.memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
++   if (!is_ahb && (screen->info.mem_props.memoryTypes[mai.memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+       alignment = MAX2(alignment, screen->info.props.limits.minMemoryMapAlignment);
+       mai.allocationSize = align64(mai.allocationSize, screen->info.props.limits.minMemoryMapAlignment);
+    }
+diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/zink_context.c
+index 920682d..10fa3e4 100644
+--- a/src/gallium/drivers/zink/zink_context.c
++++ b/src/gallium/drivers/zink/zink_context.c
+@@ -5118,6 +5118,28 @@ zink_flush_resource(struct pipe_context *pctx,
+       res->queue = VK_QUEUE_FAMILY_FOREIGN_EXT;
+ }
+ 
++void
++zink_resource_prepare_present(struct pipe_context *pctx,
++                              struct pipe_resource *pres)
++{
++   if (!pctx || !pres)
++      return;
++   struct zink_context *ctx = zink_tc_context_unwrap(pctx);
++   struct zink_resource *res = zink_resource(pres);
++   if (!ctx || !res)
++      return;
++   struct zink_screen *screen = zink_screen(ctx->base.screen);
++   if (ctx->clears_enabled)
++      zink_flush_clears(ctx);
++   zink_batch_no_rp_safe(ctx);
++   if (screen->info.have_EXT_queue_family_foreign) {
++      res->obj->exportable = true;
++      res->obj->exportable_dmabuf = false;
++   }
++   screen->image_barrier(ctx, res, VK_IMAGE_LAYOUT_GENERAL, 0, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
++   zink_batch_reference_resource_rw(ctx, res, true);
++}
++
+ static struct pipe_stream_output_target *
+ zink_create_stream_output_target(struct pipe_context *pctx,
+                                  struct pipe_resource *pres,
+diff --git a/src/gallium/drivers/zink/zink_resource.c b/src/gallium/drivers/zink/zink_resource.c
+index 5f76edc..4f10a6d 100644
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -2862,6 +2862,179 @@ zink_resource_from_handle(struct pipe_screen *pscreen,
+ #endif
+ }
+ 
++struct pipe_resource *
++zink_resource_from_ahb(struct pipe_screen *pscreen,
++                       const struct pipe_resource *templ,
++                       void *ahb_ptr)
++{
++#if DETECT_OS_ANDROID
++   struct zink_screen *screen = zink_screen(pscreen);
++   struct AHardwareBuffer *ahb = (struct AHardwareBuffer *)ahb_ptr;
++   if (!screen || !templ || !ahb)
++      return NULL;
++
++   PFN_vkGetAndroidHardwareBufferPropertiesANDROID get_ahb_props =
++      (PFN_vkGetAndroidHardwareBufferPropertiesANDROID)screen->vk_GetDeviceProcAddr(
++         screen->dev, "vkGetAndroidHardwareBufferPropertiesANDROID");
++   if (!get_ahb_props)
++      return NULL;
++
++   VkAndroidHardwareBufferFormatPropertiesANDROID fp = {
++      .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID,
++      .pNext = NULL,
++   };
++   VkAndroidHardwareBufferPropertiesANDROID props = {
++      .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID,
++      .pNext = &fp,
++   };
++   if (get_ahb_props(screen->dev, ahb, &props) != VK_SUCCESS || !props.memoryTypeBits)
++      return NULL;
++
++   VkFormat vk_fmt = fp.format != VK_FORMAT_UNDEFINED ? fp.format : zink_get_format(screen, templ->format);
++   if (vk_fmt == VK_FORMAT_UNDEFINED)
++      return NULL;
++
++   unsigned mem_type_idx = UINT32_MAX;
++   for (unsigned i = 0; i < 32 && i < screen->info.mem_props.memoryTypeCount; i++) {
++      if (!(props.memoryTypeBits & (1u << i)))
++         continue;
++      if (mem_type_idx == UINT32_MAX)
++         mem_type_idx = i;
++      if (screen->info.mem_props.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
++         mem_type_idx = i;
++         break;
++      }
++   }
++   if (mem_type_idx == UINT32_MAX)
++      return NULL;
++
++   struct zink_resource *res = struct_pool_alloc(&screen->resource_structs);
++   if (!res)
++      return NULL;
++   res->base.b = *templ;
++   res->size = templ->width0;
++   res->base.b.screen = pscreen;
++   res->base.b.flags |= PIPE_RESOURCE_FLAG_DONT_MAP_DIRECTLY;
++   threaded_resource_init(&res->base.b, false);
++   pipe_reference_init(&res->base.b.reference, 1);
++
++   struct zink_resource_object *obj = CALLOC_STRUCT_CL(zink_resource_object);
++   if (!obj) {
++      threaded_resource_deinit(&res->base.b);
++      struct_pool_free(&screen->resource_structs, res);
++      return NULL;
++   }
++   obj->plane_count = 1;
++   u_rwlock_init(&obj->copy_lock);
++   simple_mtx_init(&obj->surface_mtx, mtx_plain);
++   pipe_reference_init(&obj->reference, 1);
++   obj->unordered_read = true;
++   obj->unordered_write = true;
++   obj->unsync_access = true;
++   obj->modifier = DRM_FORMAT_MOD_INVALID;
++   obj->last_dt_idx = obj->dt_idx = UINT32_MAX;
++   obj->copies[0] = UTIL_DYNARRAY_INIT;
++
++   VkFormat fmt_list[2] = { vk_fmt, VK_FORMAT_R8G8B8A8_SRGB };
++   VkImageFormatListCreateInfo format_list = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
++      .pNext = NULL,
++      .viewFormatCount = 2,
++      .pViewFormats = fmt_list,
++   };
++   VkExternalMemoryImageCreateInfo emici = {
++      .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
++      .pNext = (vk_fmt == VK_FORMAT_R8G8B8A8_UNORM) ? &format_list : NULL,
++      .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID,
++   };
++   VkImageCreateInfo ici = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++      .pNext = &emici,
++      .flags = (vk_fmt == VK_FORMAT_R8G8B8A8_UNORM) ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0,
++      .imageType = VK_IMAGE_TYPE_2D,
++      .format = vk_fmt,
++      .extent = { templ->width0, templ->height0, 1 },
++      .mipLevels = 1,
++      .arrayLayers = 1,
++      .samples = VK_SAMPLE_COUNT_1_BIT,
++      .tiling = VK_IMAGE_TILING_OPTIMAL,
++      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++               VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
++      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++   };
++   obj->vkusage = ici.usage;
++   obj->vkfeats = get_format_feature_flags(ici, screen, templ);
++   obj->transfer_dst = true;
++   obj->render_target = true;
++   obj->immutable_handle = true;
++
++   if (VKSCR(CreateImage)(screen->dev, &ici, NULL, &obj->image) != VK_SUCCESS) {
++      if (ici.flags) {
++         ici.flags = 0;
++         emici.pNext = NULL;
++         if (VKSCR(CreateImage)(screen->dev, &ici, NULL, &obj->image) != VK_SUCCESS)
++            goto fail_obj;
++      } else {
++         goto fail_obj;
++      }
++   }
++   obj->vkflags = ici.flags;
++
++   VkImportAndroidHardwareBufferInfoANDROID imp = {
++      .sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID,
++      .pNext = NULL,
++      .buffer = ahb,
++   };
++   VkMemoryDedicatedAllocateInfo ded = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
++      .pNext = &imp,
++      .image = obj->image,
++      .buffer = VK_NULL_HANDLE,
++   };
++   enum zink_heap heap = zink_heap_from_domain_flags(
++      screen->info.mem_props.memoryTypes[mem_type_idx].propertyFlags, 0);
++   obj->bo = zink_bo(zink_bo_create(screen, props.allocationSize, 4096, heap, ZINK_ALLOC_NO_SUBALLOC,
++                                    mem_type_idx, &ded, NULL));
++   if (!obj->bo)
++      goto fail_image;
++
++   obj->offset = zink_bo_get_offset(obj->bo);
++   obj->size = zink_bo_get_size(obj->bo);
++   obj->coherent = (screen->info.mem_props.memoryTypes[mem_type_idx].propertyFlags &
++                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
++   obj->host_visible = (screen->info.mem_props.memoryTypes[mem_type_idx].propertyFlags &
++                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
++
++   if (VKSCR(BindImageMemory)(screen->dev, obj->image, zink_bo_get_mem(obj->bo), 0) != VK_SUCCESS)
++      goto fail_bo;
++
++   _mesa_set_init(&obj->surface_cache, NULL, NULL, equals_surface_key);
++   res->obj = obj;
++   res->queue = VK_QUEUE_FAMILY_IGNORED;
++   res->layout = VK_IMAGE_LAYOUT_UNDEFINED;
++   res->internal_format = templ->format;
++   res->format = vk_fmt;
++   res->aspect = aspect_from_format(templ->format);
++   res->valid = true;
++   return &res->base.b;
++
++fail_bo:
++   zink_bo_unref(screen, obj->bo);
++fail_image:
++   VKSCR(DestroyImage)(screen->dev, obj->image, NULL);
++fail_obj:
++   util_dynarray_fini(&obj->copies[0]);
++   simple_mtx_destroy(&obj->surface_mtx);
++   FREE_CL(obj);
++   threaded_resource_deinit(&res->base.b);
++   struct_pool_free(&screen->resource_structs, res);
++   return NULL;
++#else
++   return NULL;
++#endif
++}
++
+ static struct pipe_resource *
+ zink_resource_from_user_memory(struct pipe_screen *pscreen,
+                  const struct pipe_resource *templ,
+diff --git a/src/gallium/drivers/zink/zink_resource.h b/src/gallium/drivers/zink/zink_resource.h
+index 02cd1a0..4153103 100644
+--- a/src/gallium/drivers/zink/zink_resource.h
++++ b/src/gallium/drivers/zink/zink_resource.h
+@@ -257,6 +257,12 @@ zink_resource_disable_unordered(struct zink_resource *res, bool disable_write)
+       zink_resource_disable_unordered_write(res);
+ }
+ 
++struct pipe_resource *
++zink_resource_from_ahb(struct pipe_screen *pscreen, const struct pipe_resource *templ, void *ahb_ptr);
++
++void
++zink_resource_prepare_present(struct pipe_context *pctx, struct pipe_resource *pres);
++
+ #ifdef __cplusplus
+ }
+ #endif
 diff --git a/src/gallium/drivers/zink/zink_screen.c b/src/gallium/drivers/zink/zink_screen.c
-index a099704..bc65433 100644
+index a099704..ec74916 100644
 --- a/src/gallium/drivers/zink/zink_screen.c
 +++ b/src/gallium/drivers/zink/zink_screen.c
 @@ -78,7 +78,7 @@ bool zink_tracing = false;
@@ -11,13 +280,111 @@ index a099704..bc65433 100644
  #define VK_LIBNAME "libvulkan.so"
  #else
  #define VK_LIBNAME "libvulkan.so.1"
-@@ -3795,7 +3795,8 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
+@@ -2984,6 +2984,40 @@ zink_create_logical_device(struct zink_screen *screen)
+    dci.ppEnabledExtensionNames = screen->info.extensions;
+    dci.enabledExtensionCount = screen->info.num_extensions;
+ 
++#if DETECT_OS_ANDROID
++   const char *extra_exts[ARRAY_SIZE(screen->info.extensions) + 1];
++   uint32_t next_ext_count = 0;
++   bool has_ahb_ext = false;
++   if (screen->vk.EnumerateDeviceExtensionProperties(screen->pdev, NULL, &next_ext_count, NULL) == VK_SUCCESS &&
++       next_ext_count > 0) {
++      VkExtensionProperties *p_exts = MALLOC(sizeof(VkExtensionProperties) * next_ext_count);
++      if (p_exts) {
++         if (screen->vk.EnumerateDeviceExtensionProperties(screen->pdev, NULL, &next_ext_count, p_exts) == VK_SUCCESS) {
++            for (uint32_t i = 0; i < next_ext_count; i++) {
++               if (!strcmp(p_exts[i].extensionName, "VK_ANDROID_external_memory_android_hardware_buffer")) {
++                  has_ahb_ext = true;
++                  break;
++               }
++            }
++         }
++         FREE(p_exts);
++      }
++   }
++   if (has_ahb_ext && screen->info.num_extensions < ARRAY_SIZE(extra_exts)) {
++      bool already = false;
++      for (uint32_t i = 0; i < screen->info.num_extensions; i++) {
++         extra_exts[i] = screen->info.extensions[i];
++         if (!strcmp(extra_exts[i], "VK_ANDROID_external_memory_android_hardware_buffer"))
++            already = true;
++      }
++      if (!already) {
++         extra_exts[screen->info.num_extensions] = "VK_ANDROID_external_memory_android_hardware_buffer";
++         dci.ppEnabledExtensionNames = extra_exts;
++         dci.enabledExtensionCount = screen->info.num_extensions + 1;
++      }
++   }
++#endif
++
+    return get_device(screen, &dci);
+ }
+ 
+@@ -3795,21 +3829,30 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
  
     u_trace_state_init();
  
 -   screen->loader_lib = util_dl_open(VK_LIBNAME);
-+   /* HyperWin: ZINK_VULKAN_LIB names the Vulkan library to load (hwpipe's host picks the top of the driver stack). */
-+   screen->loader_lib = util_dl_open(getenv("ZINK_VULKAN_LIB") ? getenv("ZINK_VULKAN_LIB") : VK_LIBNAME);
++   /* HyperWin: ZINK_VULKAN_LIB or ANDROID_EMU_VK_LOADER_PATH names the Vulkan library to load. */
++   const char *vk_lib = getenv("ZINK_VULKAN_LIB");
++   if (!vk_lib || !*vk_lib)
++      vk_lib = getenv("ANDROID_EMU_VK_LOADER_PATH");
++   if (!vk_lib || !*vk_lib)
++      vk_lib = VK_LIBNAME;
++   screen->loader_lib = util_dl_open(vk_lib);
     if (!screen->loader_lib) {
        if (!screen->driver_name_is_inferred)
-          mesa_loge("ZINK: failed to load "VK_LIBNAME);
+-         mesa_loge("ZINK: failed to load "VK_LIBNAME);
++         mesa_loge("ZINK: failed to load %s", vk_lib);
+       goto fail;
+    }
+ 
+    screen->vk_GetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)util_dl_get_proc_address(screen->loader_lib, "vkGetInstanceProcAddr");
+-   screen->vk_GetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)util_dl_get_proc_address(screen->loader_lib, "vkGetDeviceProcAddr");
+-   if (!screen->vk_GetInstanceProcAddr ||
+-       !screen->vk_GetDeviceProcAddr) {
++   if (!screen->vk_GetInstanceProcAddr)
++      screen->vk_GetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)util_dl_get_proc_address(screen->loader_lib, "vk_icdGetInstanceProcAddr");
++   if (!screen->vk_GetInstanceProcAddr) {
+       if (!screen->driver_name_is_inferred)
+-         mesa_loge("ZINK: failed to get proc address");
++         mesa_loge("ZINK: failed to get vkGetInstanceProcAddr");
+       goto fail;
+    }
++   screen->vk_GetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)util_dl_get_proc_address(screen->loader_lib, "vkGetDeviceProcAddr");
++   if (!screen->vk_GetDeviceProcAddr)
++      screen->vk_GetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)screen->vk_GetInstanceProcAddr(VK_NULL_HANDLE, "vkGetDeviceProcAddr");
+ 
+    if (config) {
+       driParseConfigFiles(config->options, config->options_info,
+@@ -3837,6 +3880,14 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
+    screen->instance_info = &instance_info;
+    simple_mtx_unlock(&instance_lock);
+ 
++   if (!screen->vk_GetDeviceProcAddr)
++      screen->vk_GetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)screen->vk_GetInstanceProcAddr(screen->instance, "vkGetDeviceProcAddr");
++   if (!screen->vk_GetDeviceProcAddr) {
++      if (!screen->driver_name_is_inferred)
++         mesa_loge("ZINK: failed to get vkGetDeviceProcAddr");
++      goto fail;
++   }
++
+    if (zink_debug & ZINK_DEBUG_VALIDATION) {
+       if (!screen->instance_info->have_layer_KHRONOS_validation &&
+           !screen->instance_info->have_layer_LUNARG_standard_validation) {
+diff --git a/src/gallium/drivers/zink/zink_types.h b/src/gallium/drivers/zink/zink_types.h
+index 48a734b..2d208f2 100644
+--- a/src/gallium/drivers/zink/zink_types.h
++++ b/src/gallium/drivers/zink/zink_types.h
+@@ -28,6 +28,10 @@
+ #define ZINK_TYPES_H
+ 
+ #include <vulkan/vulkan_core.h>
++#include "util/detect_os.h"
++#if DETECT_OS_ANDROID
++#include <vulkan/vulkan_android.h>
++#endif
+ 
+ #include "compiler/nir/nir_defines.h"
+ #include "compiler/nir/nir_shader_compiler_options.h"

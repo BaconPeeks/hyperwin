@@ -58,6 +58,24 @@ object AvfLaunch {
     @Volatile var sharedWindow: AvfPlan.SharedWindow? = null
         private set
 
+    /** Saves another screen shape for [machine]. With it running, Windows gets the new sizes at once (the display
+     * driver plugs the screen back in with them) and switches to the nearest one. True when Windows was told. */
+    fun setShape(ctx: Context, machine: Machine, aspect: String): Boolean {
+        val (w, h) = machine.frameSize()
+        machine.aspect = aspect
+        machine.screenSize = AvfPlan.nearestMode(aspect, w, h).let { "${it.first}x${it.second}" }
+        machine.save()
+        if (this.machine == null || Machine.active(ctx)?.dir != machine.dir) return false
+        val win = sharedWindow ?: return false
+        val (sw, sh) = machine.frameSize()
+        val native = AvfPlan.nativeScreen()
+        win.withBuffer {
+            AvfPlan.writeModes(it, aspect, sw to sh, GameSettings.windowsRefreshHz(ctx))
+            WindowBridge.nativeSetScreen(it, sw, sh, native.first, native.second, true)
+        }
+        return true
+    }
+
     /** AVF drops useKeyboard/useMouse, so input goes to the guest's hwvsinput.sys over vsock. */
     fun key(event: KeyEvent): Boolean = synchronized(keyboardLock) {
         if (machine == null) return false
@@ -211,6 +229,13 @@ object AvfLaunch {
             MachinePrep.hardenBoot(ctx, machine)
             val (width, height) = if (MachinePrep.refreshLoader(ctx, machine)) machine.frameSize()
                 else AvfPlan.FRAME_WIDTH to AvfPlan.FRAME_HEIGHT
+            // A bigger size picked in settings: the image grows, never shrinks. Windows then takes the room (GuestAgent).
+            val bytes = machine.diskSizeGb * (1L shl 30)
+            if (machine.disk.length() < bytes) {
+                java.io.RandomAccessFile(machine.disk, "rw").use { it.setLength(bytes) }
+                ctx.getSharedPreferences("hyperwin", Context.MODE_PRIVATE).edit()
+                    .putBoolean(GuestAgent.PREF_GROW + machine.dir.name, true).apply()
+            }
             val custom = GuestBoot.setupImage(firmware, listOf(machine.disk))
             val prev = sharedWindow
             sharedWindow = null

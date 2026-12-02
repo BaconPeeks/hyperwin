@@ -11,8 +11,8 @@ import java.io.RandomAccessFile
  * The ISO is the user's own setup disc. It is copied into private storage unchanged.
  * system.img is the writable target (4096-byte aligned, which AVF requires of every
  * RWDisk). oem.img is a FAT volume whose root holds autounattend.xml and whose hyperwin
- * directory holds the driver DLLs and the gfxstream ICD. First logon copies that
- * directory to C:\HyperWin and registers the ICD. System d3d11.dll stays put.
+ * directory holds GPU driver assets. First logon copies that directory to
+ * C:\HyperWin; the app later installs the HwVk adapter package. System d3d11.dll stays put.
  *
  * Test signing is not written into the ISO. Before each boot of an installed system
  * disk, [enableTestSigning] sets BCD element 16000049 on that disk's Windows loaders.
@@ -71,7 +71,7 @@ object WindowsInstall {
             system disk ${system.absolutePath} (${system.length()} bytes, 4096-aligned)
             driver disk ${oem.absolutePath} (${oem.length()} bytes)
             ISO copied unchanged. Test signing is set on the installed disk's BCD before boot.
-            Boot: setKernelPath(hyperwin.img), RWDisk(system), RWDisk(oem), RWDisk(iso), gfxstream Vulkan.
+            Boot: setKernelPath(hyperwin.img), RWDisk(system), RWDisk(oem), RWDisk(iso), HwVk Vulkan.
             Setup reads autounattend.xml from the driver disk and copies hyperwin\\ to C:\HyperWin.
         """.trimIndent()
         return Media(stagedIso, system, oem, detail)

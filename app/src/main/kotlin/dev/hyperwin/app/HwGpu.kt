@@ -32,12 +32,9 @@ import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 
 /**
- * Host side of the GPU rings. The gfxstream renderer, and the Vulkan driver it loads, run in a
- * process of their own ([GpuService], ":gpu"), which maps the same shared window. gfxstream loads
- * its driver once per process, so changing the driver means a new renderer process. Windows keeps
- * running across that: programs using the GPU at that moment lose it, and ones started after get
- * the new driver. A renderer crash does not take Windows down either; the system restarts the
- * service and [connection] hands it the window again.
+ * Host side of the GPU rings. The direct HwVk/HwD3D channel server runs in a process of its own
+ * ([GpuService], ":gpu"), which maps the same shared window. A renderer crash does not take Windows
+ * down; the system restarts the service and [connection] hands it the window again.
  */
 object HwGpu {
     data class ShaderCacheEntry(val id: String, val name: String, val bytes: Long, val shared: Boolean)
@@ -57,12 +54,11 @@ object HwGpu {
     fun openGlBackend(ctx: Context): String =
         prefs(ctx).getString(OPENGL_BACKEND, OPENGL_ZINK)?.takeIf { it == OPENGL_GLADIO } ?: OPENGL_ZINK
 
-    /** Changes the game-only OpenGL backend and restarts that renderer; DWM stays on its own renderer. */
+    /** Changes the game-only OpenGL backend on the phone and restarts that renderer; Windows and DWM are unchanged. */
     fun setOpenGlBackend(ctx: Context, backend: String) {
         require(backend == OPENGL_ZINK || backend == OPENGL_GLADIO)
         if (openGlBackend(ctx) == backend) return
         prefs(ctx).edit().putString(OPENGL_BACKEND, backend).apply()
-        GuestAgent.applyOpenGlBackend(backend)
         restartGames()
     }
 
@@ -390,8 +386,16 @@ object HwGpu {
     private var layerWidth = 0
     private var layerHeight = 0
     @Volatile private var frameRate = 0f
+    @Volatile var windowsLocked = true
+        private set
 
     const val VSYNC = "scanout_vsync"
+
+    fun setWindowsLocked(locked: Boolean) {
+        windowsLocked = locked
+        Log.i(TAG, "propagating Windows session lock=$locked to ${renderers.size} renderers")
+        for (r in renderers) r.send(GpuService.SESSION_LOCK, Bundle().apply { putBoolean("locked", locked) })
+    }
 
     /** Whether GPU frames wait for the phone's screen ("Limit to screen refresh"). On by default. */
     fun vsync(ctx: Context) = prefs(ctx).getBoolean(VSYNC, true)
@@ -550,6 +554,7 @@ object HwGpu {
                     putInt("width", width)
                     putInt("height", height)
                     putBundle("env", env(c, games).apply { if (games) putString("HWGPU_ROLE", "games") })
+                    putBoolean("windowsLocked", windowsLocked)
                     putBoolean("vsync", vsync(c))
                     putBoolean("pin", games && fastCores(c))
                     putBoolean("submitPin", games && fastSubmitCore(c))
@@ -1003,7 +1008,7 @@ object HwGpu {
         return ok
     }
 
-    /** What the renderer process sets before gfxstream loads its driver. */
+    /** Vulkan wrapper and driver environment used by the direct HwD3D channel. */
     private fun env(ctx: Context, games: Boolean): Bundle {
         val on = if (games) stack(ctx).filter { it.on } else emptyList()
         val layers = on.filter { it.isLayer }.map { it.library!! }.toMutableList()
@@ -1016,7 +1021,7 @@ object HwGpu {
         if (vkcap.isNotEmpty()) layers.add(0, "libvulkan_vkcap.so")
         val driver = if (games) on.first { !it.isLayer }.id.let { if (it == PHONE) null else File(driverDir(ctx), it) } else null
         return Bundle().apply {
-            // gfxstream opens the top wrapper as its Vulkan loader. Each wrapper opens the next one
+            // The Vulkan wrapper opens the next one in the chain
             // in HWGPU_VK_CHAIN, and the last opens HWGPU_VK_DRIVER, or the phone's libvulkan.so.
             // With no layers the plain wrapper still goes in, for the shader cache it keeps.
             // Each wrapper finds the next by its own file name, so a name is in the chain once, and never under the
@@ -1043,6 +1048,11 @@ object HwGpu {
                 putString("HWGPU_VK_STRICT", "1")
                 // OpenGL selection is scoped to :games, never DWM's desktop renderer.
                 putString("HWGPU_OPENGL_BACKEND", openGlBackend(ctx))
+                val openGlIcd = runCatching {
+                    Class.forName("android.os.SystemProperties").getMethod("get", String::class.java, String::class.java)
+                        .invoke(null, "debug.hwgpu.opengl_icd", "") as String
+                }.getOrDefault("")
+                if (openGlIcd.isNotEmpty()) putString("HWGPU_OPENGL_ICD", openGlIcd)
                 writeFsrLive(ctx)
                 putString("HWGPU_FSR_LIVE", fsrLiveFile(ctx).absolutePath)
             }
@@ -1082,8 +1092,9 @@ open class GpuService : Service() {
         const val SET_PIN = 12      // games: the "fastest cores" switch (HwGpu.setFastCores)
         const val SET_HUD = 13      // games: native DXVK HUD on/off (HwGpu.setHud)
         const val SET_SUBMIT_PIN = 14 // games: experimental DXVK submit-thread pin
+        const val SESSION_LOCK = 15
         private const val TAG = "HwGpu"
-        /** STREAM_RENDERER_FLAGS_* (gfxstream virtio-gpu-gfxstream-renderer.h), as ring_test uses. */
+        /** Legacy stream-renderer flags retained in the JNI ABI. */
         private const val USE_SURFACELESS = 1 shl 3
         private const val USE_VK = 1 shl 5
     }
@@ -1111,7 +1122,7 @@ open class GpuService : Service() {
         }.getOrDefault(emptyList())
         val libraries: List<String> = runCatching { nativeLoadedLibraries().filter { path ->
             val lower = path.lowercase()
-            lower.contains("vulkan") || lower.contains("malivk") || lower.contains("gfxstream") || lower.contains("base.apk")
+            lower.contains("vulkan") || lower.contains("malivk") || lower.contains("base.apk")
         } }.getOrDefault(emptyList())
         val loader = System.getenv("ANDROID_EMU_VK_LOADER_PATH") ?: "<unset>"
         val chain = System.getenv("HWGPU_VK_CHAIN") ?: "<unset>"
@@ -1130,6 +1141,7 @@ open class GpuService : Service() {
             SET_PIN -> if (started) nativeSetPin(msg.data.getBoolean("pin", false))
             SET_HUD -> if (started) nativeSetHud(msg.data.getInt("hud", 0))
             SET_SUBMIT_PIN -> if (started) nativeSetSubmitPin(msg.data.getBoolean("pin", false))
+            SESSION_LOCK -> if (started) nativeSetSessionLocked(msg.data.getBoolean("locked", true))
             DUMP_VK_MAPS -> if (started) logVulkanMappings("debug-request")
             PEER -> synchronized(peerLock) {
                 peer = msg.data.getParcelable("peer", Messenger::class.java)
@@ -1157,9 +1169,8 @@ open class GpuService : Service() {
                 keys.mapNotNull { key -> env?.getString(key)?.let { "$key=$it" } }.joinToString(" "))
         }
         val loaded = runCatching {
-            System.loadLibrary("gfxstream_backend")
             System.loadLibrary("hwgpu")
-        }.onFailure { Log.e(TAG, "GPU libraries missing from this build", it) }.isSuccess
+        }.onFailure { Log.e(TAG, "GPU service library missing from this build", it) }.isSuccess
         if (!loaded) return
         logVulkanMappings("after-load")
         memory = shm
@@ -1176,6 +1187,7 @@ open class GpuService : Service() {
         logVulkanMappings("after-nativeStart")
         nativeSetCallbacks()
         started = true
+        nativeSetSessionLocked(data.getBoolean("windowsLocked", true))
         nativeSetVsync(data.getBoolean("vsync", true))
         nativeSetHud(data.getInt("hud", 0))
         nativeSetSubmitPin(data.getBoolean("submitPin", false))
@@ -1261,7 +1273,7 @@ open class GpuService : Service() {
     override fun onDestroy() {
         if (started) nativeStop()
         Log.i(TAG, "renderer stopped")
-        // The driver cannot be unloaded and gfxstream cannot start twice in one process.
+        // Native Vulkan drivers cannot be unloaded safely from this process.
         Process.killProcess(Process.myPid())
     }
 
@@ -1274,6 +1286,7 @@ open class GpuService : Service() {
     private external fun nativeSetBoost(on: Boolean)
     private external fun nativeSetPin(on: Boolean)
     private external fun nativeSetSubmitPin(on: Boolean)
+    private external fun nativeSetSessionLocked(locked: Boolean)
     private external fun nativeSetHud(mode: Int)
     private external fun nativeSetD3dLayer(layer: SurfaceControl?, surface: Surface?)
     private external fun nativeSetCallbacks()

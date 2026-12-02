@@ -157,6 +157,9 @@ struct hwd3d_staging {
  * frames out of the 512 KiB rx ring. */
 #define HWD3D_QUERY_PAGE     (64u << 10)
 #define HWD3D_READBACK_SIZE  (9u << 20)
+/* Optional final word of HWD3D9_READ. Older guests omit it and keep the legacy pacing. */
+#define HWD3D9_READ_RESOURCE 0u
+#define HWD3D9_READ_PRESENT  1u
 #define HWD3D_MAP_STAGED_OK  0x40000000u
 #define HWD3D_QUERY_DATA     120u
 struct hwd3d_query_slot {

@@ -50,7 +50,7 @@
 #define HW_VSOCK_PORT_AGENT 5651
 /* Touch screen and Precision Touchpad contacts for hwhid.sys (guest/drivers/hwhid/hwhid.c). */
 #define HW_VSOCK_PORT_HID 5652
-#define HW_AGENT_VERSION 5
+#define HW_AGENT_VERSION 8
 #define HW_AGENT_PACKET 1       /* both ways: one IPv4 packet */
 #define HW_AGENT_EXEC 2         /* app -> guest: u32 id, u8 mode, UTF-8 command line */
 #define HW_AGENT_EXEC_OUT 3     /* guest -> app: u32 id, output bytes */
@@ -72,6 +72,11 @@
 /* guest -> app: u8 1 when the foreground program hides the cursor and holds it in (clipped, or a
  * fullscreen window): a game wants mouse-look, and the app captures the phone's mouse. */
 #define HW_AGENT_CURSOR 14
+/* guest -> app: where Windows' touch keyboard is: u16 left, top, right, bottom in 0..65535 of the desktop,
+ * all 0 when it is hidden. Touches there stay touches in trackpad mode. */
+#define HW_AGENT_KEYBOARD 15
+/* guest -> app: u8 1 when the Windows console session is locked, 0 after unlock. */
+#define HW_AGENT_SESSION_LOCK 16
 #define HW_AGENT_EXEC_SYSTEM 0  /* run as SYSTEM, output captured */
 #define HW_AGENT_EXEC_DESKTOP 1 /* start on the signed-in user's desktop */
 #define HW_AGENT_EXEC_HIDDEN 2  /* the same, with no console window (helpers such as "hwagent.exe keyboard") */

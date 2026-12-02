@@ -28,23 +28,20 @@ mkdir -p "$OUT"
   -idirafter "$K/um" -idirafter "$K/shared" -idirafter "$S/um" -idirafter "$S/shared" \
   -shared -static -o "$OUT/hwtriton_umd_x86.dll" "$D/umd.cpp" "$HERE/umd.def" -Wl,--entry,DllMain@12 -Wl,--kill-at -lgdi32 -luser32
 "$ROOT/build/third_party/win/llvm-mingw/bin/llvm-strip" "$OUT/hwtriton_umd_x86.dll"
-# hwtriton.inf registers Vulkan and the standard OpenGL ICD dispatcher on this adapter. Include all
-# ICD DLLs in the signed package; applications continue to load Windows' system opengl32.dll.
-VKOUT=$ROOT/gpu/work/out
-[ -f "$VKOUT/vulkan_hwgpu.dll" ] && [ -f "$VKOUT/vulkan_hwgpu_x86.dll" ] || bash "$ROOT/gpu/guest/mesa/build.sh" "$ROOT/gpu/work"
-[ -f "$ROOT/gpu/work/out/dx/zink/libgallium_wgl.dll" ] && [ -f "$ROOT/gpu/work/out/dx/zink-x86/libgallium_wgl.dll" ] || bash "$ROOT/gpu/guest/dx/build.sh" zink
-bash "$ROOT/gpu/host/gladio/build.sh" >/dev/null
-rm -f "$OUT/hwgl.dll" "$OUT/hwgl_x86.dll"
-cp "$VKOUT/vulkan_hwgpu.dll" "$VKOUT/vulkan_hwgpu.json" \
-   "$VKOUT/vulkan_hwgpu_x86.dll" "$VKOUT/vulkan_hwgpu_x86.json" "$OUT/"
-cp "$ROOT/gpu/work/gladio/out/hwopengl.dll" "$ROOT/gpu/work/gladio/out/hwopengl_x86.dll" \
-   "$ROOT/gpu/work/gladio/out/hwgladio.dll" "$ROOT/gpu/work/gladio/out/hwgladio_x86.dll" "$OUT/"
-cp "$ROOT/gpu/work/out/dx/zink/libgallium_wgl.dll" "$OUT/libgallium_wgl.dll"
-cp "$ROOT/gpu/work/out/dx/zink-x86/libgallium_wgl.dll" "$OUT/libgallium_wgl_x86.dll"
+# hwtriton.inf registers the direct-channel HwVk ICD and the thin HwGL OpenGL ICD on this
+# adapter. Include both architectures in the signed package; applications continue to load vulkan-1.dll / opengl32.dll.
+VKOUT=$ROOT/gpu/work/out/hwvk
+[ -f "$VKOUT/vulkan_hwvk.dll" ] && [ -f "$VKOUT/vulkan_hwvk_x86.dll" ] || bash "$ROOT/gpu/guest/hwvk/build.sh"
+GLOUT=$ROOT/gpu/work/out/hwgl
+bash "$ROOT/gpu/guest/hwgl/build.sh" >/dev/null
+rm -f "$OUT/hwgl.dll" "$OUT/hwgl_x86.dll" "$OUT/hwgladio.dll" "$OUT/hwgladio_x86.dll" "$OUT/libgallium_wgl.dll" "$OUT/libgallium_wgl_x86.dll"
+cp "$VKOUT/vulkan_hwvk.dll" "$VKOUT/vulkan_hwvk.json" \
+   "$VKOUT/vulkan_hwvk_x86.dll" "$VKOUT/vulkan_hwvk_x86.json" "$OUT/"
+cp "$GLOUT/hwopengl.dll" "$GLOUT/hwopengl_x86.dll" "$OUT/"
 if [ -f "$OUT/hwtriton.sys" ]; then
   HASH_FILES=("$OUT/hwtriton.sys" "$OUT/hwtriton_umd.dll" "$OUT/hwtriton_umd_x86.dll")
-  for extra in vulkan_hwgpu.dll vulkan_hwgpu.json vulkan_hwgpu_x86.dll vulkan_hwgpu_x86.json \
-      hwopengl.dll hwopengl_x86.dll hwgladio.dll hwgladio_x86.dll libgallium_wgl.dll libgallium_wgl_x86.dll; do
+  for extra in vulkan_hwvk.dll vulkan_hwvk.json vulkan_hwvk_x86.dll vulkan_hwvk_x86.json \
+      hwopengl.dll hwopengl_x86.dll; do
     [ -f "$OUT/$extra" ] && HASH_FILES+=("$OUT/$extra")
   done
   H=$(cat "${HASH_FILES[@]}" | shasum -a 256 | cut -c1-8)

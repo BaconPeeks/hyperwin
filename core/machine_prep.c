@@ -565,6 +565,13 @@ static int prepare(Prep *p)
         wimlib_get_wim_info(wim, &info);
         image = r->image_index;
         if (image < 1 || (uint32_t)image > info.image_count) { fail(p, "Edition %d is not in this ISO (it has %u).", image, info.image_count); goto out; }
+        /* WINDOWS/ARCH: 0 x86, 9 x64, 12 ARM64. Only ARM64 starts here, whatever the ISO's file name says. */
+        const char *arch = wimlib_get_image_property(wim, image, "WINDOWS/ARCH");
+        if (arch && strcmp(arch, "12")) {
+            fail(p, "This ISO is Windows for %s. A phone needs Windows for ARM64: pick an ARM64 Windows 11 ISO.",
+                 !strcmp(arch, "9") ? "PCs (x64)" : !strcmp(arch, "0") ? "32-bit PCs" : "another processor");
+            goto out;
+        }
     }
 
     snprintf(x, sizeof x, "%s/x", p->work);

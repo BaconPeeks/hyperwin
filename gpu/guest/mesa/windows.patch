@@ -11,6 +11,53 @@ index 6920ed7..3ee7a91 100644
        cpi->res->obj->new_dt = true;
  
     /* with implicit sync, the submit above already waited on the semaphore */
+diff --git a/src/gallium/drivers/zink/zink_program.c b/src/gallium/drivers/zink/zink_program.c
+index 61560b5..8490539 100644
+--- a/src/gallium/drivers/zink/zink_program.c
++++ b/src/gallium/drivers/zink/zink_program.c
+@@ -3107,6 +3107,7 @@ zink_set_primitive_emulation_keys(struct zink_context *ctx)
+    if (!screen->optimal_keys) {
+       lower_line_stipple = ctx->gfx_pipeline_state.rast_prim == MESA_PRIM_LINES &&
+                                 screen->driver_workarounds.no_linestipple &&
++                                !screen->driver_workarounds.no_line_gs &&
+                                 ctx->rast_state->base.line_stipple_enable &&
+                                 !ctx->num_so_targets;
+ 
+@@ -3122,6 +3123,7 @@ zink_set_primitive_emulation_keys(struct zink_context *ctx)
+ 
+       lower_line_smooth = ctx->gfx_pipeline_state.rast_prim == MESA_PRIM_LINES &&
+                           screen->driver_workarounds.no_linesmooth &&
++                          !screen->driver_workarounds.no_line_gs &&
+                           ctx->rast_state->base.line_smooth &&
+                           !ctx->num_so_targets;
+ 
+diff --git a/src/gallium/drivers/zink/zink_screen.c b/src/gallium/drivers/zink/zink_screen.c
+index a099704..7b588da 100644
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -3194,6 +3194,10 @@ init_driver_workarounds(struct zink_screen *screen)
+        */
+       screen->driver_workarounds.no_linestipple = true;
+    }
++   /* HyperWin: Arm's Mali compiler grows without bound (gigabytes, until Android kills the process) while it
++    * builds the geometry shaders that emulate line stipple and line smoothing. Those lines are drawn plain. */
++   if (screen->info.props.vendorID == 0x13B5)
++      screen->driver_workarounds.no_line_gs = true;
+ 
+    /* hardware line stipple needs a dynamic enable, since EDS3 pipelines keep the enable
+     * they were created with
+diff --git a/src/gallium/drivers/zink/zink_types.h b/src/gallium/drivers/zink/zink_types.h
+index 48a734b..c7cdc6d 100644
+--- a/src/gallium/drivers/zink/zink_types.h
++++ b/src/gallium/drivers/zink/zink_types.h
+@@ -1730,6 +1730,7 @@ struct zink_screen {
+       bool always_feedback_loop_zs;
+       bool track_renderpasses;
+       bool no_linestipple;
++      bool no_line_gs;
+       bool no_linesmooth;
+       bool no_thin_rectangular_lines;
+       bool can_do_invalid_linear_modifier;
 diff --git a/src/gfxstream/aemu/ring_buffer.cpp b/src/gfxstream/aemu/ring_buffer.cpp
 index 576bc5a..7a71e07 100644
 --- a/src/gfxstream/aemu/ring_buffer.cpp
@@ -481,10 +528,10 @@ index 9113d96..39ea41a 100644
 +    return transfer(false, x, y, w, h);
  }
 diff --git a/src/gfxstream/guest/platform/windows/WindowsVirtGpuDevice.cpp b/src/gfxstream/guest/platform/windows/WindowsVirtGpuDevice.cpp
-index 9d8b83b..2f0aea9 100644
+index 9d8b83b..e058eae 100644
 --- a/src/gfxstream/guest/platform/windows/WindowsVirtGpuDevice.cpp
 +++ b/src/gfxstream/guest/platform/windows/WindowsVirtGpuDevice.cpp
-@@ -3,37 +3,632 @@
+@@ -3,37 +3,640 @@
   * SPDX-License-Identifier: MIT
   */
  
@@ -783,7 +830,11 @@ index 9d8b83b..2f0aea9 100644
 +
 +bool virtGpuWindowOverlayOk(void* hwnd, int32_t client_rect[4], uint32_t vis_crop[4]) {
 +    RECT cr = {}, vr = {};
-+    if (!hwgpu_window_overlay_ok(static_cast<HWND>(hwnd), &cr, &vr)) return false;
++    RECT covers[HWGPU_COVERS];
++    int ncovers = 0;
++    g_hwgpu_take_covers = 1;
++    if (!hwgpu_window_overlay_covers(static_cast<HWND>(hwnd), &cr, &vr, covers, &ncovers)) return false;
++    if (auto* c = HwgpuConnection::get(); c && c->chan()) hwgpu_set_covers(hwgpu_chan_ctl(c->chan()), covers, ncovers);
 +    if (client_rect) {
 +        client_rect[0] = cr.left;
 +        client_rect[1] = cr.top;
@@ -1007,6 +1058,10 @@ index 9d8b83b..2f0aea9 100644
 +        if (dst) memcpy(dst, bytes.data(), std::min(size, bytes.size()));
 +    }
 +    if (!mCaps.vulkanCapset.blobAlignment) mCaps.vulkanCapset.blobAlignment = 4096;
++    // HyperWin: host-visible memory is mapped when the program maps it, not at allocation: a buffer the CPU
++    // never touches (pxvk's CUDA heap) then gets no grant, and the phone never flushes it at each sync.
++    // HWGPU_EAGER_MAP=1 puts back the old behaviour.
++    { const char* e = getenv("HWGPU_EAGER_MAP"); if (!e || e[0] != '1') mCaps.vulkanCapset.deferredMapping = 1; }
 +}
  
 +// The process context lives as long as the connection.
@@ -1733,7 +1788,7 @@ index 58b592a..68714f1 100644
     wsi_memory_type_select_cb select_blit_dst_memory_type;
  
 diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win32.cpp
-index 0622857..9b0a8d8 100644
+index 0622857..7b3c2b5 100644
 --- a/src/vulkan/wsi/wsi_common_win32.cpp
 +++ b/src/vulkan/wsi/wsi_common_win32.cpp
 @@ -27,6 +27,8 @@
@@ -2076,7 +2131,7 @@ index 0622857..9b0a8d8 100644
     /* acquire timeout has to be explicitly handled for sw wsi */
     if (!chain->dxgi)
        return wsi_win32_acquire_idle_cpu_image(chain, info, image_index);
-@@ -823,6 +1032,190 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
+@@ -823,6 +1032,191 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
     return VK_SUCCESS;
  }
  
@@ -2268,7 +2323,7 @@ index 0622857..9b0a8d8 100644
  static VkResult
  wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
                          uint32_t image_index,
-@@ -837,6 +1230,8 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
+@@ -837,6 +1231,8 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
  
     if (chain->dxgi)
        return wsi_win32_queue_present_dxgi(chain, image, damage);
@@ -2277,7 +2332,7 @@ index 0622857..9b0a8d8 100644
  
     char *ptr = (char *)image->base.cpu_map;
     char *dptr = (char *)image->sw.ppvBits;
-@@ -851,6 +1246,19 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
+@@ -851,6 +1247,19 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
  
     wsi_win32_set_image_idle(chain, image);
  
@@ -2297,7 +2352,7 @@ index 0622857..9b0a8d8 100644
     return chain->status;
  }
  
-@@ -929,12 +1337,14 @@ wsi_win32_surface_create_swapchain_dxgi(
+@@ -929,12 +1338,14 @@ wsi_win32_surface_create_swapchain_dxgi(
  }
  
  static VkResult
@@ -2313,7 +2368,7 @@ index 0622857..9b0a8d8 100644
     struct wsi_swapchain **swapchain_out)
  {
     wsi_win32_surface *surface = (wsi_win32_surface *)icd_surface;
-@@ -972,6 +1382,7 @@ wsi_win32_surface_create_swapchain(
+@@ -972,6 +1383,7 @@ wsi_win32_surface_create_swapchain(
        { WSI_IMAGE_TYPE_DXGI },
     };
     dxgi_image_params.storage_image = (image_usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
@@ -2321,7 +2376,7 @@ index 0622857..9b0a8d8 100644
  
     struct wsi_cpu_image_params cpu_image_params = {
        { WSI_IMAGE_TYPE_CPU },
-@@ -980,7 +1391,7 @@ wsi_win32_surface_create_swapchain(
+@@ -980,7 +1392,7 @@ wsi_win32_surface_create_swapchain(
     bool supports_dxgi = wsi->dxgi.factory &&
                          wsi->dxgi.dcomp &&
                          wsi->wsi->win32.get_d3d12_command_queue;
@@ -2330,7 +2385,7 @@ index 0622857..9b0a8d8 100644
        &dxgi_image_params.base : &cpu_image_params.base;
  
     VkResult result = wsi_swapchain_init(wsi_device, &chain->base, device,
-@@ -1005,8 +1416,10 @@ wsi_win32_surface_create_swapchain(
+@@ -1005,8 +1417,10 @@ wsi_win32_surface_create_swapchain(
     chain->status = VK_SUCCESS;
  
     chain->surface = surface;
@@ -2342,7 +2397,7 @@ index 0622857..9b0a8d8 100644
        result = wsi_win32_surface_create_swapchain_dxgi(surface, device, wsi, create_info, chain);
        if (result != VK_SUCCESS)
           goto fail;
-@@ -1036,6 +1449,34 @@ fail:
+@@ -1036,6 +1450,34 @@ fail:
     return result;
  }
  

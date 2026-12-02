@@ -1,6 +1,6 @@
 @echo off
 rem Installs or updates the HyperWin GPU in Windows (gpu/README.md): the ring driver hwgpu.sys and
-rem the Vulkan driver vulkan_hwgpu.dll; also the input driver hwvsinput.sys, the phone storage
+rem the direct-channel Vulkan driver vulkan_hwvk.dll; also the input driver hwvsinput.sys, the phone storage
 rem service hwfiles.exe, the sound driver hwaudio.sys and the touch driver hwhid.sys. Run as administrator or SYSTEM, by firstboot.cmd on new machines and by
 rem the app on older ones. Safe to run again.
 set G=C:\HyperWin\gpu
@@ -75,15 +75,21 @@ rem The display driver: Triton (gpu/guest/triton) when this app carries it, the 
 rem ACPI\HWGP0001, and -Service makes a Windows that went back to the other one count as changed.
 set "GPUPKG=hwgpuw"
 if exist %G%\hwtriton\hwtriton.inf set "GPUPKG=hwtriton"
+rem Remove retired guest-side OpenGL ICDs (hwgladio*, libgallium_wgl*, dx\zink*) left by older app versions.
+del /f /q %G%\hwtriton\hwgladio.dll %G%\hwtriton\hwgladio_x86.dll %G%\hwtriton\libgallium_wgl.dll %G%\hwtriton\libgallium_wgl_x86.dll >nul 2>&1
+if exist %G%\dx\zink rd /s /q %G%\dx\zink
+if exist %G%\dx\zink-x86 rd /s /q %G%\dx\zink-x86
+reg delete HKLM\SOFTWARE\HyperWin\Gpu /v OpenGLBackend /f >nul 2>&1
 powershell -NoProfile -ExecutionPolicy Bypass -File %G%\install-driver.ps1 %GPUPKG% %GPUID% %IFCHG% -Service %GPUPKG% || set "ERR=1"
+rem With hwtriton that adapter is the screen, so hwidd must add no monitor of its own: with two, both draw on the
+rem phone's one screen and it flickers between them. hwidd.dll asks this key, named for the older driver. It reads
+rem the key when it starts, so set it before the screen driver goes in.
+if "%GPUPKG%"=="hwtriton" reg add HKLM\SYSTEM\CurrentControlSet\Services\hwgpuw\Parameters /v Display /t REG_DWORD /d 1 /f >nul
 powershell -NoProfile -ExecutionPolicy Bypass -File %G%\install-driver.ps1 hwidd Root\HwIdd %IFCHG% || set "ERR=1"
 rem The desktop on the phone's GPU (wddm/README.md): DWM and the screen driver use the HyperWin GPU, and the
 rem screen driver asks for it. Set once; a value someone changed is left alone.
 reg query HKLM\SOFTWARE\HyperWin\Gpu /v HWD3D_SYSTEM >nul 2>&1 || reg add HKLM\SOFTWARE\HyperWin\Gpu /v HWD3D_SYSTEM /t REG_SZ /d dwm.exe,WUDFHost.exe /f >nul
 reg query HKLM\SOFTWARE\HyperWin\Gpu /v IddRender >nul 2>&1 || reg add HKLM\SOFTWARE\HyperWin\Gpu /v IddRender /t REG_DWORD /d 1 /f >nul
-rem With hwtriton that adapter is the screen, so hwidd must add no monitor of its own: with two, both draw on the
-rem phone's one screen and it flickers between them. hwidd.dll asks this key, named for the older driver.
-if "%GPUPKG%"=="hwtriton" reg add HKLM\SYSTEM\CurrentControlSet\Services\hwgpuw\Parameters /v Display /t REG_DWORD /d 1 /f >nul
 rem The HyperWin screen is the display at every logon, not just the first: Windows can lose its display settings,
 rem and the phone's screen then stays black. Setting the mode again also starts the picture: a screen that is already
 rem right stays black after a boot until this runs.
@@ -98,7 +104,12 @@ rem machine that has no adapter (wddm/README.md).
 set HWAD=0
 powershell -NoProfile -Command "if (Get-PnpDevice | ? HardwareID -contains '%GPUID%') { exit 0 } else { exit 1 }" && set HWAD=1
 rem With the adapter, Vulkan is found through its own VulkanDriverName: the global key goes. Without it the key is added.
-if "%HWAD%"=="1" (reg delete HKLM\SOFTWARE\Khronos\Vulkan\Drivers /v %G%\vulkan_hwgpu.json /f >nul 2>&1) else (reg add HKLM\SOFTWARE\Khronos\Vulkan\Drivers /v %G%\vulkan_hwgpu.json /t REG_DWORD /d 0 /f)
+if "%HWAD%"=="1" (reg delete HKLM\SOFTWARE\Khronos\Vulkan\Drivers /v %G%\vulkan_hwvk.json /f >nul 2>&1) else (reg add HKLM\SOFTWARE\Khronos\Vulkan\Drivers /v %G%\vulkan_hwvk.json /t REG_DWORD /d 0 /f)
+rem Remove the retired Gfxstream guest ICD and global registrations left by older app versions.
+reg delete HKLM\SOFTWARE\Khronos\Vulkan\Drivers /v %G%\vulkan_hwgpu.json /f >nul 2>&1
+reg delete HKLM\SOFTWARE\Khronos\Vulkan\Drivers /v C:\HyperWin\vulkan_gfxstream.json /f >nul 2>&1
+del /f /q C:\HyperWin\vulkan_gfxstream.json %G%\vulkan_hwgpu* >nul 2>&1
+for /r "%G%" %%f in (vulkan_hwgpu*) do del /f /q "%%f" >nul 2>&1
 rem The DXVK and DXVK-Sarek layers are no longer sent, so their old folders go (the sync only adds and replaces).
 if exist %G%\dx\dxvk rd /s /q %G%\dx\dxvk
 if exist %G%\dx\sarek rd /s /q %G%\dx\sarek

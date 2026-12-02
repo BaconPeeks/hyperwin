@@ -26,10 +26,17 @@ Tensor G5, PowerVR D-Series DXT-48-1536, Android 17, kernel 6.6.
 | No desktop: renderer crashed about once a second | Kernel 6.6 turns gfxstream's udmabuf on; apps cannot open `/dev/udmabuf` | `gpu/host/hwgpu_host.cpp` turns udmabuf and ExternalBlob off | yes |
 | Screen flickers between two desktops | Two Windows screens (Triton and `hwidd`) both draw on the phone. `hwidd.dll` skips its monitor only for the old driver's `Display` key | `gpu-install.cmd` sets that key with hwtriton; `DisplayWatchdog.kt` clears it for its software fallback | **no** |
 
+## Seen on a fresh Pixel 6 Pro install (2026-11-30)
+
+- Same bug, without flicker: the phone showed the second screen (no icons, tray or pointer).
+- Cause: `gpu-install.cmd` set the key after installing `hwidd`, which reads it only when it starts. The key is now set
+  first. With the key set, a Windows restart gave one monitor, with icons, tray and pointer.
+
 ## Not confirmed
 
-- The flicker fix. After the live registry change Windows listed one monitor, but the phone's picture froze (clock stuck)
-  and the following shutdown hung. A normal start with the fix has not been seen.
+- The reordered script on a fresh install.
+- On the Pixel 10, after the live registry change Windows listed one monitor, but the phone's picture froze (clock stuck)
+  and the following shutdown hung. A normal start with the fix has not been seen there.
 - `DisplayWatchdog`'s fallback with the new key.
 - Any game besides Stickman on PowerVR.
 - The 6 Pro does not show the bug, probably because it kept the old `Display` key. A fresh setup on any phone should

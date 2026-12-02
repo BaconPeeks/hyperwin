@@ -1,6 +1,6 @@
 ; HyperWin GPU: one render-only WDDM adapter, supplied by the AVF ACPI device ACPI\HWGP0001.
 ; Do not add a synthetic ROOT device too: the miniport has one adapter state and cannot serve two instances.
-; The Vulkan driver is registered on the adapter (VulkanDriverName) instead of in Khronos' global key.
+; HwVk is registered on the adapter (VulkanDriverName) instead of in Khronos' global key.
 [Version]
 Signature   = "$WINDOWS NT$"
 Class       = Display
@@ -21,10 +21,10 @@ Hw.GL       = 13
 
 [SourceDisksFiles]
 hwgpuw.sys        = 1
-vulkan_hwgpu.dll  = 1
-vulkan_hwgpu.json = 1
-vulkan_hwgpu_x86.dll  = 1
-vulkan_hwgpu_x86.json = 1
+vulkan_hwvk.dll  = 1
+vulkan_hwvk.json = 1
+vulkan_hwvk_x86.dll  = 1
+vulkan_hwvk_x86.json = 1
 hwd3d_umd.dll     = 1
 hwd3d_umd_x86.dll = 1
 hwgl.dll          = 1
@@ -45,10 +45,10 @@ AddReg    = Install.AddReg
 hwgpuw.sys,,,0x100
 
 [Hw.Vulkan]
-vulkan_hwgpu.dll,,,0x100
-vulkan_hwgpu.json,,,0x100
-vulkan_hwgpu_x86.dll,,,0x100
-vulkan_hwgpu_x86.json,,,0x100
+vulkan_hwvk.dll,,,0x100
+vulkan_hwvk.json,,,0x100
+vulkan_hwvk_x86.dll,,,0x100
+vulkan_hwvk_x86.json,,,0x100
 
 [Hw.D3D]
 hwd3d_umd.dll,,,0x100
@@ -71,8 +71,8 @@ LoadOrderGroup = Video
 ServiceBinary  = %13%\hwgpuw.sys
 
 [Install.AddReg]
-HKR,,VulkanDriverName,0,"%13%\vulkan_hwgpu.json"
-HKR,,VulkanDriverNameWow,0,"%13%\vulkan_hwgpu_x86.json"
+HKR,,VulkanDriverName,0,"%13%\vulkan_hwvk.json"
+HKR,,VulkanDriverNameWow,0,"%13%\vulkan_hwvk_x86.json"
 ; The Direct3D 10/11 driver (gpu/guest/hwd3d/umd.cpp, wddm/README.md phase 4). The 32-bit one is the same code built for i686.
 ; One name per Direct3D version, in order: 9, 10, 11, 12. Full paths: the kernel opens them to read their version.
 HKR,,UserModeDriverName,0x00010000,"%13%\hwd3d_umd.dll","%13%\hwd3d_umd.dll","%13%\hwd3d_umd.dll","%13%\hwd3d_umd.dll"

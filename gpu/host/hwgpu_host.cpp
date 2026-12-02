@@ -28,6 +28,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <map>
+#include <sys/system_properties.h>
 #include <memory>
 #include <set>
 #include <string>
@@ -40,8 +41,7 @@
 #include <sys/prctl.h>
 #include <vector>
 
-#include "gfxstream/virtio-gpu-gfxstream-renderer.h"
-#include "gfxstream/virtio-gpu-gfxstream-renderer-unstable.h"
+#include "stream_renderer_abi.h"
 #include "hw_abi.h"
 #include "hwgpu_ring.h"
 #include "sgpu_proto.h"
@@ -79,6 +79,27 @@ struct Mapping {
     int grant = -1;             // in the shared heap: the channel's grant entry; nothing to sync
 };
 
+// Per-channel Phase 0 Vulkan/gfxstream profiler (debug.hwgpu.vkprof=1).
+struct SlotProf {
+    uint64_t win_t0 = 0;
+    uint64_t frames = 0, reqs = 0, waits = 0, serve_ns = 0;
+    uint64_t sub_n = 0, sub_w = 0, sub_ns = 0;
+    uint64_t syn_n = 0, syn_w = 0, syn_ns = 0;
+    uint64_t scn_n = 0, scn_ns = 0;
+    uint64_t pwr_n = 0, pwr_w = 0, pwr_ns = 0, pwr_bytes = 0;
+    uint64_t prd_n = 0, prd_w = 0, prd_ns = 0, prd_bytes = 0;
+    uint64_t bwr_n = 0, bwr_ns = 0, bwr_bytes = 0;
+    uint64_t brd_n = 0, brd_ns = 0, brd_bytes = 0;
+    uint64_t oth_n = 0, oth_w = 0, oth_ns = 0;
+
+    void reset(uint64_t t = 0) {
+        *this = SlotProf{};
+        win_t0 = t;
+    }
+
+    void flush(uint32_t slot, const std::string& prog, uint64_t now, bool closing);
+};
+
 struct Slot {
     uint32_t generation = 0;  // the connection being served, 0 for none
     bool hwd3d = false;       // libhwd3d.so's thread serves this connection, not serve_one
@@ -88,14 +109,18 @@ struct Slot {
     // Heap ranges a process still had mapped when this renderer started: kept from reuse until
     // that process lets go of its channel.
     std::vector<std::pair<uint64_t, uint64_t>> quarantined;
+    SlotProf prof;
 };
 
-// The shared heap (HW_HEAP_PA in the guest): host-visible Vulkan memory gfxstream allocates
-// through gfxstream_set_host_memory_allocator comes from here, so Windows maps it directly.
+// The shared heap (HW_HEAP_PA in the guest): host-visible allocations and direct channel grants
+// come from here, so Windows maps them without a staging copy.
 uint8_t* g_heap = nullptr;
 uint64_t g_heap_size = 0;
 std::mutex g_heap_lock;
 std::map<uint64_t, uint64_t> g_heap_free, g_heap_used;  // offset -> size
+// Allocations of a memory type without HOST_CACHED (gfxstream marks them). Windows maps their grant
+// write-combined when it can and says so in the grant (HWGPU_GRANT_*), and then no sync flushes them.
+void flush_cache(uint8_t* p, uint64_t size);
 
 constexpr uint64_t kHeapPage = 4096;
 
@@ -179,7 +204,7 @@ std::map<uint32_t, Backing> g_backing;
 std::map<uint32_t, Mapping> g_maps;
 Slot g_slots[HWGPU_CHANNELS];
 thread_local std::string g_current_program;
-// The program behind each gfxstream context, for the thread gfxstream starts to run that context's Vulkan calls.
+// The program behind each legacy virtio-gpu context.
 std::mutex g_context_programs_lock;
 std::map<uint32_t, std::string> g_context_programs;
 
@@ -218,21 +243,6 @@ bool reply(const Link& l, const vgpu_hdr& req, uint32_t type) {
     return send_msg(l, &h, sizeof(h));
 }
 
-void on_fence(void*, stream_renderer_fence* f) {
-    uint32_t slot = f->ctx_id - 1;
-    uint32_t ring = f->ring_idx;
-    if (!g_window || slot >= HWGPU_CHANNELS || ring >= HWGPU_FENCE_RINGS) return;
-    uint64_t* at = &hwgpu_chan_ctl(chan_base(slot))->fence[ring];
-    uint64_t seen = __atomic_load_n(at, __ATOMIC_RELAXED);
-    while (f->fence_id > seen &&
-           !__atomic_compare_exchange_n(at, &seen, f->fence_id, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
-    }
-}
-
-void on_debug(void*, stream_renderer_debug* d) {
-    if (d && d->message && (g_trace || d->debug_type <= STREAM_RENDERER_DEBUG_WARN)) LOG("gfxstream: %s", d->message);
-}
-
 // ---- scanout ----
 //
 // On Android 16 and later every buffer has a release callback of its own
@@ -260,6 +270,7 @@ struct Frame {
 std::atomic<bool> g_screen_shown{false};  // DWM's desktop reaches the layer (hwgpu_host_show_buffer)
 std::atomic<int> g_game_scanout_slot{-1}; // >= 0 while a fullscreen game owns g_scan.layer
 std::atomic<int> g_overlay_slot{-1};      // >= 0 while a windowed program's frames sit on the overlay layer
+std::atomic<bool> g_session_locked{true};
 // Desktop buffers (hwgpu_host_show_buffer) the compositor has not released yet. Windows draws its next
 // frame into a buffer it showed before, and a driver that does not see the display's fences (PanVK-AI on
 // kbase) would draw into one still being scanned out.
@@ -321,9 +332,12 @@ void tell_hole_locked() {
 }
 
 // Hides the overlay layer (g_scan.lock held) when `slot` owns it, or for any slot when slot < 0.
+void update_cursor_locked(int slot);
+
 void hide_overlay_locked(int slot) {
     if (slot >= 0 && g_overlay_slot.load(std::memory_order_relaxed) != slot) return;
     g_overlay_slot.store(-1, std::memory_order_release);
+    update_cursor_locked(-1);   // the window's pointer goes with its layer, or it stays on screen, frozen
     if (g_scan.overlay_visible) LOG("hole: hide overlay, slot %d", slot);
     if (g_scan.overlay_layer && (g_scan.overlay_visible || g_scan.overlay_rate_boosted)) {
         ASurfaceTransaction* t = ASurfaceTransaction_create();
@@ -333,7 +347,6 @@ void hide_overlay_locked(int slot) {
                 ANATIVEWINDOW_CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
         }
         if (g_scan.overlay_visible) {
-            ASurfaceTransaction_setBuffer(t, g_scan.overlay_layer, nullptr, -1);
             ASurfaceTransaction_setVisibility(t, g_scan.overlay_layer, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
             if (g_role == 0 && !g_remote_hole && g_scan.layer && g_scan.visible)
                 ASurfaceTransaction_setBufferTransparency(t, g_scan.layer, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
@@ -424,8 +437,19 @@ void update_cursor_locked(int slot) {
     }
     hwgpu_ctl* c = hwgpu_chan_ctl(chan_base(uint32_t(slot)));
     uint32_t seq = __atomic_load_n(&c->cursor_seq, __ATOMIC_ACQUIRE);
-    bool vis = __atomic_load_n(&c->cursor_visible, __ATOMIC_ACQUIRE) != 0 &&
+    bool vis = !g_session_locked.load(std::memory_order_acquire) &&
+               __atomic_load_n(&c->cursor_visible, __ATOMIC_ACQUIRE) != 0 &&
                __atomic_load_n(&c->scanout_active, __ATOMIC_ACQUIRE) != 0;
+    // A windowed program: Windows draws its own pointer wherever the desktop shows, so this one is only for the
+    // part of the window cut out of the desktop (the hole less the windows over it). Otherwise there are two.
+    if (vis && g_game_scanout_slot.load(std::memory_order_relaxed) != slot) {
+        const int32_t x = c->cursor_x, y = c->cursor_y;
+        vis = x >= g_scan.hole[0] && x < g_scan.hole[2] && y >= g_scan.hole[1] && y < g_scan.hole[3];
+        int32_t covers[HWGPU_COVERS][4];
+        const int n = vis ? hwgpu_host_window_covers(covers) : 0;
+        for (int i = 0; i < n && vis; i++)
+            if (x >= covers[i][0] && x < covers[i][2] && y >= covers[i][1] && y < covers[i][3]) vis = false;
+    }
     if (!vis) {
         if (g_scan.cursor_visible) {
             ASurfaceTransaction* t = ASurfaceTransaction_create();
@@ -443,6 +467,12 @@ void update_cursor_locked(int slot) {
     uint32_t mh = c->cursor_mon_h ? c->cursor_mon_h : (g_scan.shown.height ? g_scan.shown.height : 1080);
     float sx = (g_scan.view_w > 0 && mw) ? float(g_scan.view_w) / float(mw) : 1.0f;
     float sy = (g_scan.view_h > 0 && mh) ? float(g_scan.view_h) / float(mh) : 1.0f;
+    // In the desktop process the cursor layer is a child of the screen layer, which is already scaled from the shown frame to the view:
+    // place it in that frame's pixels, or it is scaled twice (a giant cursor over a windowed game).
+    if (g_role != 1 && g_scan.view_w > 0 && g_scan.view_h > 0 && g_scan.shown.width && g_scan.shown.height) {
+        sx /= float(g_scan.view_w) / float(g_scan.shown.width);
+        sy /= float(g_scan.view_h) / float(g_scan.shown.height);
+    }
     int px = int(float(c->cursor_x - g_scan.cursor_hot_x) * sx);
     int py = int(float(c->cursor_y - g_scan.cursor_hot_y) * sy);
 
@@ -554,6 +584,13 @@ void on_complete(void* context, ASurfaceTransactionStats* stats) {
 }
 
 void apply_locked(Frame f) {
+    // The role-0 renderer owns the Windows desktop compositor. It must keep presenting while
+    // locked so DWM can replace the user's desktop with the secure sign-in desktop. The separate
+    // role-1 game renderer is an independent layer and stays suppressed until unlock.
+    if (g_session_locked.load(std::memory_order_acquire) && g_role != 0) {
+        release_frame(f);
+        return;
+    }
     ASurfaceTransaction* t = ASurfaceTransaction_create();
     const int fence = f.fence;  // the compositor's from here: it closes it
     f.fence = -1;
@@ -600,6 +637,10 @@ void apply_locked(Frame f) {
 void scan_submit(const Frame& f) {
     std::lock_guard<std::mutex> l(g_scan.lock);
     Frame frame = f;
+    if (g_session_locked.load(std::memory_order_acquire) && g_role != 0) {
+        release_frame(frame);
+        return;
+    }
 #ifdef __ANDROID__
     if (g_scan.layer) {
         if (g_set_buffer_with_release) {
@@ -758,13 +799,15 @@ void drop_resource(Slot& s, uint32_t res) {
 
 // Frees everything one Windows process made.
 void drop_slot(Slot& s) {
+    const uint32_t idx = uint32_t(&s - g_slots);
+    s.prof.flush(idx, s.program_path, now_ns(), true);
 #ifdef __ANDROID__
     {
         std::lock_guard<std::mutex> l(g_scan.lock);
-        hide_overlay_locked(int(&s - g_slots));
+        hide_overlay_locked(int(idx));
     }
 #endif
-    scan_hide(int(&s - g_slots));
+    scan_hide(int(idx));
     for (auto res : std::set<uint32_t>(s.resources)) drop_resource(s, res);
     for (auto c : s.contexts) stream_renderer_context_destroy(c);
     s.contexts.clear();
@@ -785,27 +828,244 @@ const T* as(const std::vector<uint8_t>& m) {
     return m.size() >= sizeof(T) ? reinterpret_cast<const T*>(m.data()) : nullptr;
 }
 
-// Writes back and drops the CPU cache lines of a range (all cores).
+// Issue cache maintenance for one range. The sync command completes all its ranges with one barrier.
 void flush_cache(uint8_t* p, uint64_t size) {
 #if defined(__aarch64__)
     uint8_t* end = p + size;
     for (p = reinterpret_cast<uint8_t*>(uintptr_t(p) & ~uintptr_t(63)); p < end; p += 64)
         __asm__ volatile("dc civac, %0" : : "r"(p) : "memory");
-    __asm__ volatile("dsb sy" : : : "memory");
 #else
     (void)p; (void)size;
 #endif
 }
 
+// The per-sync cache flush over many megabytes, split between the serving thread and a few helpers: the
+// instruction works on one line at a time, and this was about half of a busy channel's time.
+struct FlushJob {
+    std::vector<std::pair<uint8_t*, uint64_t>> chunks;
+    std::atomic<size_t> next{0};
+    std::atomic<int> left{0};
+};
+struct FlushPool {
+    std::mutex m;
+    std::condition_variable cv, done;
+    FlushJob* job = nullptr;
+    uint64_t gen = 0;
+    bool started = false;
+    static constexpr int kHelpers = 3;
+    static void work(FlushJob* j) {
+        for (size_t i; (i = j->next.fetch_add(1)) < j->chunks.size();) flush_cache(j->chunks[i].first, j->chunks[i].second);
+#if defined(__aarch64__)
+        __asm__ volatile("dsb sy" : : : "memory");  // each thread completes its own lines before it reports done
+#endif
+    }
+    void start() {
+        started = true;
+        for (int t = 0; t < kHelpers; t++)
+            std::thread([this] {
+                uint64_t seen = 0;
+                for (;;) {
+                    FlushJob* j;
+                    {
+                        std::unique_lock<std::mutex> l(m);
+                        cv.wait(l, [&] { return gen != seen && job; });
+                        seen = gen;
+                        j = job;
+                        j->left.fetch_add(1);
+                    }
+                    work(j);
+                    if (j->left.fetch_sub(1) == 1) {
+                        std::lock_guard<std::mutex> l(m);
+                        done.notify_all();
+                    }
+                }
+            }).detach();
+    }
+    void run(FlushJob& j) {
+        constexpr uint64_t kChunk = 1u << 20;
+        std::vector<std::pair<uint8_t*, uint64_t>> split;
+        uint64_t total = 0;
+        for (auto& [p, n] : j.chunks) {
+            for (uint64_t o = 0; o < n; o += kChunk) split.push_back({p + o, std::min<uint64_t>(kChunk, n - o)});
+            total += n;
+        }
+        j.chunks.swap(split);
+        if (total < (8u << 20) || g_pool_off()) {
+            work(&j);
+            return;
+        }
+        std::unique_lock<std::mutex> l(m);
+        if (!started) start();
+        j.left.store(1);  // this thread
+        job = &j;
+        gen++;
+        l.unlock();
+        cv.notify_all();
+        work(&j);
+        // Helpers that woke late find the chunks gone; wait for the ones still flushing.
+        l.lock();
+        j.left.fetch_sub(1);
+        done.wait(l, [&] { return j.left.load() <= 0; });
+        job = nullptr;
+    }
+    static bool g_pool_off() {
+        static int off = -1;
+        if (off < 0) {
+            char v[PROP_VALUE_MAX] = "";
+            __system_property_get("debug.hwgpu.flushthreads", v);
+            off = v[0] == '0';
+        }
+        return off;
+    }
+} g_flush_pool;
+
 bool own_res(const Link& l, uint32_t res) {
     return res >= HWGPU_RES_BASE(l.slot) && res < HWGPU_RES_BASE(l.slot + 1);
 }
+
+/* Which way frames leave, logged every 2 s while any do: scan-outs stay on the phone, bytes sent to Windows are
+ * read back (gfxstream transfers, frames among them). */
+static void count_present(int kind) {
+    static std::atomic<uint32_t> n[3];
+    static std::atomic<int64_t> last{0};
+    static std::atomic<uint64_t> seen{0};
+    if (kind >= 0) n[kind].fetch_add(1, std::memory_order_relaxed);
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    int64_t then = last.load(std::memory_order_relaxed);
+    if (now - then < 2000 || !last.compare_exchange_strong(then, now)) return;
+    const uint64_t total = __atomic_load_n(&hwgpu_hdr(g_window)->copy_to_guest, __ATOMIC_RELAXED);
+    LOG("frames: %u scanout, %u window overlay, %u copied present, %.1f MB read back, scanout %s", n[0].exchange(0),
+        n[1].exchange(0), n[2].exchange(0), double(total - seen.exchange(total)) / 1048576.0,
+        g_scanout_ok ? "on" : "unavailable");
+}
+
+static const char* prog_basename(const std::string& p) {
+    if (p.empty()) return "?";
+    size_t pos = p.find_last_of("\\/");
+    return pos == std::string::npos ? p.c_str() : p.c_str() + pos + 1;
+}
+
+void SlotProf::flush(uint32_t slot, const std::string& prog, uint64_t now, bool closing) {
+    if (!reqs || !win_t0) return;
+    const uint64_t wall = now > win_t0 ? now - win_t0 : 1;
+    const double sec = double(wall) / 1e9;
+    const double idle_ms = wall > serve_ns ? double(wall - serve_ns) / 1e6 : 0.0;
+    LOG("vkprof[ch=%u %s%s]: %.2fs frames=%llu (%.1f fps) reqs=%llu waits=%llu | "
+        "serve=%.1fms: submit3d=%llu(w=%llu) %.1fms, sync=%llu(w=%llu) %.1fms, "
+        "pipe_wr=%llu(w=%llu) %.1fms %lluKB, pipe_rd=%llu(w=%llu) %.1fms %lluKB, "
+        "blob_wr=%llu %.1fms %lluKB, blob_rd=%llu %.1fms %lluKB, "
+        "scanout=%llu %.1fms, other=%llu(w=%llu) %.1fms | idle=%.1fms",
+        slot, prog_basename(prog), closing ? " close" : "",
+        sec, (unsigned long long)frames, frames / sec,
+        (unsigned long long)reqs, (unsigned long long)waits,
+        serve_ns / 1e6,
+        (unsigned long long)sub_n, (unsigned long long)sub_w, sub_ns / 1e6,
+        (unsigned long long)syn_n, (unsigned long long)syn_w, syn_ns / 1e6,
+        (unsigned long long)pwr_n, (unsigned long long)pwr_w, pwr_ns / 1e6, (unsigned long long)(pwr_bytes >> 10),
+        (unsigned long long)prd_n, (unsigned long long)prd_w, prd_ns / 1e6, (unsigned long long)(prd_bytes >> 10),
+        (unsigned long long)bwr_n, bwr_ns / 1e6, (unsigned long long)(bwr_bytes >> 10),
+        (unsigned long long)brd_n, brd_ns / 1e6, (unsigned long long)(brd_bytes >> 10),
+        (unsigned long long)scn_n, scn_ns / 1e6,
+        (unsigned long long)oth_n, (unsigned long long)oth_w, oth_ns / 1e6,
+        idle_ms);
+    reset(closing ? 0 : now);
+}
+
+// Phase 0 Vulkan/gfxstream frame profiler (debug.hwgpu.vkprof=1): per-channel 5 s + close breakdown.
+struct VkProfScope {
+    Slot* slot_ptr = nullptr;
+    uint32_t slot_idx = 0;
+    uint32_t type = 0;
+    uint32_t payload_bytes = 0;
+    bool wait = false;
+    bool active = false;
+    uint64_t t0 = 0;
+
+    static bool enabled() {
+        static uint64_t checked = 0;
+        static bool on = false;
+        const uint64_t now = now_ns();
+        if (now - checked > 2000000000ull) {
+            checked = now;
+            char v[PROP_VALUE_MAX] = "";
+            __system_property_get("debug.hwgpu.vkprof", v);
+            on = v[0] == '1';
+        }
+        return on;
+    }
+
+    VkProfScope(Slot& s, uint32_t idx, uint32_t cmd_type, uint32_t flags, size_t msize, const uint8_t* mdata) {
+        if (!enabled()) return;
+        slot_ptr = &s;
+        slot_idx = idx;
+        active = true;
+        type = cmd_type;
+        wait = (flags & SGPU_FLAG_NO_REPLY) == 0;
+        if ((cmd_type == SGPU_CMD_SCANOUT || cmd_type == SGPU_CMD_SCANOUT_WINDOW) && msize >= sizeof(vgpu_hdr) + 4) {
+            uint32_t res = 0;
+            memcpy(&res, mdata + sizeof(vgpu_hdr), 4);
+            if (!res) type = 0;
+        } else if ((cmd_type == VGPU_CMD_TRANSFER_TO_HOST_3D || cmd_type == VGPU_CMD_TRANSFER_FROM_HOST_3D) &&
+                   msize >= sizeof(vgpu_transfer_3d)) {
+            vgpu_transfer_3d tr;
+            memcpy(&tr, mdata, sizeof(tr));
+            payload_bytes = tr.box.w;
+        } else if ((cmd_type == SGPU_CMD_BLOB_WRITE || cmd_type == SGPU_CMD_BLOB_READ) && msize >= sizeof(sgpu_blob_io)) {
+            sgpu_blob_io br;
+            memcpy(&br, mdata, sizeof(br));
+            payload_bytes = br.len;
+        }
+        t0 = now_ns();
+    }
+
+    ~VkProfScope() {
+        if (!active || !slot_ptr) return;
+        const uint64_t now = now_ns();
+        const uint64_t dt = now - t0;
+        SlotProf& p = slot_ptr->prof;
+        if (!p.win_t0) p.win_t0 = t0;
+        p.reqs++;
+        if (wait) p.waits++;
+        p.serve_ns += dt;
+        switch (type) {
+        case VGPU_CMD_SUBMIT_3D:
+            p.sub_n++; if (wait) p.sub_w++; p.sub_ns += dt;
+            break;
+        case SGPU_CMD_SYNC:
+            p.syn_n++; if (wait) p.syn_w++; p.syn_ns += dt;
+            break;
+        case SGPU_CMD_SCANOUT:
+        case SGPU_CMD_SCANOUT_WINDOW:
+        case SGPU_CMD_PRESENT:
+            p.frames++; p.scn_n++; p.scn_ns += dt;
+            break;
+        case VGPU_CMD_TRANSFER_TO_HOST_3D:
+            p.pwr_n++; if (wait) p.pwr_w++; p.pwr_ns += dt; p.pwr_bytes += payload_bytes;
+            break;
+        case VGPU_CMD_TRANSFER_FROM_HOST_3D:
+            p.prd_n++; if (wait) p.prd_w++; p.prd_ns += dt; p.prd_bytes += payload_bytes;
+            break;
+        case SGPU_CMD_BLOB_WRITE:
+            p.bwr_n++; p.bwr_ns += dt; p.bwr_bytes += payload_bytes;
+            break;
+        case SGPU_CMD_BLOB_READ:
+            p.brd_n++; p.brd_ns += dt; p.brd_bytes += payload_bytes;
+            break;
+        default:
+            p.oth_n++; if (wait) p.oth_w++; p.oth_ns += dt;
+            break;
+        }
+        if (now - p.win_t0 >= 5000000000ull) p.flush(slot_idx, slot_ptr->program_path, now, false);
+    }
+};
 
 // Handles one request. Returns false when the connection should close.
 bool handle(const Link& l, const std::vector<uint8_t>& m) {
     const auto* hdr = as<vgpu_hdr>(m);
     if (!hdr) return false;
     Slot& slot = g_slots[l.slot];
+    VkProfScope vkprof(slot, l.slot, hdr->type, hdr->flags, m.size(), m.data());
     g_current_program = slot.program_path;
     const uint32_t ctx = hdr->ctx_id;
     uint32_t resp = VGPU_RESP_OK_NODATA;
@@ -1060,19 +1320,21 @@ bool handle(const Link& l, const std::vector<uint8_t>& m) {
     case SGPU_CMD_SYNC: {
         // Every 5 s: how much mapped memory the syncs walked, and how long they took.
         static uint64_t st_calls, st_pull, st_scan, st_in, st_out, st_ns, st_last;
-        static uint64_t st_flush;
+        static uint64_t st_flush, st_skip;  // st_skip: mapped uncached in Windows, left alone
         const uint64_t t0 = now_ns();
         struct Stat {
             uint64_t t0;
             ~Stat() {
                 st_ns += now_ns() - t0;
                 if (st_ns && now_ns() - st_last > 5000000000ull) {
-                    LOG("sync: %llu calls (%llu pull), flushed %llu MB, walked %llu MB, in %llu KB, out %llu KB, %llu ms",
+                    LOG("sync: %llu calls (%llu pull), flushed %llu MB (%llu MB uncached, not flushed), walked %llu MB, "
+                        "in %llu KB, out %llu KB, %llu ms",
                         (unsigned long long)st_calls, (unsigned long long)st_pull, (unsigned long long)(st_flush >> 20),
+                        (unsigned long long)(st_skip >> 20),
                         (unsigned long long)(st_scan >> 20),
                         (unsigned long long)(st_in >> 10), (unsigned long long)(st_out >> 10),
                         (unsigned long long)(st_ns / 1000000));
-                    st_calls = st_pull = st_scan = st_in = st_out = st_ns = st_flush = 0;
+                    st_calls = st_pull = st_scan = st_in = st_out = st_ns = st_flush = st_skip = 0;
                     st_last = now_ns();
                 }
             }
@@ -1099,20 +1361,34 @@ bool handle(const Link& l, const std::vector<uint8_t>& m) {
         // (lost under load: stale 64-byte lines in read-backs, vertices the GPU never saw). So here,
         // before the GPU reads (push) and after it wrote (pull), every cache line of this channel's
         // shared ranges is written back and dropped. The instruction reaches all cores.
-        for (auto res : slot.resources) {
-            auto mi = g_maps.find(res);
-            if (mi == g_maps.end() || mi->second.grant < 0) continue;
-            flush_cache(mi->second.hva, mi->second.size);
+        const auto first_map = g_maps.lower_bound(HWGPU_RES_BASE(l.slot));
+        const auto end_map = g_maps.lower_bound(HWGPU_RES_BASE(l.slot + 1));
+        bool flushed = false;
+        FlushJob flush_job;
+        for (auto mi = first_map; mi != end_map; ++mi) {
+            if (mi->second.grant < 0) continue;
+            if (__atomic_load_n(&hwgpu_chan_ctl(l.chan)->grant[mi->second.grant].offset, __ATOMIC_ACQUIRE) &
+                HWGPU_GRANT_IS_UNCACHED) {
+                st_skip += mi->second.size;
+                continue;
+            }
+            flushed = true;
+            flush_job.chunks.push_back({mi->second.hva, mi->second.size});
             st_flush += mi->second.size;
         }
+        if (flushed) g_flush_pool.run(flush_job);
+#if defined(__aarch64__)
+        if (flushed) __asm__ volatile("dsb sy" : : : "memory");
+#else
+        (void)flushed;
+#endif
         if (hdr->flags & SGPU_FLAG_NO_REPLY) return true;  // a push of shared ranges only: the guest did not wait
         std::vector<uint8_t> out(sizeof(vgpu_hdr));
         reinterpret_cast<vgpu_hdr*>(out.data())->type = SGPU_RESP_SYNC;
         if (hdr->flags & SGPU_SYNC_PULL) {
             st_pull++;
-            for (auto res : slot.resources) {
-                auto mi = g_maps.find(res);
-                if (mi == g_maps.end()) continue;
+            for (auto mi = first_map; mi != end_map; ++mi) {
+                const uint32_t res = mi->first;
                 Mapping& mp = mi->second;
                 if (mp.grant >= 0) continue;  // shared: nothing to copy
                 st_scan += mp.size;
@@ -1143,12 +1419,14 @@ bool handle(const Link& l, const std::vector<uint8_t>& m) {
         }
         st_out += out.size();
         __atomic_add_fetch(&hwgpu_hdr(g_window)->copy_to_guest, out.size() - sizeof(vgpu_hdr), __ATOMIC_RELAXED);
+        count_present(-1);
         return send_msg(l, out.data(), out.size());
     }
     case SGPU_CMD_PRESENT: {
         const auto* p = as<sgpu_present>(m);
         if (!p || p->format != SGPU_PRESENT_BGRA8 || !p->width || !p->height || p->stride < p->width * 4)
             return reply(l, *hdr, VGPU_RESP_ERR_INVALID_PARAMETER);
+        count_present(2);
         uint32_t frame_bytes = p->stride * p->height;
         uint8_t* src = blob_span(p->resource_id, 0, frame_bytes);
         if (!src) return reply(l, *hdr, VGPU_RESP_ERR_INVALID_RESOURCE_ID);
@@ -1166,6 +1444,7 @@ bool handle(const Link& l, const std::vector<uint8_t>& m) {
         break;
     }
     case SGPU_CMD_SCANOUT: {
+        count_present(0);
         const auto* p = as<sgpu_scanout>(m);
         if (!p || p->index >= HWGPU_SCANOUT_BUFFERS) return reply(l, *hdr, VGPU_RESP_ERR_INVALID_PARAMETER);
         if (!g_scanout_ok) return reply(l, *hdr, VGPU_RESP_ERR_UNSPEC);
@@ -1204,6 +1483,7 @@ bool handle(const Link& l, const std::vector<uint8_t>& m) {
         break;
     }
     case SGPU_CMD_SCANOUT_WINDOW: {
+        count_present(1);
         const auto* p = as<sgpu_scanout_window>(m);
         if (!p || p->index >= HWGPU_SCANOUT_BUFFERS) return reply(l, *hdr, VGPU_RESP_ERR_INVALID_PARAMETER);
         if (!g_scanout_ok) return reply(l, *hdr, VGPU_RESP_ERR_UNSPEC);
@@ -1294,6 +1574,8 @@ bool start_hwd3d(uint32_t i, uint32_t gen, const uint8_t* first, size_t len) {
 // (physx/) and Gladio's OpenGL server (host/gladio/, packaged by the app).
 constexpr uint32_t kHwPhysxMagic = 0x58594850u;  // "PHYX", physx/wire/hwphysx_wire.h
 constexpr uint32_t kGladioMagic = 0x4F444C47u;   // "GLDO", gpu/host/gladio/glclient.h
+constexpr uint32_t kHwVkMagic = 0x4B565748u;     // "HWVK", include/hw_vk.h
+constexpr uint32_t kHwGlMagic = 0x4C475748u;     // "HWGL", include/hw_gl.h
 hwd3d_serve_fn load_serve(const char* lib_name, const char* symbol) {
     void* lib = dlopen(lib_name, RTLD_NOW | RTLD_LOCAL);
     auto fn = lib ? reinterpret_cast<hwd3d_serve_fn>(dlsym(lib, symbol)) : nullptr;
@@ -1308,20 +1590,22 @@ bool start_plugin(hwd3d_serve_fn serve, uint32_t i, uint32_t gen, const uint8_t*
         void* chan = chan_base(i);
         serve(chan, i, gen, head.data(), head.size());
         hwgpu_ctl* c = hwgpu_chan_ctl(chan);
-        if (hwgpu_alive(c, gen)) __atomic_store_n(&c->host_state, HWGPU_HOST_IDLE, __ATOMIC_RELEASE);
+        if (!g_slots[i].handed && hwgpu_alive(c, gen)) __atomic_store_n(&c->host_state, HWGPU_HOST_IDLE, __ATOMIC_RELEASE);
         g_hwd3d_threads--;
     }).detach();
     return true;
 }
 
 // Serves one request on a channel when one has started arriving. Returns true when it did.
-bool serve_one(uint32_t i) {
+bool serve_one(uint32_t i, std::vector<uint8_t>& m) {
     void* chan = chan_base(i);
     hwgpu_ctl* c = hwgpu_chan_ctl(chan);
     Slot& s = g_slots[i];
     const uint32_t state = __atomic_load_n(&c->guest_state, __ATOMIC_ACQUIRE);
     if (state == HWGPU_CLOSING) {
         drop_slot(s);
+        __atomic_store_n(&c->cover_n, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&c->game_frame_done, __atomic_load_n(&c->game_frame_sent, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
         __atomic_store_n(&c->host_state, HWGPU_HOST_IDLE, __ATOMIC_RELEASE);
         uint32_t closing = HWGPU_CLOSING;
         __atomic_compare_exchange_n(&c->guest_state, &closing, HWGPU_FREE, false, __ATOMIC_ACQ_REL,
@@ -1336,6 +1620,8 @@ bool serve_one(uint32_t i) {
         memset(c->fence, 0, sizeof(c->fence));
         // A new process counts its scanouts from 1: counts the last one left would read as released.
         memset(c->scanout_free, 0, sizeof(c->scanout_free));
+        __atomic_store_n(&c->cover_n, 0u, __ATOMIC_RELEASE);   // the last program's covering windows
+        __atomic_store_n(&c->game_frame_done, __atomic_load_n(&c->game_frame_sent, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
         __atomic_store_n(&c->scanout_flags, g_scanout_flags.load(), __ATOMIC_RELEASE);
         s.generation = gen;
         s.hwd3d = false;
@@ -1352,10 +1638,9 @@ bool serve_one(uint32_t i) {
     Link l{chan, i, gen};
     uint8_t prefix[sizeof(uint32_t) + sizeof(vgpu_hdr)];
     uint32_t len = 0;
-    std::vector<uint8_t> m;
     bool ok = hwgpu_read_all(chan, gen, 0, prefix, sizeof(prefix));
-    uint32_t word1;
-    memcpy(&word1, prefix + sizeof(len), sizeof(word1));
+    uint32_t word1 = 0;
+    if (ok) memcpy(&word1, prefix + sizeof(len), sizeof(word1));
     if (ok && word1 == HWD3D_MAGIC) {
         // Not sgpu: an HwD3D program (include/hw_d3d.h). Its channel gets a thread of its own.
         ok = start_hwd3d(i, gen, prefix, sizeof(prefix));
@@ -1368,6 +1653,14 @@ bool serve_one(uint32_t i) {
         static const hwd3d_serve_fn gladio = load_serve("libgladio.so", "gladio_serve");
         ok = start_plugin(gladio, i, gen, prefix, sizeof(prefix));
         if (ok) s.hwd3d = true;
+    } else if (ok && word1 == kHwVkMagic) {
+        static const hwd3d_serve_fn hwvk = load_serve("libhwvk.so", "hwvk_serve");
+        ok = start_plugin(hwvk, i, gen, prefix, sizeof(prefix));
+        if (ok) s.hwd3d = true;
+    } else if (ok && word1 == kHwGlMagic) {
+        static const hwd3d_serve_fn hwgl = load_serve("libhwgl.so", "hwgl_serve");
+        ok = start_plugin(hwgl, i, gen, prefix, sizeof(prefix));
+        if (ok) s.hwd3d = true;
     } else if (ok) {
         memcpy(&len, prefix, sizeof(len));
         ok = len >= sizeof(vgpu_hdr) && len <= kMaxMessage;
@@ -1377,6 +1670,7 @@ bool serve_one(uint32_t i) {
         m.resize(len);
         memcpy(m.data(), prefix + sizeof(len), sizeof(vgpu_hdr));
         ok = hwgpu_read_all(chan, gen, 0, m.data() + sizeof(vgpu_hdr), len - sizeof(vgpu_hdr)) && handle(l, m);
+        if (m.capacity() > (1u << 20)) std::vector<uint8_t>().swap(m);
     }
     if (!ok && hwgpu_alive(c, gen)) {
         // A malformed stream cannot be resynchronized. Stop serving it; the guest sees the channel
@@ -1400,11 +1694,13 @@ void serve_loop() {
     prctl(PR_SET_TIMERSLACK, 1);
     bool tight_slack = true;
     uint64_t last = 0;
+    // Only the serve thread handles sgpu requests. Reuse its packet storage across channels.
+    std::vector<uint8_t> packet;
     while (g_run.load(std::memory_order_relaxed)) {
         __atomic_add_fetch(&h->host_tick, 1, __ATOMIC_RELAXED);
         bool busy = false, open = false;
         for (uint32_t i = 0; i < HWGPU_CHANNELS; i++) {
-            busy |= serve_one(i);
+            busy |= serve_one(i, packet);
             open |= g_slots[i].generation != 0;
         }
         int gs = g_game_scanout_slot.load(std::memory_order_relaxed);
@@ -1433,6 +1729,13 @@ void serve_loop() {
         } else if (open && now_ns() - last < 200000ull) {
             sched_yield();
         } else if (open) {
+            if (VkProfScope::enabled()) {
+                const uint64_t now = now_ns();
+                for (uint32_t i = 0; i < HWGPU_CHANNELS; i++) {
+                    if (g_slots[i].prof.win_t0 && now - g_slots[i].prof.win_t0 >= 5000000000ull)
+                        g_slots[i].prof.flush(i, g_slots[i].program_path, now, false);
+                }
+            }
             if (misses >= 250 && tight_slack) {
                 prctl(PR_SET_TIMERSLACK, 1000000);
                 tight_slack = false;
@@ -1454,7 +1757,7 @@ extern "C" const char* hwgpu_host_current_program(void) {
     return g_current_program.c_str();
 }
 
-// Called by gfxstream (gfxstream.patch) on a context's render thread before it creates any Vulkan device.
+// Restores the guest program associated with a legacy virtio-gpu context.
 extern "C" __attribute__((visibility("default"))) void hwgpu_host_adopt_context(uint32_t ctx) {
     std::lock_guard<std::mutex> g(g_context_programs_lock);
     auto it = g_context_programs.find(ctx);
@@ -1464,8 +1767,6 @@ extern "C" __attribute__((visibility("default"))) void hwgpu_host_adopt_context(
 extern "C" void hwgpu_host_set_current_program(const char* path) {
     g_current_program = path ? path : "";
 }
-
-extern "C" void gfxstream_set_host_memory_allocator(void* (*alloc)(size_t, size_t), int (*release)(void*));
 
 // The GPU this renderer draws with, asked of the same Vulkan it loads (the driver wrapper named by
 // ANDROID_EMU_VK_LOADER_PATH, so the driver chosen in the app; else the phone's own): its name for the ring
@@ -1622,7 +1923,8 @@ void pointer_apply_locked(const hwgpu_pointer* p) {
         vw = g_scan.view_w;
         vh = g_scan.view_h;
     }
-    bool show = p->visible && g_pointer_ahb && p->screen_w && p->screen_h && vw > 0 && vh > 0;
+    bool show = !g_session_locked.load(std::memory_order_acquire) && p->visible && g_pointer_ahb &&
+                p->screen_w && p->screen_h && vw > 0 && vh > 0;
     ASurfaceTransaction* t = ASurfaceTransaction_create();
     if (show) {
         float sx = float(vw) / float(p->screen_w), sy = float(vh) / float(p->screen_h);
@@ -1912,8 +2214,7 @@ int hwgpu_host_start(void* window, size_t window_bytes, void* heap, size_t heap_
     g_vsync_armed.store(false, std::memory_order_release);
     g_last_frame_ns.store(0, std::memory_order_release);
 #endif
-    // A renderer can die inside stream_renderer_init before it reaches the normal ring setup below.
-    // Clear the shared handoff flag first, so GuestDisplay does not park on a dead renderer's state.
+    // Clear the shared handoff flag first, so GuestDisplay does not park on stale renderer state.
     if (g_role == 0)
         __atomic_store_n(&hwgpu_hdr(window)->scanout_visible, 0u, __ATOMIC_RELEASE);
     if (heap && heap_bytes && !g_heap) {
@@ -1925,7 +2226,6 @@ int hwgpu_host_start(void* window, size_t window_bytes, void* heap, size_t heap_
         uint64_t half = (g_heap_size / 2) & ~(kHeapPage - 1);
         if (g_role == 1) g_heap_free[half] = g_heap_size - half;
         else g_heap_free[0] = half;
-        if (g_role == 0) gfxstream_set_host_memory_allocator(heap_alloc, heap_release);
     }
     if (g_role == 1) {
         // The games process serves only the channels handed to it, through libhwd3d.so: no gfxstream,
@@ -1936,7 +2236,7 @@ int hwgpu_host_start(void* window, size_t window_bytes, void* heap, size_t heap_
         for (uint32_t i = 0; i < HWGPU_CHANNELS && g_heap; i++) {
             hwgpu_ctl* c = hwgpu_chan_ctl(chan_base(i));
             for (uint32_t g = 0; g < HWGPU_GRANTS; g++) {
-                uint64_t size = __atomic_load_n(&c->grant[g].size, __ATOMIC_ACQUIRE), off = c->grant[g].offset;
+                uint64_t size = __atomic_load_n(&c->grant[g].size, __ATOMIC_ACQUIRE), off = c->grant[g].offset & ~HWGPU_GRANT_FLAGS;
                 std::lock_guard<std::mutex> hl(g_heap_lock);
                 if (size && off <= g_heap_size && size <= g_heap_size - off) heap_take(off, size);
             }
@@ -1955,59 +2255,13 @@ int hwgpu_host_start(void* window, size_t window_bytes, void* heap, size_t heap_
         return 0;
     }
     if (!g_inited) {
-        // See SweetCider's tools/gfxstream-android/android.patch: one thread serves every guest
-        // stream, so pipe reads must not block, and each guest thread gets a pipe of its own.
-        setenv("GFXSTREAM_PIPE_READ_EAGAIN", "1", 1);
-        setenv("GFXSTREAM_PIPE_PER_RESOURCE", "1", 1);
-        stream_renderer_param p[] = {
-            {STREAM_RENDERER_PARAM_USER_DATA, 0},
-            {STREAM_RENDERER_PARAM_RENDERER_FLAGS, renderer_flags},
-            {STREAM_RENDERER_PARAM_FENCE_CALLBACK, reinterpret_cast<uintptr_t>(&on_fence)},
-            {STREAM_RENDERER_PARAM_DEBUG_CALLBACK, reinterpret_cast<uintptr_t>(&on_debug)},
-            {STREAM_RENDERER_PARAM_WIN0_WIDTH, width},
-            {STREAM_RENDERER_PARAM_WIN0_HEIGHT, height},
-            // Host-visible memory from the shared heap (heap_alloc), imported with VK_EXT_external_memory_host.
-            {STREAM_RENDERER_PARAM_RENDERER_FEATURES,
-             // On kernel 6.6 and up gfxstream turns udmabuf (and with it ExternalBlob) on when /dev/udmabuf exists.
-             // An app may not open it, and gfxstream aborts: off, as on older kernels.
-             reinterpret_cast<uintptr_t>(g_heap
-                 ? "VulkanAllocateHostMemory:enabled,VulkanAllocateHostVisibleAsUdmabuf:disabled,ExternalBlob:disabled"
-                 : "VulkanAllocateHostVisibleAsUdmabuf:disabled,ExternalBlob:disabled")},
-        };
-        int err = stream_renderer_init(p, sizeof(p) / sizeof(p[0]));
-        if (err) {
-            LOG("stream_renderer_init failed (%d)", err);
-            return err < 0 ? err : -err;
-        }
-        for (uint32_t id : {VGPU_CAPSET_GFXSTREAM_VULKAN, VGPU_CAPSET_GFXSTREAM_GLES, VGPU_CAPSET_GFXSTREAM_COMPOSER}) {
-            uint32_t ver = 0, size = 0;
-            stream_renderer_get_cap_set(id, &ver, &size);
-            if (!size) continue;
-            vgpu_resp_capset_info i{};
-            i.hdr.type = VGPU_RESP_OK_CAPSET_INFO;
-            i.capset_id = id;
-            i.capset_max_version = ver;
-            i.capset_max_size = size;
-            g_capsets.push_back(i);
-            LOG("capset %u version %u size %u", id, ver, size);
-        }
-        // Scanout needs ColorBuffers the compositor can take: try one. Without the driver's
-        // VK_ANDROID_external_memory_android_hardware_buffer, gfxstream gives them memory that
-        // cannot be exported, and Windows keeps drawing frames itself.
-        {
-            constexpr uint32_t kProbe = 0x7f000001u;  // outside every channel's resource range
-            stream_renderer_resource_create_args a{kProbe, 2 /* PIPE_TEXTURE_2D */, 67 /* VIRGL R8G8B8A8 */,
-                                                   1u << 1 /* render target */, 64, 64, 1, 1, 0, 0, 0};
-            if (!stream_renderer_resource_create(&a, nullptr, 0)) {
-                void* ahb = stream_renderer_resource_get_ahb(kProbe);
-                g_scanout_ok = ahb != nullptr;
-#ifdef __ANDROID__
-                if (ahb) AHardwareBuffer_release(static_cast<AHardwareBuffer*>(ahb));
-#endif
-                stream_renderer_resource_unref(kProbe);
-            }
-            LOG("scanout %s", g_scanout_ok ? "available" : "unavailable: the driver cannot export ColorBuffers");
-        }
+        // The legacy virtio-gpu path is disabled; HwVk and HwD3D use their independent direct channels.
+        (void)renderer_flags;
+        (void)width;
+        (void)height;
+        g_capsets.clear();
+        g_scanout_ok = false;
+        LOG("legacy virtio-gpu renderer disabled; direct HwVk/HwD3D channels enabled");
 #ifdef __ANDROID__
         g_set_buffer_with_release = reinterpret_cast<SetBufferWithRelease>(
             dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setBufferWithRelease"));
@@ -2028,7 +2282,7 @@ int hwgpu_host_start(void* window, size_t window_bytes, void* heap, size_t heap_
         // A process may still have heap ranges mapped from the last renderer: keep them out of
         // use until it lets go of the channel, and let it map no more.
         for (uint32_t g = 0; g < HWGPU_GRANTS; g++) {
-            uint64_t size = __atomic_load_n(&c->grant[g].size, __ATOMIC_ACQUIRE), off = c->grant[g].offset;
+            uint64_t size = __atomic_load_n(&c->grant[g].size, __ATOMIC_ACQUIRE), off = c->grant[g].offset & ~HWGPU_GRANT_FLAGS;
             if (!size) continue;
             {
                 std::lock_guard<std::mutex> hl(g_heap_lock);
@@ -2321,6 +2575,53 @@ void hwgpu_host_set_layer_size(int view_width, int view_height) {
     g_scan.view_h = view_height;
 }
 
+void hwgpu_host_set_session_locked(int locked) {
+    const bool value = locked != 0;
+    const bool previous = g_session_locked.exchange(value, std::memory_order_acq_rel);
+    LOG("session lock signal role=%d locked=%d previous=%d", g_role, value ? 1 : 0, previous ? 1 : 0);
+    if (previous == value) return;
+    if (value) {
+        {
+            std::lock_guard<std::mutex> l(g_scan.lock);
+            hide_overlay_locked(-1);
+        }
+        // Keep the DWM desktop surface (role 0): Windows replaces its contents with the secure
+        // sign-in desktop on lock. The games renderer (role 1) is an independent top-level layer
+        // and must be hidden immediately.
+        if (g_role == 1) scan_hide(-1);
+        {
+            std::lock_guard<std::mutex> l(g_pointer_lock);
+            if (g_pointer_layer && g_pointer_shown) {
+                ASurfaceTransaction* t = ASurfaceTransaction_create();
+                ASurfaceTransaction_setVisibility(t, g_pointer_layer, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+                ASurfaceTransaction_apply(t);
+                ASurfaceTransaction_delete(t);
+                g_pointer_shown = false;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> l(g_d3d_lock);
+            if (g_d3d_layer) {
+                ASurfaceTransaction* t = ASurfaceTransaction_create();
+                ASurfaceTransaction_setVisibility(t, g_d3d_layer, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+                ASurfaceTransaction_apply(t);
+                ASurfaceTransaction_delete(t);
+            }
+        }
+        LOG("Windows session locked: guest GPU layers hidden");
+    } else {
+        LOG("Windows session unlocked: waiting for fresh guest frames");
+        // Do not reveal buffers retained from before the lock. New guest frames restore layers.
+        std::lock_guard<std::mutex> l(g_d3d_lock);
+        if (g_d3d_layer && g_d3d_shown) {
+            ASurfaceTransaction* t = ASurfaceTransaction_create();
+            ASurfaceTransaction_setVisibility(t, g_d3d_layer, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+            ASurfaceTransaction_apply(t);
+            ASurfaceTransaction_delete(t);
+        }
+    }
+}
+
 // A frame from Windows' screen driver (gpu/guest/idd): a shared surface's Android hardware buffer, shown
 // on the scanout layer as it is. The layer takes its own reference.
 void hwgpu_host_show_buffer(void* ahb, uint32_t width, uint32_t height) {
@@ -2461,6 +2762,7 @@ void hwgpu_host_show_window_buffer(uint32_t slot, void* ahb, uint32_t width, uin
                                    uint32_t cw, uint32_t ch, const uint32_t* crop, int vsync) {
 #ifdef __ANDROID__
     if (!ahb || slot >= HWGPU_CHANNELS || !width || !height) return;
+    if (g_session_locked.load(std::memory_order_acquire)) return;
     hwgpu_host_pace_vsync(slot, vsync);
     if (g_game_scanout_slot.load(std::memory_order_relaxed) == int(slot)) scan_hide(int(slot));
     note_frame_activity();
@@ -2589,6 +2891,10 @@ int hwgpu_host_show_gladio_buffer(uint32_t slot, uint32_t generation, uint32_t i
                                  uint32_t cw, uint32_t ch, const uint32_t* crop, int vsync,
                                  int acquire_fence_fd) {
 #ifdef __ANDROID__
+    if (g_session_locked.load(std::memory_order_acquire)) {
+        if (acquire_fence_fd >= 0) close(acquire_fence_fd);
+        return 0;
+    }
     if (!ahb || slot >= HWGPU_CHANNELS || index >= HWGPU_SCANOUT_BUFFERS || !width || !height || !cw || !ch) {
         if (acquire_fence_fd >= 0) close(acquire_fence_fd);
         return 0;
@@ -2690,6 +2996,52 @@ int hwgpu_host_show_gladio_buffer(uint32_t slot, uint32_t generation, uint32_t i
     (void)acquire_fence_fd;
     return 0;
 #endif
+}
+
+// A windowed game's frame goes to Windows' desktop before its GPU work ends (the game does not wait); the desktop
+// waits for it instead, in hwgpu_host_wait_game_frames, so it never shows a half-drawn frame.
+void hwgpu_host_game_frame_sent(uint32_t slot) {
+    if (g_window && slot < HWGPU_CHANNELS) __atomic_add_fetch(&hwgpu_chan_ctl(chan_base(slot))->game_frame_sent, 1u, __ATOMIC_RELEASE);
+}
+
+void hwgpu_host_game_frame_done(uint32_t slot) {
+    if (!g_window || slot >= HWGPU_CHANNELS) return;
+    hwgpu_ctl* c = hwgpu_chan_ctl(chan_base(slot));
+    __atomic_store_n(&c->game_frame_done, __atomic_load_n(&c->game_frame_sent, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+}
+
+// Desktop process, before it draws Windows' desktop: every game frame handed over has ended (at most timeout_ms).
+void hwgpu_host_wait_game_frames(uint32_t timeout_ms) {
+    if (!g_window) return;
+    const uint64_t end = now_ns() + uint64_t(timeout_ms) * 1000000ull;
+    for (uint32_t slot = 0; slot < HWGPU_CHANNELS; slot++) {
+        hwgpu_ctl* c = hwgpu_chan_ctl(chan_base(slot));
+        uint32_t spins = 0;
+        while (int32_t(__atomic_load_n(&c->game_frame_sent, __ATOMIC_ACQUIRE) -
+                       __atomic_load_n(&c->game_frame_done, __ATOMIC_ACQUIRE)) > 0) {
+            if (now_ns() >= end) {
+                static std::atomic<uint32_t> told{0};
+                if (told.fetch_add(1) < 4) LOG("desktop: channel %u's frame not done after %u ms; shown anyway", slot, timeout_ms);
+                break;
+            }
+            if (++spins < 64) sched_yield();
+            else usleep(100);
+        }
+    }
+}
+
+// The windows drawn over the windowed program (screen pixels), from its channel's control block: the desktop's
+// picture stays there. Either process reads them: both map the channels.
+int hwgpu_host_window_covers(int32_t (*out)[4]) {
+    if (!g_window) return 0;
+    for (uint32_t slot = 0; slot < HWGPU_CHANNELS; slot++) {
+        hwgpu_ctl* c = hwgpu_chan_ctl(chan_base(slot));
+        const uint32_t n = __atomic_load_n(&c->cover_n, __ATOMIC_ACQUIRE);
+        if (!n || n > HWGPU_COVERS || !__atomic_load_n(&c->scanout_active, __ATOMIC_ACQUIRE)) continue;
+        memcpy(out, c->cover, n * sizeof c->cover[0]);
+        return int(n);
+    }
+    return 0;
 }
 
 int hwgpu_host_window_hole(int32_t* out) {
@@ -2802,18 +3154,30 @@ using hwd3d_adopt_fn = void (*)(void* chan, uint32_t slot, uint32_t generation, 
 
 int hwgpu_host_adopt(uint32_t slot, uint32_t generation, const char* exe, const char* conf) {
     if (g_role != 1 || !g_window || slot >= HWGPU_CHANNELS) return 0;
-    static hwd3d_adopt_fn adopt = [] {
-        void* lib = dlopen("libhwd3d.so", RTLD_NOW | RTLD_LOCAL);
-        auto fn = lib ? reinterpret_cast<hwd3d_adopt_fn>(dlsym(lib, "hwd3d_adopt")) : nullptr;
-        if (!fn) LOG("no HwD3D adopt: %s", dlerror());
-        return fn;
-    }();
+    hwd3d_adopt_fn adopt = nullptr;
+    if (conf && strncmp(conf, "hwgl:", 5) == 0) {
+        static hwd3d_adopt_fn hwgl_adopt = [] {
+            void* lib = dlopen("libhwgl.so", RTLD_NOW | RTLD_LOCAL);
+            auto fn = lib ? reinterpret_cast<hwd3d_adopt_fn>(dlsym(lib, "hwgl_adopt")) : nullptr;
+            if (!fn) LOG("no HwGL adopt: %s", dlerror());
+            return fn;
+        }();
+        adopt = hwgl_adopt;
+    } else {
+        static hwd3d_adopt_fn d3d_adopt = [] {
+            void* lib = dlopen("libhwd3d.so", RTLD_NOW | RTLD_LOCAL);
+            auto fn = lib ? reinterpret_cast<hwd3d_adopt_fn>(dlsym(lib, "hwd3d_adopt")) : nullptr;
+            if (!fn) LOG("no HwD3D adopt: %s", dlerror());
+            return fn;
+        }();
+        adopt = d3d_adopt;
+    }
     if (!adopt) return 0;
     hwgpu_ctl* c = hwgpu_chan_ctl(chan_base(slot));
     if (!hwgpu_alive(c, generation)) return 0;
     std::string e(exe ? exe : ""), f(conf ? conf : "");
     g_hwd3d_threads++;
-    std::thread([slot, generation, e, f] {
+    std::thread([adopt, slot, generation, e, f] {
         void* chan = chan_base(slot);
         LOG("channel %u: served in the games process from here on", slot);
         adopt(chan, slot, generation, e.c_str(), f.c_str());

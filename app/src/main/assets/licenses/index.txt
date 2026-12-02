@@ -2,7 +2,6 @@ viogpu-wddm.txt|Triton kernel driver (UTM, Red Hat)|Kernel part of the new Windo
 virtio-win.txt|VirtIO drivers for Windows (Red Hat)|Disk and socket drivers in Windows|BSD
 dxvk.txt|DXVK and DXVK-Sarek|Direct3D 8 to 11|zlib
 vkd3d-proton.txt|vkd3d-proton|Direct3D 12|LGPL 2.1
-gfxstream.txt|gfxstream (Google)|Carries Vulkan to the phone's GPU|Apache 2.0
 mesa.txt|Mesa|Vulkan driver in Windows, and OpenGL through Zink|MIT
 vulkan-loader.txt|Vulkan Loader (Khronos)|Finds the Vulkan driver in Windows|Apache 2.0
 vortek.txt|Winlator and Vortek|Vulkan compatibility layer; touch control profiles|LGPL 2.1

@@ -159,7 +159,7 @@ struct Dev {
     uint32_t present_w, present_h;
     bool scanning_out;
     bool overlay_on;
-    bool overlay_bad;
+    ULONGLONG overlay_retry_at;
     uint32_t overlay_n;
 #ifdef HWTRITON_UMD
     HANDLE kctx;                          /* the kernel context presents go through (triton/umd_triton.inc) */
@@ -729,6 +729,7 @@ static void fetch(Dev *d, Res *o, UINT sub)
     struct wbuf *b = req(d->h, HWD3D9_READ);
     put32(b, o->h);
     put32(b, g_readback ? (sub | HWD3D_MAP_STAGED_OK) : sub);
+    put32(b, HWD3D9_READ_RESOURCE);
     struct rd r;
     HRESULT hr = (HRESULT)call_wait(b, &r);
     uint32_t pitch = take32(&r), rows = take32(&r), raw_n = take32(&r);
@@ -1535,6 +1536,7 @@ static HRESULT APIENTRY Blt(HANDLE hd, const D3DDDIARG_BLT *a)
         struct wbuf *rb = req(d->h, HWD3D9_READ);
         put32(rb, s->h);
         put32(rb, g_readback ? (a->SrcSubResourceIndex | HWD3D_MAP_STAGED_OK) : a->SrcSubResourceIndex);
+        put32(rb, HWD3D9_READ_RESOURCE);
         struct rd r;
         HRESULT hr = (HRESULT)call_wait(rb, &r);
         uint32_t pitch = take32(&r), rows = take32(&r), raw_n = take32(&r);
@@ -1870,10 +1872,23 @@ static HRESULT APIENTRY Present(HANDLE hd, const D3DDDIARG_PRESENT *a)
         put32(hb, 0);
         send(hb);
     }
-    if (!full && !d->overlay_bad) {
+    if (!full && overlay_ready(d->overlay_retry_at)) {
         RECT cr = {}, vr = {};
-        if (hwgpu_window_overlay_ok(win, &cr, &vr) &&
-            (UINT)(cr.right - cr.left) == ss.w && (UINT)(cr.bottom - cr.top) == ss.h) {
+        RECT covers[HWGPU_COVERS];
+        int ncovers = 0;
+        g_hwgpu_take_covers = 1;
+        const int ok_win = hwgpu_window_overlay_covers(win, &cr, &vr, covers, &ncovers);
+        if (ok_win && g_chan) hwgpu_set_covers(hwgpu_chan_ctl(g_chan), covers, ncovers);
+        /* A back buffer of another size than the window is stretched to it by the phone's layer: the visible part
+         * goes over in the buffer's pixels. */
+        const UINT cw = (UINT)(cr.right - cr.left), ch = (UINT)(cr.bottom - cr.top);
+        if (ok_win && cw && ch && (cw != ss.w || ch != ss.h)) {
+            vr.left = (LONG)((int64_t)vr.left * ss.w / cw);
+            vr.right = (LONG)((int64_t)vr.right * ss.w / cw);
+            vr.top = (LONG)((int64_t)vr.top * ss.h / ch);
+            vr.bottom = (LONG)((int64_t)vr.bottom * ss.h / ch);
+        }
+        if (ok_win && cw && ch) {
             if (d->scanning_out && !d->overlay_on) {
                 d->scanning_out = false;
                 if (g_chan) hwgpu_stop_fullscreen_watch(hwgpu_chan_ctl(g_chan));
@@ -1893,8 +1908,8 @@ static HRESULT APIENTRY Present(HANDLE hd, const D3DDDIARG_PRESENT *a)
             put32(ob, a->SrcSubResourceIndex | 0x80000000u | vsync_bit);
             put32(ob, (uint32_t)cr.left);
             put32(ob, (uint32_t)cr.top);
-            put32(ob, ss.w);
-            put32(ob, ss.h);
+            put32(ob, cw);
+            put32(ob, ch);
             put32(ob, (uint32_t)vr.left);
             put32(ob, (uint32_t)vr.top);
             put32(ob, (uint32_t)vr.right);
@@ -1910,10 +1925,11 @@ static HRESULT APIENTRY Present(HANDLE hd, const D3DDDIARG_PRESENT *a)
                 if (SUCCEEDED(wait_status(ob))) {
                     if (!d->overlay_on) ulog("hwd3d_umd: Direct3D 9 windowed present on its own layer (%ux%u)\n", ss.w, ss.h);
                     set_overlay_on(d, true);
+                    d->overlay_retry_at = 0;
                     d->scanning_out = true;
                     return S_OK;
                 }
-                d->overlay_bad = true;
+                d->overlay_retry_at = GetTickCount64() + 5000;
                 set_overlay_on(d, false);
                 d->scanning_out = false;
                 if (g_chan) hwgpu_stop_fullscreen_watch(hwgpu_chan_ctl(g_chan));
@@ -1975,6 +1991,7 @@ static HRESULT APIENTRY Present(HANDLE hd, const D3DDDIARG_PRESENT *a)
     struct wbuf *b = req(d->h, HWD3D9_READ);
     put32(b, s->h);
     put32(b, g_readback ? (a->SrcSubResourceIndex | HWD3D_MAP_STAGED_OK) : a->SrcSubResourceIndex);
+    put32(b, HWD3D9_READ_PRESENT);
     struct rd r;
     HRESULT hr = (HRESULT)call_wait(b, &r);
     uint32_t pitch = take32(&r), rows = take32(&r), raw_n = take32(&r);

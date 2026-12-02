@@ -47,6 +47,10 @@ static volatile HANDLE conn;          /* current app connection, or NULL */
 static TunSession tun;
 static HANDLE push_file = INVALID_HANDLE_VALUE;
 static SERVICE_STATUS_HANDLE svc_handle;
+static volatile LONG session_locked = 1;
+static volatile LONG agent_ready;
+static volatile LONG session_event_generation;
+static CRITICAL_SECTION session_state_lock;
 
 static void logf(const char *fmt, ...)
 {
@@ -308,13 +312,22 @@ static DWORD WINAPI port_watcher(void *arg)
 static CRITICAL_SECTION touch_lock;
 static HANDLE touch_pipe, touch_proc;
 
-/* The helper's reports back: one byte each, HW_AGENT_CURSOR's payload. */
+/* The helper's reports back: a byte 0 or 1 is HW_AGENT_CURSOR's payload; a 2 is followed by
+ * HW_AGENT_KEYBOARD's 8 bytes. */
 static DWORD WINAPI helper_reports(void *arg)
 {
     HANDLE rd = arg;
-    BYTE b;
-    DWORD got;
-    while (ReadFile(rd, &b, 1, &got, NULL) && got) send_frame(HW_AGENT_CURSOR, &b, 1, NULL, 0);
+    BYTE b[9];
+    DWORD got, have;
+    while (ReadFile(rd, b, 1, &got, NULL) && got) {
+        if (b[0] <= 1) {
+            send_frame(HW_AGENT_CURSOR, b, 1, NULL, 0);
+            continue;
+        }
+        for (have = 1; have < sizeof b && ReadFile(rd, b + have, sizeof b - have, &got, NULL) && got;) have += got;
+        if (have < sizeof b) break;
+        send_frame(HW_AGENT_KEYBOARD, b + 1, 8, NULL, 0);
+    }
     CloseHandle(rd);
     return 0;
 }
@@ -486,11 +499,23 @@ static void inject(const Contacts *was, const Contacts *now, BOOL touch)
     }
 }
 
+/* Reports to the service on standard output, from more than one thread. */
+static CRITICAL_SECTION report_lock;
+
+static BOOL report(const BYTE *p, DWORD n)
+{
+    DWORD wrote;
+    BOOL ok;
+    EnterCriticalSection(&report_lock);
+    ok = WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), p, n, &wrote, NULL);
+    LeaveCriticalSection(&report_lock);
+    return ok;
+}
+
 /* Mouse-look: the foreground program hides the cursor and holds it in, by clipping it or by filling
- * the screen. Checked ten times a second; a change goes to the service on standard output. */
+ * the screen. Checked ten times a second; a change goes to the service. */
 static DWORD WINAPI cursor_watch(void *arg)
 {
-    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
     HDESK current = NULL;
     BYTE was = 0xff;
     (void)arg;
@@ -500,7 +525,6 @@ static DWORD WINAPI cursor_watch(void *arg)
         HWND fg;
         int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
         BYTE look;
-        DWORD wrote;
         HDESK d = OpenInputDesktop(0, FALSE, GENERIC_ALL);
         if (d && SetThreadDesktop(d)) {
             if (current) CloseDesktop(current);
@@ -518,7 +542,68 @@ static DWORD WINAPI cursor_watch(void *arg)
                  fg != GetShellWindow() && fg != GetDesktopWindow()));
         if (look == was) continue;
         was = look;
-        if (!WriteFile(out, &look, 1, &wrote, NULL)) return 0;
+        if (!report(&look, 1)) return 0;
+    }
+}
+
+/* Where Windows' touch keyboard is, checked five times a second; a change goes to the service. Its
+ * window always covers the whole screen, so the place comes from the input pane's Location. */
+static USHORT desktop_unit(LONG v, int size)
+{
+    LONGLONG u = (LONGLONG)v * 65536 / size;
+    return (USHORT)(u < 0 ? 0 : u > 65535 ? 65535 : u);
+}
+
+static DWORD WINAPI keyboard_watch(void *arg)
+{
+    static const GUID pane_class = {0xd5120aa3, 0x46ba, 0x44c5, {0x82, 0x2d, 0xca, 0x80, 0x92, 0xc1, 0xfc, 0x72}};
+    static const GUID pane_iface = {0x5752238b, 0x24f0, 0x495a, {0x82, 0xf1, 0x2f, 0xd5, 0x93, 0x05, 0x67, 0x96}};
+    typedef struct Pane Pane;
+    struct PaneVtbl {
+        HRESULT (WINAPI *QueryInterface)(Pane *, const GUID *, void **);
+        ULONG (WINAPI *AddRef)(Pane *);
+        ULONG (WINAPI *Release)(Pane *);
+        HRESULT (WINAPI *Advise)(Pane *, IUnknown *, void *, DWORD *);
+        HRESULT (WINAPI *AdviseWithHWND)(Pane *, HWND, void *, DWORD *);
+        HRESULT (WINAPI *Unadvise)(Pane *, DWORD);
+        HRESULT (WINAPI *Location)(Pane *, RECT *);
+    };
+    struct Pane { const struct PaneVtbl *v; };
+    Pane *pane = NULL;
+    BYTE was[9] = {0xff};
+    HRESULT logged = S_OK;
+    BOOL shown = FALSE;
+    (void)arg;
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    for (;; Sleep(200)) {
+        RECT r = {0};
+        BYTE now[9] = {2};
+        int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
+        if (!pane) {
+            HRESULT hr = CoCreateInstance(&pane_class, NULL, CLSCTX_ALL, &pane_iface, (void **)&pane);
+            if (FAILED(hr) || !pane) {
+                if (hr != logged) { logged = hr; logf("touch keyboard position unavailable %08lx", (unsigned long)hr); }
+                pane = NULL;
+                Sleep(1800);
+                continue;
+            }
+        }
+        if (FAILED(pane->v->Location(pane, &r))) {
+            pane->v->Release(pane);
+            pane = NULL;
+            memset(&r, 0, sizeof r);
+        }
+        if (w > 0 && h > 0 && r.right > r.left && r.bottom > r.top) {
+            USHORT u[4] = {desktop_unit(r.left, w), desktop_unit(r.top, h), desktop_unit(r.right, w), desktop_unit(r.bottom, h)};
+            memcpy(now + 1, u, sizeof u);
+        }
+        if (!memcmp(now, was, sizeof now)) continue;
+        if (!!(now[5] | now[6] | now[7] | now[8]) != shown) {
+            shown = !shown;
+            logf("touch keyboard %s (%ld,%ld)-(%ld,%ld)", shown ? "shown" : "hidden", r.left, r.top, r.right, r.bottom);
+        }
+        memcpy(was, now, sizeof now);
+        if (!report(now, sizeof now)) return 0;
     }
 }
 
@@ -527,7 +612,9 @@ static int touch_helper(void)
     Contacts was = {0};
     BOOL touch = TRUE;
     SetProcessDPIAware();
+    InitializeCriticalSection(&report_lock);
     CloseHandle(CreateThread(NULL, 0, cursor_watch, NULL, 0, NULL));
+    CloseHandle(CreateThread(NULL, 0, keyboard_watch, NULL, 0, NULL));
     if (!InitializeTouchInjection(HW_AGENT_TOUCH_MAX, TOUCH_FEEDBACK_DEFAULT)) logf("touch init failed %lu", GetLastError());
     touch_event = CreateEventW(NULL, FALSE, FALSE, NULL);
     CloseHandle(CreateThread(NULL, 0, touch_reader, NULL, 0, NULL));
@@ -733,6 +820,7 @@ static void serve(void)
             hello[1] = tun != NULL;
             conn = c;
             send_frame(HW_AGENT_HELLO, hello, sizeof hello, NULL, 0);
+            { BYTE locked = (BYTE)InterlockedCompareExchange(&session_locked, 0, 0); send_frame(HW_AGENT_SESSION_LOCK, &locked, 1, NULL, 0); }
             for (;;) {
                 BYTE hdr[5];
                 DWORD len;
@@ -759,11 +847,12 @@ static void setup(void)
     InitializeCriticalSection(&write_lock);
     InitializeCriticalSection(&log_lock);
     InitializeCriticalSection(&touch_lock);
+    InitializeCriticalSection(&session_state_lock);
 }
 
 static void run(void)
 {
-    setup();
+    InterlockedExchange(&agent_ready, 1);
     logf("agent %d starting", HW_AGENT_VERSION);
     start_network();
     net_event = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -773,9 +862,66 @@ static void run(void)
     serve();
 }
 
+/* Services can start after automatic logon. A lock/unlock notification may have happened before
+ * this process subscribed, so seed the state from the active console session as well. */
+static BYTE console_session_locked(void)
+{
+    DWORD id = WTSGetActiveConsoleSessionId(), bytes = 0;
+    PWTSINFOEXW info = NULL;
+    BYTE locked = 1; /* fail closed when Windows cannot report the session state */
+    BOOL ok = id != 0xffffffffu && WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, id,
+            WTSSessionInfoEx, (LPWSTR *)&info, &bytes) && info && bytes >= sizeof(*info) && info->Level == 1;
+    LONG flags = ok ? info->Data.WTSInfoExLevel1.SessionFlags : -1;
+    if (ok) {
+        locked = flags != WTS_SESSIONSTATE_UNLOCK;
+    }
+    logf("console session %lu state query %s, flags %ld, locked %u", (unsigned long)id,
+         ok ? "ok" : "failed", flags, (unsigned)locked);
+    if (info) WTSFreeMemory(info);
+    return locked;
+}
+
 static DWORD WINAPI svc_ctrl(DWORD control, DWORD type, void *data, void *ctx)
 {
-    (void)type; (void)data; (void)ctx;
+    (void)ctx;
+    if (control == SERVICE_CONTROL_SESSIONCHANGE) {
+        WTSSESSION_NOTIFICATION *notification = (WTSSESSION_NOTIFICATION *)data;
+        DWORD console = WTSGetActiveConsoleSessionId();
+        if (notification && notification->dwSessionId == console) {
+            BOOL known = TRUE;
+            BYTE locked = 1;
+            switch (type) {
+            case WTS_SESSION_LOCK:
+            case WTS_SESSION_LOGOFF:
+            case WTS_CONSOLE_DISCONNECT:
+            case WTS_REMOTE_DISCONNECT:
+                locked = 1;
+                break;
+            case WTS_SESSION_UNLOCK:
+                locked = 0;
+                break;
+            case WTS_SESSION_LOGON:
+                /* A session exists before Winlogon finishes showing credentials. Keep GPU
+                 * overlays hidden until the explicit unlock notification arrives. */
+                locked = 1;
+                break;
+            case WTS_CONSOLE_CONNECT:
+                locked = console_session_locked();
+                break;
+            default:
+                known = FALSE;
+                break;
+            }
+            if (known) {
+                EnterCriticalSection(&session_state_lock);
+                InterlockedExchange(&session_locked, locked);
+                InterlockedIncrement(&session_event_generation);
+                LeaveCriticalSection(&session_state_lock);
+                if (InterlockedCompareExchange(&agent_ready, 0, 0))
+                    send_frame(HW_AGENT_SESSION_LOCK, &locked, 1, NULL, 0);
+            }
+        }
+    }
     if (control == SERVICE_CONTROL_STOP || control == SERVICE_CONTROL_SHUTDOWN) {
         SERVICE_STATUS st = {SERVICE_WIN32_OWN_PROCESS, SERVICE_STOPPED, 0, 0, 0, 0, 0};
         SetServiceStatus(svc_handle, &st);
@@ -786,10 +932,21 @@ static DWORD WINAPI svc_ctrl(DWORD control, DWORD type, void *data, void *ctx)
 
 static void WINAPI svc_main(DWORD argc, WCHAR **argv)
 {
-    SERVICE_STATUS st = {SERVICE_WIN32_OWN_PROCESS, SERVICE_RUNNING, SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN, 0, 0, 0, 0};
+    SERVICE_STATUS st = {SERVICE_WIN32_OWN_PROCESS, SERVICE_RUNNING, SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE, 0, 0, 0, 0};
     (void)argc; (void)argv;
     svc_handle = RegisterServiceCtrlHandlerExW(L"HyperWinAgent", svc_ctrl, NULL);
+    if (!svc_handle) {
+        logf("RegisterServiceCtrlHandlerEx failed: %lu", GetLastError());
+        return;
+    }
     SetServiceStatus(svc_handle, &st);
+    /* Subscribe before reading the initial state so a lock/unlock during startup is not lost.
+     * If a session event arrived while querying WTS, its event state takes precedence. */
+    BYTE locked = console_session_locked();
+    EnterCriticalSection(&session_state_lock);
+    if (InterlockedCompareExchange(&session_event_generation, 0, 0) == 0)
+        InterlockedExchange(&session_locked, locked);
+    LeaveCriticalSection(&session_state_lock);
     run();
 }
 
@@ -798,6 +955,9 @@ int main(int argc, char **argv)
     static WCHAR name[] = L"HyperWinAgent";
     if (argc > 1 && !strcmp(argv[1], "touch")) { setup(); return touch_helper(); }
     if (argc > 1 && !strcmp(argv[1], "keyboard")) { setup(); return toggle_windows_keyboard(); }
+    /* svc_main queries/logs the active session before run() starts, so initialize the shared
+     * locks before the service dispatcher can invoke it. */
+    setup();
     SERVICE_TABLE_ENTRYW table[] = {{name, svc_main}, {NULL, NULL}};
     if (!StartServiceCtrlDispatcherW(table)) run();   /* started by hand, not by the service manager */
     return 0;

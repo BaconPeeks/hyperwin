@@ -3667,6 +3667,20 @@ void VioGpuAdapter::ConfigChanged(void)
     virtio_get_config(&m_VioDev, FIELD_OFFSET(GPU_CONFIG, events_read), &events_read, sizeof(events_read));
     if (events_read & VIRTIO_GPU_EVENT_DISPLAY)
     {
+#ifdef HWTRITON
+        // HyperWin: the app chose another shape. Windows reads a monitor's sizes only when the monitor arrives, so
+        // it is unplugged and plugged back in with the new list, as a real screen would be.
+        bool HwModesChanged();
+        if (HwModesChanged())
+        {
+            UpdateChildStatus(FALSE);
+            vidpn.RebuildModes();
+            LARGE_INTEGER pause;
+            pause.QuadPart = -100LL * 10000;   /* 100 ms: the unplug is seen before the plug */
+            KeDelayExecutionThread(KernelMode, FALSE, &pause);
+            UpdateChildStatus(TRUE);
+        }
+#endif
         vidpn.GetDisplayInfo();
         vidpn.AddCustomMonitorMode(0);
         events_clear |= VIRTIO_GPU_EVENT_DISPLAY;

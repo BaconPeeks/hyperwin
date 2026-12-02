@@ -62,6 +62,7 @@ android {
                 "**/bctest",
                 "**/scaledtest",
                 "**/spvtest",
+                "**/libgfxstream_backend.so",
             )
         }
     }
@@ -73,10 +74,13 @@ android {
     kotlinOptions { jvmTarget = "17" }
 }
 
-// The GPU renderer libraries (libhwgpu, libgfxstream_backend, libc++_shared) are built, not checked
+// The GPU renderer libraries (libhwgpu, libc++_shared) are built, not checked
 // in. Build them before the app when missing or older than their C++ sources; see gpu/README.md.
 val gpuHostLibs by tasks.registering(Exec::class) {
     val lib = rootProject.file("gpu/work/android/arm64-v8a/libhwgpu.so")
+    val hwgl = rootProject.file("gpu/work/android/arm64-v8a/libhwgl.so")
+    val hwglZink = rootProject.file("gpu/work/android/arm64-v8a/libhwgl_zink.so")
+    val hwglGladio = rootProject.file("gpu/work/android/arm64-v8a/libhwgl_gladio.so")
     val fsrLayer = rootProject.file("gpu/work/android/arm64-v8a/libvulkan_fsr1.so")
     val fsrSources = listOf(
         "gpu/host/icd/fsr1/build.sh",
@@ -104,44 +108,74 @@ val gpuHostLibs by tasks.registering(Exec::class) {
         "gpu/host/icd/wrap.h",
         "gpu/include/hwgpu_ring.h",
         "include/hw_d3d.h",
+        "include/hw_vk.h",
+        "include/hw_vk_pack.h",
+        "include/hw_gl.h",
+        "include/hw_gl_driver.h",
+        "include/hw_gl_pixel.h",
+        "gpu/host/hwvk/hwvk.cpp",
+        "gpu/host/hwgl/hwgl.cpp",
+        "gpu/host/hwgl/egl_icd_adapter.cpp",
+        "gpu/host/hwgl/egl_icd_adapter.h",
+        "gpu/host/hwgl/driver_zink.c",
+        "gpu/host/hwgl/driver_gladio.c",
+        "gpu/host/hwgl/gladio_sync_ring.c",
+        "gpu/host/hwgl/gladio_sync_ring.h",
+        "gpu/host/hwgl/gladio_client_support.c",
+        "gpu/host/hwgl/gen_gl.py",
+        "gpu/host/hwgl/build-zink.sh",
+        "gpu/host/hwgl/build-gladio.sh",
+        "gpu/host/stream_renderer_abi.h",
+        "gpu/host/stream_renderer_disabled.cpp",
     ).map { rootProject.file(it) }
     onlyIf {
         val malivkChanged = (malivkSource.exists() && (!malivkStaged.exists() || malivkSource.lastModified() > malivkStaged.lastModified())) ||
             (!malivkSource.exists() && malivkStaged.exists())
         val fsrChanged = !fsrLayer.exists() || fsrSources.any { it.exists() && it.lastModified() > fsrLayer.lastModified() }
-        !lib.exists() || sources.any { it.exists() && it.lastModified() > lib.lastModified() } || malivkChanged || fsrChanged
+        !lib.exists() || !hwgl.exists() || !hwglZink.exists() || !hwglGladio.exists() ||
+            sources.any { it.exists() && it.lastModified() > hwgl.lastModified() } || malivkChanged || fsrChanged
     }
     workingDir = rootProject.projectDir
     commandLine("bash", "gpu/host/build-android.sh")
 }
 tasks.named("preBuild") { dependsOn(gpuHostLibs) }
 
-// Gladio is an Android GLES server loaded only for GLDO channels. Its Windows ICD is staged with
-// the WDDM package; the Windows system opengl32.dll remains the app-facing loader.
-val gladioHostBuild by tasks.registering(Exec::class) {
-    dependsOn(gpuHostLibs)
+// Thin Windows HwGL ICD (hwopengl.dll / hwopengl_x86.dll) forwarding OpenGL to libhwgl.so.
+val hwglGuestBuild by tasks.registering(Exec::class) {
+    val dll = rootProject.file("gpu/work/out/hwgl/hwopengl.dll")
+    val dll86 = rootProject.file("gpu/work/out/hwgl/hwopengl_x86.dll")
+    val sources = listOf(
+        "gpu/guest/hwgl/hwgl.def",
+        "gpu/guest/hwgl/hwgl_internal.h",
+        "gpu/guest/hwgl/hwgl_wgl.cpp",
+        "gpu/guest/hwgl/hwgl_state.cpp",
+        "gpu/guest/hwgl/hwgl_custom.cpp",
+        "gpu/guest/hwgl/hwgl_icd.cpp",
+        "gpu/guest/hwgl/build.sh",
+        "gpu/host/hwgl/gen_gl.py",
+        "include/hw_gl.h",
+        "include/hw_gl_pixel.h",
+    ).map { rootProject.file(it) }
+    onlyIf {
+        !dll.exists() || !dll86.exists() || sources.any { it.exists() && it.lastModified() > dll.lastModified() }
+    }
     workingDir = rootProject.projectDir
-    commandLine("bash", "gpu/host/gladio/build.sh")
+    commandLine("bash", "gpu/guest/hwgl/build.sh")
 }
-val stageGladioHost by tasks.registering(Copy::class) {
-    dependsOn(gladioHostBuild)
-    from(rootProject.file("gpu/work/gladio/out/libgladio.so"))
-    into(rootProject.file("gpu/work/android/arm64-v8a"))
-}
-val stageGladioGuest by tasks.registering(Copy::class) {
-    dependsOn(gladioHostBuild)
-    from(rootProject.file("gpu/work/gladio/out")) {
-        include("hwgladio.dll", "hwgladio_x86.dll", "hwopengl.dll", "hwopengl_x86.dll")
+val stageHwglGuest by tasks.registering(Copy::class) {
+    dependsOn(hwglGuestBuild)
+    from(rootProject.file("gpu/work/out/hwgl")) {
+        include("hwopengl.dll", "hwopengl_x86.dll")
     }
     into(rootProject.file("app/src/main/assets/machine/guest/gpu/hwtriton"))
 }
 val stageGladioLicense by tasks.registering(Copy::class) {
-    dependsOn(gladioHostBuild)
+    dependsOn(gpuHostLibs)
     from(rootProject.file("gpu/work/gladio/LICENSE"))
     into(rootProject.file("app/src/main/assets/licenses"))
     rename { "Gladio-LGPL-2.1.txt" }
 }
-tasks.named("preBuild") { dependsOn(stageGladioHost, stageGladioGuest, stageGladioLicense) }
+tasks.named("preBuild") { dependsOn(stageHwglGuest, stageGladioLicense) }
 
 // The boot files name the firmware "HyperWin <versionName>" (guest/efi/gop_driver.c, apply_firmware_name), set when
 // tools/efi/build-avf-compat.sh builds them. A version bump without rebuilding them would ship the old name: stop.

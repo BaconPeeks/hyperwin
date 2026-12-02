@@ -45,6 +45,8 @@ enum
     HW_X_WOW_HIGHEST,      /* the highest end address of those */
     HW_X_WOW_REFUSED,      /* mappings refused because they ended above 4 GB, where a 32-bit process cannot reach */
     HW_X_WOW_LAST_REFUSED, /* the address of the last one refused */
+    HW_X_SCREEN_EVENTS,    /* size changes from the app raised as a display event */
+    HW_X_DISPLAY_INFO,     /* the last size GET_DISPLAY_INFO answered, width << 16 | height */
     HW_X_COUNT = 32
 };
 extern HwLive *g_live;

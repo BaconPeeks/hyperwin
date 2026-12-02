@@ -259,8 +259,10 @@ static bool queue_present(struct gladio_wgl_context *ctx)
     bool direct = false;
     if ((ctx->server_flags & GLADIO_SERVER_DIRECT_WINDOW) && ctx->window &&
         ctx->width && ctx->height) {
-        RECT client = {0}, visible = {0};
-        if (hwgpu_window_overlay_ok(ctx->window, &client, &visible) &&
+        RECT client = {0}, visible = {0}, covers[HWGPU_COVERS];
+        int ncovers = 0;
+        g_hwgpu_take_covers = 1;
+        if (hwgpu_window_overlay_covers(ctx->window, &client, &visible, covers, &ncovers) &&
             (uint32_t)(client.right - client.left) == ctx->width &&
             (uint32_t)(client.bottom - client.top) == ctx->height) {
             present.flags = GLADIO_PRESENT_DIRECT_WINDOW;
@@ -270,6 +272,7 @@ static bool queue_present(struct gladio_wgl_context *ctx)
             present.crop[1] = (uint32_t)visible.top;
             present.crop[2] = (uint32_t)visible.right;
             present.crop[3] = (uint32_t)visible.bottom;
+            hwgpu_set_covers(hwgpu_chan_ctl(ctx->pipe.chan), covers, ncovers);
             hwgpu_update_cursor_ex(hwgpu_chan_ctl(ctx->pipe.chan), ctx->window, gladio_send_cursor_shape, 1);
             direct = true;
         }
@@ -474,21 +477,20 @@ static void present_current(void)
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     /* glReadPixels is synchronous; it drains earlier draws and the transport batch. */
     glReadPixels(0, 0, (GLsizei)ctx->width, (GLsizei)ctx->height, GL_RGBA, GL_UNSIGNED_BYTE, ctx->pixels);
-    for (size_t i = 0, n = (size_t)ctx->width * ctx->height; i < n; i++) {
-        uint8_t t = ctx->pixels[4 * i];
-        ctx->pixels[4 * i] = ctx->pixels[4 * i + 2];
-        ctx->pixels[4 * i + 2] = t;
-    }
-    BITMAPINFO info = {0};
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = (LONG)ctx->width;
-    info.bmiHeader.biHeight = (LONG)ctx->height;
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB;
+    /* GDI can consume bottom-up RGBA directly when the DIB describes its channel masks. */
+    struct { BITMAPINFOHEADER header; DWORD masks[3]; } dib = {0};
+    dib.header.biSize = sizeof dib.header;
+    dib.header.biWidth = (LONG)ctx->width;
+    dib.header.biHeight = (LONG)ctx->height;
+    dib.header.biPlanes = 1;
+    dib.header.biBitCount = 32;
+    dib.header.biCompression = BI_BITFIELDS;
+    dib.masks[0] = 0x000000ff;
+    dib.masks[1] = 0x0000ff00;
+    dib.masks[2] = 0x00ff0000;
     StretchDIBits(ctx->dc, 0, 0, (int)ctx->width, (int)ctx->height,
                   0, 0, (int)ctx->width, (int)ctx->height,
-                  ctx->pixels, &info, DIB_RGB_COLORS, SRCCOPY);
+                  ctx->pixels, (const BITMAPINFO *)&dib, DIB_RGB_COLORS, SRCCOPY);
 }
 
 uint32_t gladio_icd_handle(HGLRC hrc)

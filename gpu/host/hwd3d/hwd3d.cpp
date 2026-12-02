@@ -112,6 +112,10 @@ extern "C" int hwgpu_host_submit_pin(void);
 extern "C" void hwgpu_host_heap_free(void* p);
 extern "C" void hwgpu_host_show_buffer(void* ahb, uint32_t width, uint32_t height);
 extern "C" int hwgpu_host_window_hole(int32_t* ltrb);
+extern "C" int hwgpu_host_window_covers(int32_t (*ltrb)[4]);
+extern "C" void hwgpu_host_game_frame_sent(uint32_t slot);
+extern "C" void hwgpu_host_game_frame_done(uint32_t slot);
+extern "C" void hwgpu_host_wait_game_frames(uint32_t timeout_ms);
 extern "C" int hwgpu_host_handoff(uint32_t slot, uint32_t generation, const char* exe, const char* conf);
 extern "C" int hwgpu_host_role(void);
 extern "C" void hwgpu_host_show_game_buffer(uint32_t slot, uint32_t generation, void* ahb, uint32_t width, uint32_t height, int vsync);
@@ -330,6 +334,8 @@ struct SmallBuf {
     const T* end() const { return data() + len; }
 };
 
+void replay_skipped_scan(Chan& c);
+
 struct Chan {
     void* chan = nullptr;
     uint32_t slot = 0, generation = 0;
@@ -486,6 +492,32 @@ struct Chan {
         ID3D11DeviceContext* ctx11 = nullptr;
     };
     std::deque<PendingScan> pending_scans;
+    // A windowed game's FINISH answered before its GPU work ended: the wait runs after the answer (see game_frame_sent).
+    bool finish_after_answer = false;
+    bool told_handoff = false;
+    ID3D11Device* finish_after_dev = nullptr;
+    // Uncapped presents: the screen takes one frame a refresh, so a frame that would be replaced before it is
+    // seen is not copied to the screen's buffers. The last one left out is kept here and copied by poll_queries
+    // when no newer frame follows it.
+    static constexpr uint64_t kScanGapNs = 4000000ull;
+    uint64_t scan_copy_ns = 0;
+    hwd3d_call scan_skip_call{};
+    uint8_t scan_skip_req[64];
+    uint32_t scan_skip_n = 0;
+    bool scan_skip_d9 = false, scan_replay = false;
+    bool skip_scan(const hwd3d_call& call, const uint8_t* req, size_t n, bool d9, bool vsync) {
+        const uint64_t now = now_ns();
+        if (scan_replay || vsync || hwgpu_host_vsync() || n > sizeof scan_skip_req || now - scan_copy_ns >= kScanGapNs) {
+            scan_copy_ns = now;
+            scan_skip_n = 0;
+            return false;
+        }
+        scan_skip_call = call;
+        memcpy(scan_skip_req, req, n);
+        scan_skip_n = uint32_t(n);
+        scan_skip_d9 = d9;
+        return true;
+    }
     uint32_t scan_w = 0, scan_h = 0, scan_idx = 0, scan_bgra = 0;
     ID3D11Texture2D* swap_scratch = nullptr;   // copy_swapped's in-between texture
     uint32_t swap_scratch_w = 0, swap_scratch_h = 0;
@@ -505,6 +537,7 @@ struct Chan {
     void drop_pending_scan() {
         for (auto& ps : pending_scans) release_pending(ps);
         pending_scans.clear();
+        scan_skip_n = 0;   // and no frame left out comes back after the screen was given up
     }
 
     bool scan_ready(const PendingScan& ps, bool wait) {
@@ -637,6 +670,7 @@ struct Chan {
     void poll_queries() {
         if (!pending_scans.empty() && now_ns() - pending_scans.front().submit_ns >= 4000000ull)
             drain_ready_scans();
+        if (scan_skip_n && now_ns() - scan_copy_ns >= kScanGapNs) replay_skipped_scan(*this);
         if (pending.empty() && pending_d9.empty()) return;
         auto* page = reinterpret_cast<hwd3d_query_slot*>(stage + stage_size - HWD3D_QUERY_PAGE);
         for (auto p = pending.begin(); p != pending.end();) {
@@ -1212,6 +1246,18 @@ void frame() {}
 int hud_mode_for_program(const Chan& c);
 
 #include "hwd3d_host.inc"
+// A present's end: the program may send another frame (last slot of the query page), and the frame is counted.
+static int32_t scan_done(Chan& c, uint32_t fif_seq, int api) {
+    if (fif_seq && c.stage && c.stage_size > HWD3D_STAGING_DATA + HWD3D_QUERY_PAGE) {
+        auto* fpage = reinterpret_cast<hwd3d_query_slot*>(c.stage + c.stage_size - HWD3D_QUERY_PAGE);
+        __atomic_store_n(&fpage[HWD3D_QUERY_SLOTS - 1].seq, fif_seq, __ATOMIC_RELEASE);
+    }
+    if (c.scan_replay) return S_OK;   // counted when it first came
+    c.presents++;
+    if (!c.is_desktop) hwgpu_host_note_game_present(api);
+    return S_OK;
+}
+
 #include "hwd3d9.inc"
 
 // ---- methods written by hand ----
@@ -1395,7 +1441,9 @@ int32_t hc_ID3D11DeviceContext_Map(Chan& c, void* self, Rd& r, Wr& w) {
     auto* ctx = static_cast<ID3D11DeviceContext*>(self);
     D3D11_MAPPED_SUBRESOURCE m{};
     uint64_t size = 0;
+    const uint64_t t_map = now_ns();
     if (SUCCEEDED(hr)) hr = ctx->Map(res, sub, D3D11_MAP(type), flags, &m);
+    const uint64_t t_mapped = now_ns();
     if (FAILED(hr)) {
         const hwd3d_res s = res && res != BAD ? shape(res) : hwd3d_res{};
         LOG("channel %u: Map sub=%u type=%u format=%u size=%ux%ux%u returned 0x%08x\n",
@@ -1424,7 +1472,12 @@ int32_t hc_ID3D11DeviceContext_Map(Chan& c, void* self, Rd& r, Wr& w) {
     w.u32(m.DepthPitch);
     w.u32(uint32_t(size));
     if (reads && staged_ok && c.readback_ptr() && size <= HWD3D_READBACK_SIZE) {
+        const uint64_t t_copy = now_ns();
         memcpy(c.readback_ptr(), m.pData, size);
+        static uint32_t told;  // read-back cost, now and then: the wait for the GPU, then the copy out of its memory
+        if (size > (64u << 10) && !(told++ % 128))
+            LOG("channel %u: read-back %llu KB: map %.2f ms, copy %.2f ms", c.slot, (unsigned long long)(size >> 10),
+                double(t_mapped - t_map) / 1e6, double(now_ns() - t_copy) / 1e6);
         w.u32(HWD3D_STAGED);
     } else {
         w.u32(reads ? HWD3D_INLINE : 0);
@@ -2893,7 +2946,46 @@ static bool queue_fenced_scanout(Chan& c, AHardwareBuffer* ahb, uint32_t w, uint
     return true;
 }
 
+// The desktop's see-through part: the windowed program's rect less the windows drawn over it, as rects to clear.
+static std::vector<D3D11_RECT> hole_rects(const int32_t* hole, LONG width, LONG height) {
+    std::vector<D3D11_RECT> out{{std::max<LONG>(0, hole[0]), std::max<LONG>(0, hole[1]), std::min<LONG>(width, hole[2]),
+                                 std::min<LONG>(height, hole[3])}};
+    int32_t covers[HWGPU_COVERS][4];
+    const int n = hwgpu_host_window_covers(covers);
+    for (int i = 0; i < n; i++) {
+        const D3D11_RECT v{covers[i][0], covers[i][1], covers[i][2], covers[i][3]};
+        std::vector<D3D11_RECT> next;
+        for (const D3D11_RECT& r : out) {
+            if (v.left >= r.right || v.right <= r.left || v.top >= r.bottom || v.bottom <= r.top) {
+                next.push_back(r);
+                continue;
+            }
+            if (v.top > r.top) next.push_back({r.left, r.top, r.right, v.top});
+            if (v.bottom < r.bottom) next.push_back({r.left, v.bottom, r.right, r.bottom});
+            const LONG top = std::max(r.top, v.top), bottom = std::min(r.bottom, v.bottom);
+            if (v.left > r.left) next.push_back({r.left, top, v.left, bottom});
+            if (v.right < r.right) next.push_back({v.right, top, r.right, bottom});
+        }
+        out.swap(next);
+    }
+    out.erase(std::remove_if(out.begin(), out.end(), [](const D3D11_RECT& r) { return r.right <= r.left || r.bottom <= r.top; }),
+              out.end());
+    return out;
+}
+
+int32_t scanout(Chan& c, const hwd3d_call& call, Rd& r, Wr& wr);
+void replay_skipped_scan(Chan& c) {
+    Rd r{c.scan_skip_req, c.scan_skip_req + c.scan_skip_n};
+    Wr w;
+    c.scan_skip_n = 0;
+    c.scan_replay = true;
+    if (c.scan_skip_d9) d9_call(c, c.scan_skip_call, r, w);
+    else scanout(c, c.scan_skip_call, r, w);
+    c.scan_replay = false;
+}
+
 int32_t scanout(Chan& c, const hwd3d_call& call, Rd& r, Wr& wr) {
+    const uint8_t* const req = r.p;
     if (call.method == 3) {
         // Windowed D3D10/11 game present via shared staging memory: copy backbuffer to a cached staging
         // texture, write tightly-packed BGRA pixels straight into c.readback_ptr(), and unmap on the host.
@@ -3131,6 +3223,11 @@ int32_t scanout(Chan& c, const hwd3d_call& call, Rd& r, Wr& wr) {
             c.scan_bgra = bgra;
             LOG("channel %u: D3D11 scanout ring %ux%u %s ready (%d buffers)", c.slot, sd.Width, sd.Height, bgra ? "BGRA" : "RGBA", Chan::kScanRingSize);
         }
+        if (c.skip_scan(call, req, size_t(r.end - req), false, app_vsync)) {
+            // nothing goes to a buffer: no copy, no query, no flush, nothing shown
+            src_tex->Release();
+            return scan_done(c, fif_seq, 11);
+        }
         const int cur_idx = int(c.scan_idx++ % Chan::kScanRingSize);
         auto& buf = c.scan_ring[cur_idx];
         if (!c.is_desktop) {
@@ -3179,14 +3276,7 @@ int32_t scanout(Chan& c, const hwd3d_call& call, Rd& r, Wr& wr) {
             if (overlay) hwgpu_host_show_window_buffer(c.slot, buf.ahb, sd.Width, sd.Height, ov_x, ov_y, ov_w, ov_h, ov_crop, want_vsync);
             else hwgpu_host_show_game_buffer(c.slot, c.generation, buf.ahb, sd.Width, sd.Height, want_vsync);
         }
-        if (fif_seq && c.stage && c.stage_size > HWD3D_STAGING_DATA + HWD3D_QUERY_PAGE) {
-            // the frame is on its way to the layer: the program may send another (last slot of the query page)
-            auto* fpage = reinterpret_cast<hwd3d_query_slot*>(c.stage + c.stage_size - HWD3D_QUERY_PAGE);
-            __atomic_store_n(&fpage[HWD3D_QUERY_SLOTS - 1].seq, fif_seq, __ATOMIC_RELEASE);
-        }
-        c.presents++;
-        if (!c.is_desktop) hwgpu_host_note_game_present(11);
-        return S_OK;
+        return scan_done(c, fif_seq, 11);
     }
     uint32_t id = r.u32();
     std::shared_ptr<Shared> sp;
@@ -3315,10 +3405,8 @@ int32_t scanout(Chan& c, const hwd3d_call& call, Rd& r, Wr& wr) {
                         ID3D11DeviceContext1* ctx1 = nullptr;
                         if (SUCCEEDED(hctx.p->QueryInterface(__uuidof(ID3D11DeviceContext1), (void**)&ctx1)) && ctx1) {
                             const FLOAT clear[4] = {0, 0, 0, 0};
-                            D3D11_RECT rc{std::max<LONG>(0, hole[0]), std::max<LONG>(0, hole[1]),
-                                          std::min<LONG>(LONG(sp->desc.Width), hole[2]),
-                                          std::min<LONG>(LONG(sp->desc.Height), hole[3])};
-                            if (rc.right > rc.left && rc.bottom > rc.top) ctx1->ClearView(hb.rtv, clear, &rc, 1);
+                            const auto rcs = hole_rects(hole, LONG(sp->desc.Width), LONG(sp->desc.Height));
+                            if (!rcs.empty()) ctx1->ClearView(hb.rtv, clear, rcs.data(), UINT(rcs.size()));
                             ctx1->Release();
                             show_ahb = hb.ahb;
                             copied_hole = true;
@@ -3351,6 +3439,8 @@ int32_t scanout(Chan& c, const hwd3d_call& call, Rd& r, Wr& wr) {
                 if (octx.p) dx.d11_render_hud(octx.p, own_tex);
             }
         }
+        // a windowed game's frame that DWM drew from: its GPU work has ended before the desktop's goes
+        if (c.is_desktop) hwgpu_host_wait_game_frames(100);
         finish(c, odev);
         if (odev) odev->Release();
     } else if (sp->cpu_fallback) {
@@ -3443,11 +3533,10 @@ void cut_hole(Chan& c, uint32_t id, AHardwareBuffer* ahb, const D3D11_TEXTURE2D_
     ID3D11DeviceContext1* ctx1 = nullptr;
     if (t.rtv && SUCCEEDED(ctx.p->QueryInterface(__uuidof(ID3D11DeviceContext1), (void**)&ctx1)) && ctx1) {
         const FLOAT clear[4] = {0, 0, 0, 0};
-        D3D11_RECT rc{std::max<LONG>(0, hole[0]), std::max<LONG>(0, hole[1]),
-                      std::min<LONG>(LONG(desc.Width), hole[2]), std::min<LONG>(LONG(desc.Height), hole[3])};
-        if (rc.right > rc.left && rc.bottom > rc.top) {
+        const auto rcs = hole_rects(hole, LONG(desc.Width), LONG(desc.Height));
+        if (!rcs.empty()) {
             same_device(c.slot, ctx.p, t.rtv, "cut_hole");
-            ctx1->ClearView(t.rtv, clear, &rc, 1);
+            ctx1->ClearView(t.rtv, clear, rcs.data(), UINT(rcs.size()));
             if (!wait_gpu) {
                 /* Caller runs one merged finish(c) right after cut_hole. */
             } else {
@@ -3469,7 +3558,7 @@ void cut_hole(Chan& c, uint32_t id, AHardwareBuffer* ahb, const D3D11_TEXTURE2D_
                     n++; total_us += us; if (us > worst_us) worst_us = us;
                     if (n % 300 == 0) {
                         LOG("channel %u: window hole %dx%d, GPU wait %llu us avg, %llu us worst (cache=%zu misses=%llu evict=%llu)", c.slot,
-                            int(rc.right - rc.left), int(rc.bottom - rc.top), (unsigned long long)(total_us / n), (unsigned long long)worst_us,
+                            int(hole[2] - hole[0]), int(hole[3] - hole[1]), (unsigned long long)(total_us / n), (unsigned long long)worst_us,
                             c.hole_targets.size(), (unsigned long long)misses, (unsigned long long)evictions);
                         total_us = worst_us = 0; n = 0;
                     }
@@ -3940,7 +4029,13 @@ bool handle(Chan& c, const uint8_t* mdata, size_t msize) {
         c.staged_bytes += r.staged;
         if (h.op == HWD3D_OP_RELEASE) return true;
         c.answers += !(h.flags & HWD3D_NO_REPLY);
-        return answer(c, h, st, w);
+        const bool ok = answer(c, h, st, w);
+        if (c.finish_after_answer) {
+            c.finish_after_answer = false;
+            finish(c, c.finish_after_dev);
+            hwgpu_host_game_frame_done(c.slot);
+        }
+        return ok;
     }
     default:
         LOG("channel %u: unknown op 0x%x", c.slot, h.op);
@@ -3991,6 +4086,24 @@ int32_t handle_call(Chan& c, const hwd3d_msg& h, const hwd3d_call& call, Rd& r, 
             }
             char late[PROP_VALUE_MAX] = "";
             if (game_shared_present) __system_property_get("debug.hyperwin.latefinish", late);
+            // The game need not wait for its frame: the answer goes now, the wait for the GPU after it, and Windows'
+            // desktop waits for the frame instead (hwgpu_host_wait_game_frames). debug.hyperwin.handoff 0 turns it off.
+            static int handoff = -1;
+            if (handoff < 0) {
+                char v[PROP_VALUE_MAX] = "";
+                __system_property_get("debug.hyperwin.handoff", v);
+                handoff = v[0] != '0';
+            }
+            if (game_shared_present && handoff) {
+                hwgpu_host_game_frame_sent(c.slot);
+                if (!c.told_handoff) {
+                    c.told_handoff = true;
+                    LOG("channel %u: windowed frames go to the desktop unfinished; the desktop waits for them", c.slot);
+                }
+                c.finish_after_answer = true;
+                c.finish_after_dev = dev_for_finish;
+                st = S_OK;
+            } else
             st = finish(c, dev_for_finish, late[0] == '1');
             if (game_shared_present) {
                 hwgpu_host_note_game_present(11);

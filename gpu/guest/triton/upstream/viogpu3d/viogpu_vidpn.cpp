@@ -719,6 +719,18 @@ VioGpuVidPN::UpdateActiveVidPnPresentPath(_In_ CONST DXGKARG_UPDATEACTIVEVIDPNPR
     return STATUS_SUCCESS;
 }
 
+#ifdef HWTRITON
+// HyperWin: the app chose another shape (hw/hwvirtio.cpp, HwModesChanged). The old arrays are left, not freed: a
+// DDI on another thread may still be reading them, and they are a few hundred bytes per change.
+void VioGpuVidPN::RebuildModes(void)
+{
+    PAGED_CODE();
+    m_ModeInfo = NULL;
+    m_ModeNumbers = NULL;
+    GetModeList(&m_CurrentModes[0].DispInfo);
+}
+#endif
+
 NTSTATUS VioGpuVidPN::GetModeList(DXGK_DISPLAY_INFORMATION *pDispInfo)
 {
     DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));

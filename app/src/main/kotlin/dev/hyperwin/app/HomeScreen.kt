@@ -86,6 +86,7 @@ class HomeScreen(
             "display" to display(machine),
             "graphics" to graphics(),
             "input" to input(),
+            "debloat" to debloat(machine),
             "network" to network(machine),
             "files" to files(),
             "performance" to performance(machine),
@@ -183,21 +184,7 @@ class HomeScreen(
             MaterialAlertDialogBuilder(ctx)
                 .setTitle("Windows screen shape")
                 .setSingleChoiceItems(shapes.map { shapeName(it) }.toTypedArray(), shapes.indexOf(machine.shape())) { dialog, which ->
-                    val (w, h) = machine.frameSize()
-                    machine.aspect = shapes[which]
-                    machine.screenSize = AvfPlan.nearestMode(machine.aspect, w, h).let { "${it.first}x${it.second}" }
-                    machine.save()
-                    // With the HyperWin screen driver, a running Windows switches to that size at once; the
-                    // other sizes of the shape are offered from its next start.
-                    if (AvfLaunch.machine != null && Machine.active(ctx)?.dir == machine.dir) AvfLaunch.sharedWindow?.let { win ->
-                        val (sw, sh) = machine.frameSize()
-                        val native = AvfPlan.nativeScreen()
-                        win.withBuffer {
-                            AvfPlan.writeModes(it, machine.aspect, sw to sh, GameSettings.windowsRefreshHz(ctx))
-                            WindowBridge.nativeSetScreen(it, sw, sh, native.first, native.second, true)
-                        }
-                        actions.onScreenSizeChanged()
-                    }
+                    if (AvfLaunch.setShape(ctx, machine, shapes[which])) actions.onScreenSizeChanged()
                     row.setSummary(sizeLabel(machine))
                     showSpecs(machine)
                     dialog.dismiss()
@@ -225,8 +212,7 @@ class HomeScreen(
 
     private fun sizeLabel(machine: Machine) =
         "${shapeName(machine.shape())}  ·  ${machine.screenSize.replace("x", " × ")}\n" +
-            "Pick other sizes in Windows' display settings. After you change the shape, Windows switches to the " +
-            "nearest size at once and lists all of the new shape's sizes after it restarts."
+            "Pick other sizes in Windows' display settings. A new shape takes effect in Windows within a second."
 
     private fun shapeName(aspect: String) = if (aspect == "phone") AvfPlan.nativeScreen().let { (w, h) ->
         val g = gcd(w, h)
@@ -376,7 +362,7 @@ class HomeScreen(
             if (backend == HwGpu.openGlBackend(ctx)) return@segmented
             HwGpu.setOpenGlBackend(ctx, backend)
             if (HwGpu.running) {
-                setStatus("OpenGL backend set to ${if (backend == HwGpu.OPENGL_GLADIO) "Gladio (GLES)" else "Zink (Vulkan)"}. Restart OpenGL games to use it; the Windows desktop is unchanged.")
+                setStatus("Phone OpenGL backend set to ${if (backend == HwGpu.OPENGL_GLADIO) "Gladio (GLES)" else "Zink (Vulkan)"} with no Windows changes. Restart OpenGL apps to use it; the desktop is unchanged.")
             }
         }
         return LinearLayout(ctx).apply {
@@ -385,7 +371,7 @@ class HomeScreen(
             setPadding(ctx.dp(20), ctx.dp(10), ctx.dp(16), ctx.dp(10))
             addView(Ui.text(ctx, M.attr.textAppearanceBodyLarge, value = "OpenGL renderer"))
             addView(Ui.text(ctx, M.attr.textAppearanceBodyMedium, M.attr.colorOnSurfaceVariant,
-                "Windows' system opengl32.dll uses the selected HyperWin driver: Zink through Vulkan or Gladio through GLES. Restart OpenGL apps to switch; DWM stays on its own path."))
+                "Windows uses HyperWin's single OpenGL ICD while the phone runs either Zink over Vulkan or Gladio over GLES. Switch cleanly on the phone; restart OpenGL apps to apply."))
             addView(picker, LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP).apply { topMargin = ctx.dp(10) })
         }
     }
@@ -609,7 +595,7 @@ class HomeScreen(
     private fun input() = Ui.section(ctx, "Touch and mouse",
         Ui.switchRow(ctx, "Trackpad mode",
             "The screen works as a laptop touchpad that moves the mouse, in games too: tap to click, tap and drag, two fingers to scroll. " +
-                "Off: it is a touch screen.",
+                "Windows' touch keyboard still takes taps. Off: it is a touch screen.",
             prefs.getBoolean(MainActivity.TRACKPAD, false)) { on ->
             prefs.edit().putBoolean(MainActivity.TRACKPAD, on).apply()
             VsockInput.touchMode = if (on) VsockInput.TouchMode.TRACKPAD else VsockInput.TouchMode.TOUCH
@@ -647,6 +633,52 @@ class HomeScreen(
             machine.save()
             GuestAgent.setLanMode(on)
         }.keepVisibleWhenCollapsed())
+
+    /**
+     * Debloat toggles: things a gaming VM does not need. Applied at first boot by hwmanager,
+     * which reads C:\HyperWin\debloat.cfg written during machine prep. Changes here are saved
+     * to the machine and take effect the next time Windows is installed from an ISO.
+     */
+    private fun debloat(machine: Machine): View {
+        fun db(label: String, summary: String, get: () -> Boolean, set: (Boolean) -> Unit) =
+            Ui.switchRow(ctx, label, summary, get()) { on -> set(on); machine.save() }
+        return Ui.section(ctx, "Windows setup",
+            Ui.text(ctx, M.attr.textAppearanceBodySmall, M.attr.colorOnSurfaceVariant,
+                "Applied when Windows is first installed. Change these before building a new machine from an ISO.").apply {
+                setPadding(ctx.dp(20), ctx.dp(14), ctx.dp(20), ctx.dp(8))
+            },
+            db("Disable Windows Defender",
+                "Turns off real-time scanning. Files from the phone's drives won't be blocked or slowed down.",
+                { machine.dbDefender }) { machine.dbDefender = it },
+            db("Disable Windows Update",
+                "Stops automatic updates. Saves disk, CPU and network in a VM that gets its drivers from the app.",
+                { machine.dbUpdates }) { machine.dbUpdates = it },
+            db("Remove OneDrive",
+                "Uninstalls OneDrive at first boot.",
+                { machine.dbOneDrive }) { machine.dbOneDrive = it },
+            db("Disable telemetry",
+                "Stops the diagnostic data service and its scheduled tasks.",
+                { machine.dbTelemetry }) { machine.dbTelemetry = it },
+            db("Disable Cortana and Copilot",
+                "Turns off Cortana search and Windows Copilot.",
+                { machine.dbCortana }) { machine.dbCortana = it },
+            db("Disable Superfetch",
+                "Stops the SysMain service. Saves disk I/O in a virtual machine.",
+                { machine.dbSuperfetch }) { machine.dbSuperfetch = it },
+            db("Disable search indexing",
+                "Stops the Windows Search indexer. Saves disk I/O.",
+                { machine.dbSearch }) { machine.dbSearch = it },
+            db("Disable background apps",
+                "Prevents Store apps from running in the background.",
+                { machine.dbBackground }) { machine.dbBackground = it },
+            db("Disable Game Bar",
+                "Turns off Xbox Game Bar and game recording. Saves a little overhead.",
+                { machine.dbGameBar }) { machine.dbGameBar = it },
+            db("Disable tips and suggestions",
+                "Stops Windows from showing tips, app suggestions and lock screen ads.",
+                { machine.dbTips }) { machine.dbTips = it },
+        )
+    }
 
     private fun files() = Ui.section(ctx, "Files",
         Ui.switchRow(ctx, "Phone storage in Windows",
@@ -695,6 +727,20 @@ class HomeScreen(
             Ui.row(ctx, "Memory", "", value).apply { minimumHeight = ctx.dp(40) },
             slider.apply { setPadding(ctx.dp(12), 0, ctx.dp(12), ctx.dp(8)) },
         )
+        // The disk only grows: shrinking would cut off Windows' files.
+        val diskNow = (machine.disk.length() shr 30).toInt()
+        val diskMax = diskNow + ((machine.dir.usableSpace shr 30).toInt() - 4).coerceAtLeast(0) / 8 * 8
+        val diskValue = Ui.text(ctx, M.attr.textAppearanceBodyLarge, M.attr.colorPrimary, "${machine.diskSizeGb} GB")
+        val disk = Ui.column(ctx,
+            Ui.row(ctx, "Disk size", "Can only grow. Applies the next time Windows starts.", diskValue).apply { minimumHeight = ctx.dp(40) },
+        )
+        if (diskNow > 0 && diskMax > diskNow) disk.addView(
+            Ui.slider(ctx, diskNow.toFloat(), diskMax.toFloat(), 8f,
+                machine.diskSizeGb.coerceIn(diskNow, diskMax).let { diskNow + (it - diskNow) / 8 * 8 }.toFloat(), { "${it.toInt()} GB" }) {
+                machine.diskSizeGb = it.toInt()
+                machine.save()
+                diskValue.text = "${machine.diskSizeGb} GB"
+            }.apply { contentDescription = "Disk size for Windows"; setPadding(ctx.dp(12), 0, ctx.dp(12), ctx.dp(8)) })
         val cpuStatus = Ui.text(ctx, M.attr.textAppearanceBodySmall, M.attr.colorOnSurfaceVariant,
             if (ExperimentalCpuPerformance.enabled(ctx) && !GuestAgent.connected) "Will apply when Windows connects" else ExperimentalCpuPerformance.status).apply {
             tag = liveOptionTag
@@ -710,7 +756,7 @@ class HomeScreen(
         experimental.gravity = Gravity.TOP
         (experimental.getChildAt(1).layoutParams as LinearLayout.LayoutParams).topMargin = ctx.dp(2)
         cpuStatus.setPadding(ctx.dp(20), 0, ctx.dp(20), ctx.dp(12))
-        return Ui.section(ctx, "Performance", cores, memory, experimental, cpuStatus)
+        return Ui.section(ctx, "Performance", cores, memory, disk, experimental, cpuStatus)
     }
 
     private fun startup() = Ui.section(ctx, "When HyperWin opens",

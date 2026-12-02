@@ -61,6 +61,10 @@ extern "C" JNIEXPORT void JNICALL Java_dev_hyperwin_app_GpuService_nativeSetLaye
     hwgpu_host_set_layer_size(int(width), int(height));
 }
 
+extern "C" JNIEXPORT void JNICALL Java_dev_hyperwin_app_GpuService_nativeSetSessionLocked(JNIEnv*, jobject, jboolean locked) {
+    hwgpu_host_set_session_locked(locked ? 1 : 0);
+}
+
 extern "C" JNIEXPORT void JNICALL Java_dev_hyperwin_app_GpuService_nativeSetVsync(JNIEnv*, jobject, jboolean on) {
     hwgpu_host_set_vsync(on ? 1 : 0);
 }

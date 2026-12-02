@@ -75,7 +75,7 @@ object DisplayWatchdog {
         GuestAgent.exec("cmd /c echo === FALLBACK %DATE% %TIME% === >> C:\\ProgramData\\HyperWin\\watchdog-fallback.log & " +
             "C:\\HyperWin\\gpu\\dispinfo.exe >> C:\\ProgramData\\HyperWin\\watchdog-fallback.log 2>&1 & " +
             "powershell -NoProfile -Command \"Get-Content C:\\ProgramData\\HyperWin\\idd.log -Tail 25\" >> C:\\ProgramData\\HyperWin\\watchdog-fallback.log 2>&1 & " +
-            // hwidd adds no monitor while the GPU is the screen (gpu-install.cmd): give it one back for this start.
+            // hwidd adds no monitor while the GPU is the screen (gpu-install): give it one back for this start.
             "reg add $KEY /v IddRender /t REG_DWORD /d 0 /f & reg add $NO_IDD_MONITOR /d 0 /f & " +
             "pnputil /restart-device ROOT\\DISPLAY\\0000 & " +
             // Only this start runs on the software screen; the next one tries the GPU again.

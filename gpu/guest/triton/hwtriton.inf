@@ -1,8 +1,9 @@
 ; HyperWin GPU, Triton kernel driver (gpu/guest/triton/README.md): the WDDM driver forked from UTM's
 ; viogpu3d, on HyperWin's shared-RAM transport. Same ACPI device as hwgpuw.inf; install one or the other.
 ; What hwgpuw.inf registered on the device is replaced by this package. It includes HyperWin's Direct3D
-; UMD, Vulkan ICD and standard OpenGL ICD dispatcher. Windows' system opengl32.dll loads the dispatcher;
-; it selects the installed Zink or Gladio ICD from HKLM\SOFTWARE\HyperWin\Gpu.
+; UMD, HwVk's direct-channel Vulkan ICD, and HwGL's thin OpenGL ICD (hwopengl.dll / hwopengl_x86.dll).
+; Windows' system opengl32.dll loads hwopengl*.dll, while the active phone backend (Zink, Gladio, or
+; a custom ICD) is selected on the phone side without Windows registry or file swaps.
 [Version]
 Signature   = "$WINDOWS NT$"
 Class       = Display
@@ -24,16 +25,12 @@ Hw.OpenGL   = 13
 hwtriton.sys = 1
 hwtriton_umd.dll = 1
 hwtriton_umd_x86.dll = 1
-vulkan_hwgpu.dll = 1
-vulkan_hwgpu.json = 1
-vulkan_hwgpu_x86.dll = 1
-vulkan_hwgpu_x86.json = 1
+vulkan_hwvk.dll = 1
+vulkan_hwvk.json = 1
+vulkan_hwvk_x86.dll = 1
+vulkan_hwvk_x86.json = 1
 hwopengl.dll = 1
 hwopengl_x86.dll = 1
-hwgladio.dll = 1
-hwgladio_x86.dll = 1
-libgallium_wgl.dll = 1
-libgallium_wgl_x86.dll = 1
 
 [Manufacturer]
 %Mfg% = Hw, NTarm64
@@ -48,7 +45,7 @@ DelReg = Hw.DelReg
 AddReg = Hw.AddReg
 
 [Hw.DelReg]
-; Replace hwgpuw's previous direct Zink ICD names with this package's dispatcher values below.
+; Replace hwgpuw's previous direct Zink/Gladio ICD names with HwGL's single OpenGL ICD below.
 HKR,,OpenGLDriverName
 HKR,,OpenGLVersion
 HKR,,OpenGLFlags
@@ -57,8 +54,8 @@ HKR,,OpenGLVersionWow
 HKR,,OpenGLFlagsWow
 
 [Hw.AddReg]
-HKR,,VulkanDriverName,0,"%13%\vulkan_hwgpu.json"
-HKR,,VulkanDriverNameWow,0,"%13%\vulkan_hwgpu_x86.json"
+HKR,,VulkanDriverName,0,"%13%\vulkan_hwvk.json"
+HKR,,VulkanDriverNameWow,0,"%13%\vulkan_hwvk_x86.json"
 HKR,,UserModeDriverName,0x00010000,"%13%\hwtriton_umd.dll","%13%\hwtriton_umd.dll","%13%\hwtriton_umd.dll","%13%\hwtriton_umd.dll"
 ; 32-bit programs (Windows on ARM runs them emulated and loads no ARM code into them): the i686 build of the same driver.
 HKR,,UserModeDriverNameWow,0x00010000,"%13%\hwtriton_umd_x86.dll","%13%\hwtriton_umd_x86.dll","%13%\hwtriton_umd_x86.dll","%13%\hwtriton_umd_x86.dll"
@@ -76,18 +73,14 @@ hwtriton_umd.dll,,,0x100
 hwtriton_umd_x86.dll,,,0x100
 
 [Hw.Vulkan]
-vulkan_hwgpu.dll,,,0x100
-vulkan_hwgpu.json,,,0x100
-vulkan_hwgpu_x86.dll,,,0x100
-vulkan_hwgpu_x86.json,,,0x100
+vulkan_hwvk.dll,,,0x100
+vulkan_hwvk.json,,,0x100
+vulkan_hwvk_x86.dll,,,0x100
+vulkan_hwvk_x86.json,,,0x100
 
 [Hw.OpenGL]
 hwopengl.dll,,,0x100
 hwopengl_x86.dll,,,0x100
-hwgladio.dll,,,0x100
-hwgladio_x86.dll,,,0x100
-libgallium_wgl.dll,,,0x100
-libgallium_wgl_x86.dll,,,0x100
 
 [Install.NT.Services]
 AddService = hwtriton, 0x00000002, Hw.Service

@@ -1046,10 +1046,14 @@ int32_t d9_call(Chan& c, const hwd3d_call& call, Rd& r, Wr& w) {
         return hr;
     }
     case HWD3D9_READ: {
-        boost::frame();
-        if (!c.is_desktop) hwgpu_host_pace_vsync(c.slot, 0);
-        d9_count_frame(c.slot);
         uint32_t h = r.u32(), raw_sub = r.u32();
+        const bool present = r.p == r.end || r.u32() == HWD3D9_READ_PRESENT;
+        if (!r.ok) return E_INVALIDARG;
+        if (present) {
+            boost::frame();
+            if (!c.is_desktop) hwgpu_host_pace_vsync(c.slot, 0);
+            d9_count_frame(c.slot);
+        }
         {
             static std::atomic<uint32_t> n{0};
             uint32_t k = n.fetch_add(1);
@@ -1117,7 +1121,7 @@ int32_t d9_call(Chan& c, const hwd3d_call& call, Rd& r, Wr& w) {
             // Block-compressed formats are rows of 4x4 blocks.
             bool bc = sd.Format == D3DFMT_DXT1 || sd.Format == D3DFMT_DXT2 || sd.Format == D3DFMT_DXT3 || sd.Format == D3DFMT_DXT4 ||
                       sd.Format == D3DFMT_DXT5;
-            if (!c.is_desktop && !bc && sd.Width >= 320) hwgpu_host_note_game_present(9);
+            if (present && !c.is_desktop && !bc && sd.Width >= 320) hwgpu_host_note_game_present(9);
             uint32_t rows = bc ? (sd.Height + 3) / 4 : sd.Height;
             uint32_t total = uint32_t(lr.Pitch) * rows;
             // adb shell setprop debug.hwd3d.frames 1: says now and then how much of a frame read back is not black.
@@ -1318,8 +1322,11 @@ int32_t d9_call(Chan& c, const hwd3d_call& call, Rd& r, Wr& w) {
         return hr;
     }
     case HWD3D9_PRESENT: {
-        boost::frame();
-        d9_count_frame(c.slot);
+        const uint8_t* const req = r.p;
+        if (!c.scan_replay) {
+            boost::frame();
+            d9_count_frame(c.slot);
+        }
         uint32_t sh = r.u32(), raw_sub = r.u32();
         {
             static std::atomic<uint32_t> n{0};
@@ -1381,6 +1388,10 @@ int32_t d9_call(Chan& c, const hwd3d_call& call, Rd& r, Wr& w) {
             c.scan_h = sd.Height;
             LOG("channel %u: fullscreen D3D9 scanout ring %ux%u ready (%d buffers)", c.slot, sd.Width, sd.Height, Chan::kScanRingSize);
         }
+        if (c.skip_scan(call, req, size_t(r.end - req), true, app_vsync)) {
+            sf->Release();
+            return scan_done(c, fif_seq, 9);
+        }
         const int cur_idx = int(c.scan_idx++ % Chan::kScanRingSize);
         auto& buf = c.scan_ring[cur_idx];
         // adb shell setprop debug.hwd3d.scantest 1: no copy into the buffer (it shows as it is);
@@ -1417,12 +1428,7 @@ int32_t d9_call(Chan& c, const hwd3d_call& call, Rd& r, Wr& w) {
                 if (overlay) hwgpu_host_show_window_buffer(c.slot, buf.ahb, sd.Width, sd.Height, ov_x, ov_y, ov_w, ov_h, ov_crop, want_vsync);
                 else hwgpu_host_show_game_buffer(c.slot, c.generation, buf.ahb, sd.Width, sd.Height, want_vsync);
             }
-            if (fif_seq && c.stage && c.stage_size > HWD3D_STAGING_DATA + HWD3D_QUERY_PAGE) {
-                auto* fpage = reinterpret_cast<hwd3d_query_slot*>(c.stage + c.stage_size - HWD3D_QUERY_PAGE);
-                __atomic_store_n(&fpage[HWD3D_QUERY_SLOTS - 1].seq, fif_seq, __ATOMIC_RELEASE);
-            }
-            c.presents++;
-            if (!c.is_desktop) hwgpu_host_note_game_present(9);
+            scan_done(c, fif_seq, 9);
         }
         return hr;
     }

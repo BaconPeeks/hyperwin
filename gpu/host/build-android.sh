@@ -1,16 +1,15 @@
 #!/bin/bash
-# Builds libhwgpu.so (arm64) for the app: the ring server plus its JNI entry, linked to the
-# libgfxstream_backend.so that build-gfxstream.sh builds (run first when missing).
-#   gpu/host/build-android.sh [gfxstream output dir]
-# Output: gpu/work/android/arm64-v8a/{libhwgpu.so,libgfxstream_backend.so,libc++_shared.so},
+# Builds libhwgpu.so (arm64) for the app: the direct-channel server plus its JNI entry.
+# Gfxstream's legacy stream_renderer ABI is stubbed as unsupported; the APK uses HwVk/HwD3D.
+#   gpu/host/build-android.sh
+# Output: gpu/work/android/arm64-v8a/{libhwgpu.so,libc++_shared.so},
 # ready to drop into the app's jniLibs.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
-GFX=${1:-$HERE/../work/gfx-out}
-[ -f "$GFX/lib/arm64-v8a/libgfxstream_backend.so" ] || "$HERE/build-gfxstream.sh"
 NDK=${ANDROID_HOME:-$HOME/Library/Android/sdk}/ndk/27.2.12479018
-CXX=$NDK/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android34-clang++
-CC=$NDK/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android34-clang
+HOST_TAG=${ANDROID_NDK_HOST_TAG:-darwin-x86_64}
+CXX=$NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin/aarch64-linux-android34-clang++
+CC=$NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin/aarch64-linux-android34-clang
 OUT=$HERE/../work/android/arm64-v8a
 mkdir -p "$OUT"
 SHA_OBJ=$OUT/sha256.o
@@ -23,8 +22,9 @@ mkdir -p "$FSRGEN"
 python3 "$HERE/fsr_show/make_shaders.py" "$FFX" "$FSRGEN/fsr_shaders.h"
 "$CXX" -std=c++17 -O2 -fPIC -w -I"$FFX" -I"$FSRGEN" -c "$HERE/fsr_show/fsr_show.cpp" -o "$FSRGEN/fsr_show.o"
 "$CXX" -std=c++17 -O2 -fPIC -shared -Wall -Wextra -Wno-missing-field-initializers \
-  -I"$HERE/../work/mesa/include" -I"$HERE/../include" -I"$HERE/../../include" -I"$GFX/include" "$HERE/hwgpu_host.cpp" "$HERE/hwgpu_jni.cpp" "$FSRGEN/fsr_show.o" -lEGL -lGLESv3 \
-  -L"$GFX/lib/arm64-v8a" -lgfxstream_backend -llog -ldl -landroid -nostdlib++ -lc++_shared -Wl,-z,max-page-size=16384 \
+  -I"$HERE/../work/mesa/include" -I"$HERE/../include" -I"$HERE/../../include" \
+  "$HERE/hwgpu_host.cpp" "$HERE/hwgpu_jni.cpp" "$HERE/stream_renderer_disabled.cpp" "$FSRGEN/fsr_show.o" \
+  -lEGL -lGLESv3 -llog -ldl -landroid -nostdlib++ -lc++_shared -Wl,-z,max-page-size=16384 \
   -o "$OUT/libhwgpu.so"
 # libhwd3d.so (hwd3d/hwd3d.cpp): HwD3D channels, which libhwgpu.so hands over (d3d/README.md), on
 # DXVK built for Android (hwd3d/build.sh, run first when missing). The thunks come from the mingw
@@ -38,6 +38,26 @@ DXN=$HERE/../work/dxvk-native/include
   -I"$DXN/native/windows" -I"$DXN/native/directx" -I"$DXN/native" -I"$GEN" \
   -I"$HERE/../include" -I"$HERE/../../include" "$HERE/hwd3d/hwd3d.cpp" "$HERE/hwd3d/video_codec.cpp" -L"$OUT" \
   -lhwgpu -llog -ldl -landroid -lmediandk -nostdlib++ -lc++_shared -Wl,-z,max-page-size=16384 -o "$OUT/libhwd3d.so"
+# libhwvk.so (hwvk/hwvk.cpp): HwVk channels (include/hw_vk.h), loaded lazily by libhwgpu.so.
+"$CXX" -std=c++17 -O2 -fPIC -shared -fvisibility=hidden -Wall -Wextra -Wno-missing-field-initializers \
+  -I"$HERE/../work/mesa/include" -I"$HERE/../include" -I"$HERE/../../include" \
+  "$HERE/hwvk/hwvk.cpp" -L"$OUT" -lhwgpu -llog -ldl -landroid -nostdlib++ -lc++_shared \
+  -Wl,-z,max-page-size=16384 -o "$OUT/libhwvk.so"
+# libhwgl.so + backends (hwgl/hwgl.cpp, libhwgl_zink.so, libhwgl_gladio.so): HwGL OpenGL forwarding.
+HWGL_GEN=$HERE/../work/hwgl-gen
+if [ ! -f "$HWGL_GEN/hwgl_host.inc" ] || [ "$HERE/hwgl/gen_gl.py" -nt "$HWGL_GEN/hwgl_host.inc" ]; then
+  W=$(cd "$HERE/../.." && sh gpu/guest/wddm/fetch-wdk.sh)
+  python3 "$HERE/hwgl/gen_gl.py" "$HERE/../work/mesa/src/mesa/glapi/glapi/gen" \
+    "$HERE/../../$W/microsoft.windows.wdk.arm64/c/Include/10.0.26100.0/shared/gldrv.h" \
+    "$HERE/../work/gladio/src/gl_calls.c" "$HWGL_GEN"
+fi
+"$CXX" -std=c++17 -O2 -fPIC -shared -fvisibility=hidden -Wall -Wextra -Wno-unused-function -Wno-missing-field-initializers \
+  -I"$HWGL_GEN" -I"$HERE/../work/mesa/include" -I"$HERE/../include" -I"$HERE/../../include" -I"$HERE" -I"$HERE/hwgl" \
+  "$HERE/hwgl/hwgl.cpp" "$HERE/hwgl/egl_icd_adapter.cpp" -L"$OUT" \
+  -lhwgpu -llog -ldl -landroid -nostdlib++ -lc++_shared -Wl,--no-undefined -Wl,-z,max-page-size=16384 \
+  -o "$OUT/libhwgl.so"
+bash "$HERE/hwgl/build-zink.sh"
+bash "$HERE/hwgl/build-gladio.sh"
 # Built-in DXVK = our Android DXVK-Sarek build (version-stamped *_builtin.so so a second
 # games DXVK build can load alongside it in the same process).
 SAREK_STAGE=${SAREK_STAGE:-/Volumes/Storage/.t3/projects/hyperwin-dxvk/work/stage-sarek-1.14.1-builtin}
@@ -45,13 +65,10 @@ rm -f "$OUT"/libdxvk_*.so
 for l in dxgi d3d11 d3d10core d3d9 d3d8; do
   cp "$SAREK_STAGE/libdxvk_${l}_builtin.so" "$OUT/"
 done
-cp "$GFX/lib/arm64-v8a/libgfxstream_backend.so" "$GFX/lib/arm64-v8a/libc++_shared.so" "$OUT/"
+# Remove leftovers from older builds so jniLibs cannot accidentally package Gfxstream or legacy libgladio.
+rm -f "$OUT/libgfxstream_backend.so" "$OUT/libgladio.so"
+cp "$NDK/toolchains/llvm/prebuilt/$HOST_TAG/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$OUT/"
 ls -la "$OUT"
-# ring_test for the phone's shell: adb push gpu/work/android/arm64-v8a /data/local/tmp/hwgpu, then
-# LD_LIBRARY_PATH=/data/local/tmp/hwgpu /data/local/tmp/hwgpu/ring_test
-"$CXX" -std=c++17 -O1 -g -fPIE -pie -Wall -Wextra -Wno-missing-field-initializers \
-  -I"$HERE/../include" -I"$HERE/../../include" -I"$GFX/include" "$HERE/ring_test.cpp" \
-  -L"$OUT" -lhwgpu -lgfxstream_backend -llog -landroid -nostdlib++ -lc++_shared -o "$OUT/ring_test"
 # The wrapper driver core with no layers (icd/passthrough.cpp), for checking the core on the phone:
 #   ANDROID_EMU_VK_LOADER_PATH=/data/local/tmp/hwgpu/libvulkan_passthrough.so ./ring_test
 # Real wrappers add a layer module in place of passthrough.cpp. HWGPU_VK_DRIVER picks the driver underneath.

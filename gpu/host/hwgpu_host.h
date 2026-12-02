@@ -43,6 +43,7 @@ int hwgpu_host_hud(void);
 void hwgpu_host_pace_vsync(uint32_t slot, int force);
 // The same layer now covers another size.
 void hwgpu_host_set_layer_size(int view_width, int view_height);
+void hwgpu_host_set_session_locked(int locked);
 
 /* HwD3D's surface (d3d/README.md): a layer above the scanout one, as an ASurfaceControl, and the
  * ANativeWindow its buffers come from (taking a reference), or both null. libhwd3d.so draws on it
@@ -75,6 +76,10 @@ int hwgpu_host_show_gladio_buffer(uint32_t slot, uint32_t generation, uint32_t i
                                   int acquire_fence_fd);
 /* Increments the shared-memory game present counter and records API (9 or 11) for the app's FPS HUD. */
 void hwgpu_host_note_game_present(uint32_t api);
+int hwgpu_host_window_covers(int32_t (*ltrb)[4]);
+void hwgpu_host_game_frame_sent(uint32_t slot);   /* games process: a windowed frame handed over unfinished */
+void hwgpu_host_game_frame_done(uint32_t slot);   /* ...and its GPU work has ended */
+void hwgpu_host_wait_game_frames(uint32_t timeout_ms);  /* desktop: wait for every handed-over frame */  /* windows over that program: the desktop stays there; the count */
 int hwgpu_host_window_hole(int32_t* ltrb);  /* the desktop rect a windowed program shows through, or 0 */
 /* Program path on the thread creating a Vulkan device; empty means shared desktop cache. */
 const char* hwgpu_host_current_program(void);

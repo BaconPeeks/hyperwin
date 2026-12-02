@@ -59,9 +59,27 @@ object MachinePrep {
 
     init { System.loadLibrary("hyperwin") }
 
+    /** Writes the debloat config file into the staged guest folder so machine_prep copies it to C:\HyperWin. */
+    private fun writeDebloatConfig(assetsDir: File, machine: Machine) {
+        val cfg = StringBuilder()
+        fun flag(key: String, on: Boolean) { cfg.appendLine("$key=${if (on) "1" else "0"}") }
+        flag("DEFENDER", machine.dbDefender)
+        flag("UPDATES", machine.dbUpdates)
+        flag("ONEDRIVE", machine.dbOneDrive)
+        flag("TELEMETRY", machine.dbTelemetry)
+        flag("CORTANA", machine.dbCortana)
+        flag("SUPERFETCH", machine.dbSuperfetch)
+        flag("SEARCH", machine.dbSearch)
+        flag("BACKGROUND", machine.dbBackground)
+        flag("GAMEBAR", machine.dbGameBar)
+        flag("TIPS", machine.dbTips)
+        File(assetsDir, "guest/debloat.cfg").writeText(cfg.toString())
+    }
+
     fun prepare(activity: Activity, machine: Machine, progress: Progress): String {
         val uri = Uri.parse(machine.source)
         val assets = stageAssets(activity)
+        writeDebloatConfig(assets, machine)
         machine.prepared = false
         machine.save()
         fun build() = activity.contentResolver.openFileDescriptor(uri, "r").use { pfd ->
@@ -135,7 +153,7 @@ object MachinePrep {
         }
     }
 
-    /** GPU files under machine/guest/gpu (tools/machine_assets.sh), installed by gpu-install.cmd. */
+    /** GPU files under machine/guest/gpu (tools/machine_assets.sh), installed by hwmanager gpu-install. */
     fun gpuFiles(ctx: android.content.Context): List<String> {
         fun walk(path: String): List<String> = ctx.assets.list("machine/guest/gpu$path").orEmpty().let { names ->
             if (names.isEmpty()) listOf(path.removePrefix("/")) else names.flatMap { walk("$path/$it") }
@@ -157,7 +175,7 @@ object MachinePrep {
 
     private fun stageAssets(activity: Activity): File {
         val dir = File(activity.cacheDir, "prep-assets").apply { deleteRecursively(); mkdirs() }
-        // A new machine gets the GPU at first boot (firstboot.cmd); its stamp.txt says it is current.
+        // A new machine gets the GPU at first boot (hwmanager firstboot); its stamp.txt says it is current.
         copyAssetTree(activity, "machine", dir)
         return dir
     }

@@ -121,6 +121,7 @@ _Static_assert(HWGPU_POINTER_OFF + sizeof(struct hwgpu_pointer) <= HWGPU_VSYNC_O
 _Static_assert(HWGPU_VSYNC_OFF + sizeof(struct hwgpu_vsync) <= 0x7f00000u, "vsync before the debug marks");
 
 /* First page of each channel. */
+#define HWGPU_COVERS 16
 struct hwgpu_ctl {
     uint32_t guest_state;
     uint32_t host_state;
@@ -133,7 +134,11 @@ struct hwgpu_ctl {
     uint64_t fence[HWGPU_FENCE_RINGS];  /* phone: last finished fence id per ring index */
     /* phone: parts of the heap (HW_HEAP_PA) this channel's process may map, size 0 for unused.
      * hwgpu.sys maps only a range that matches one exactly. */
+    /* offset and size are whole pages; the low bits of offset are HWGPU_GRANT_* flags. */
     struct { uint64_t offset, size; } grant[HWGPU_GRANTS];
+#define HWGPU_GRANT_WANT_UNCACHED 1ull /* phone: memory of an uncached type, map it write-combined if you can */
+#define HWGPU_GRANT_IS_UNCACHED   2ull /* Windows: mapped write-combined, the phone need not flush CPU caches for it */
+#define HWGPU_GRANT_FLAGS         0xfffull
     /* phone: per scanout buffer, the seq of its last SGPU_CMD_SCANOUT that the screen has let go
      * of. The guest draws into a buffer again only once this has reached what it last sent. */
     uint32_t scanout_free[HWGPU_SCANOUT_BUFFERS];
@@ -154,6 +159,15 @@ struct hwgpu_ctl {
     uint32_t cursor_mon_h;     /* monitor height in guest screen pixels */
     uint32_t cursor_seq;       /* bumped by guest whenever cursor state changes */
     uint32_t cursor_reserved;
+    /* guest: windows drawn over this channel's windowed frame (screen pixels: left, top, right, bottom). The phone
+     * leaves the desktop's picture there and shows the frame around them, so a covered window's frames still go
+     * straight to the screen. Read by the phone only while scanout_active is set. */
+    uint32_t cover_n;
+    int32_t  cover[HWGPU_COVERS][4];
+    /* phone, games process: windowed frames handed to Windows' desktop before their GPU work ended, and how many of
+     * those have ended. The desktop process waits for done == sent before it draws the desktop. */
+    uint32_t game_frame_sent;
+    uint32_t game_frame_done;
 };
 #define HWGPU_SCANOUT_VSYNC 1u
 /* phone: the screen shows Windows' desktop as DWM draws it on the GPU (the HyperWin screen). A
@@ -289,6 +303,18 @@ static inline void hwgpu_pause(unsigned us) { usleep(us); }
  * every 300 us. *misses resets on every transfer. */
 static inline void hwgpu_backoff(uint32_t *misses)
 {
+#ifdef _WIN32
+    /* Windows cannot sleep for less than a millisecond, and its first sleep ran past a GPU wait of 1 to 2 ms
+     * (a read-back, a fence): such a wait is watched by yielding instead. Longer ones sleep as before. */
+    static __thread uint32_t yields;
+    if (!*misses) yields = 0;
+    if (yields < 4000) {
+        ++yields;
+        *misses = 1;
+        SwitchToThread();
+        return;
+    }
+#endif
     if (*misses < 400) ++*misses;
     unsigned us = *misses < 20  ? 50
                 : *misses < 100 ? 100
@@ -508,8 +534,11 @@ static HWND g_hwgpu_overlay_block;
  * the frame then covers them. */
 static int g_hwgpu_own_overlays;
 
-static inline int hwgpu_window_overlay_ok(HWND wnd, RECT *client_out, RECT *vis_out)
+/* covers, ncovers (optional): windows that lie over part of the client area are returned (screen pixels, at most
+ * HWGPU_COVERS) instead of refusing; hwgpu_set_covers hands them to the phone. */
+static inline int hwgpu_window_overlay_covers(HWND wnd, RECT *client_out, RECT *vis_out, RECT *covers, int *ncovers)
 {
+    if (ncovers) *ncovers = 0;
     if (!wnd || !IsWindow(wnd) || !IsWindowVisible(wnd) || IsIconic(wnd)) return 0;
     HWND root = GetAncestor(wnd, GA_ROOT);
     if (!root) root = wnd;
@@ -537,11 +566,11 @@ static inline int hwgpu_window_overlay_ok(HWND wnd, RECT *client_out, RECT *vis_
     }
     for (HWND w = GetWindow(root, GW_HWNDPREV); w; w = GetWindow(w, GW_HWNDPREV)) {
         if (!IsWindowVisible(w) || IsIconic(w)) continue;
+        RECT o, both;
+        if (!GetWindowRect(w, &o) || !IntersectRect(&both, &o, &vis)) continue;
         DWORD cloaked = 0;
         if (get_attr && SUCCEEDED(get_attr(w, 14 /* DWMWA_CLOAKED */, &cloaked, sizeof(cloaked))) && cloaked)
             continue;
-        RECT o, both;
-        if (!GetWindowRect(w, &o) || !IntersectRect(&both, &o, &vis)) continue;
         if (g_hwgpu_own_overlays) {
             DWORD wpid = 0;
             GetWindowThreadProcessId(w, &wpid);
@@ -555,18 +584,33 @@ static inline int hwgpu_window_overlay_ok(HWND wnd, RECT *client_out, RECT *vis_
             if (GetLayeredWindowAttributes(w, NULL, &alpha, &flags) && (flags & LWA_ALPHA) && alpha == 0)
                 continue;
         }
+        RECT trimmed = vis;
+        int strip = 1;
         if (o.left <= vis.left && o.right >= vis.right) {
-            if (o.top <= vis.top) vis.top = o.bottom < vis.bottom ? o.bottom : vis.bottom;
-            else if (o.bottom >= vis.bottom) vis.bottom = o.top > vis.top ? o.top : vis.top;
-            else return 0;
+            if (o.top <= vis.top) trimmed.top = o.bottom < vis.bottom ? o.bottom : vis.bottom;
+            else if (o.bottom >= vis.bottom) trimmed.bottom = o.top > vis.top ? o.top : vis.top;
+            else strip = 0;
         } else if (o.top <= vis.top && o.bottom >= vis.bottom) {
-            if (o.left <= vis.left) vis.left = o.right < vis.right ? o.right : vis.right;
-            else if (o.right >= vis.right) vis.right = o.left > vis.left ? o.left : vis.left;
-            else return 0;
+            if (o.left <= vis.left) trimmed.left = o.right < vis.right ? o.right : vis.right;
+            else if (o.right >= vis.right) trimmed.right = o.left > vis.left ? o.left : vis.left;
+            else strip = 0;
         } else {
-            return 0;
+            strip = 0;
         }
-        if (vis.right <= vis.left || vis.bottom <= vis.top) return 0;
+        if (strip && trimmed.right > trimmed.left && trimmed.bottom > trimmed.top) {
+            vis = trimmed;
+        } else {   /* over the middle, or over all of it: a cover, when the caller takes them */
+            if (!covers || !ncovers) return 0;
+            /* what the window draws, without the unseen resize border its window rect includes */
+            RECT frame;
+            if (get_attr && SUCCEEDED(get_attr(w, 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */, &frame, sizeof(frame))) &&
+                IntersectRect(&frame, &frame, &both))
+                both = frame;
+            /* More windows than the phone takes: the last cover grows to hold the rest (the desktop shows over a
+             * little more of the frame), so the frame still never goes back through Windows. */
+            if (*ncovers < HWGPU_COVERS) covers[(*ncovers)++] = both;
+            else UnionRect(&covers[HWGPU_COVERS - 1], &covers[HWGPU_COVERS - 1], &both);
+        }
     }
     if (client_out) *client_out = cr;
     if (vis_out) {
@@ -578,6 +622,26 @@ static inline int hwgpu_window_overlay_ok(HWND wnd, RECT *client_out, RECT *vis_
     return 1;
 }
 
+static inline int hwgpu_window_overlay_ok(HWND wnd, RECT *client_out, RECT *vis_out)
+{
+    return hwgpu_window_overlay_covers(wnd, client_out, vis_out, NULL, NULL);
+}
+
+static inline void hwgpu_set_covers(struct hwgpu_ctl *c, const RECT *covers, int n)
+{
+    if (!c) return;
+    __atomic_store_n(&c->cover_n, 0u, __ATOMIC_RELEASE);
+    for (int i = 0; i < n && i < HWGPU_COVERS; i++) {
+        c->cover[i][0] = covers[i].left;
+        c->cover[i][1] = covers[i].top;
+        c->cover[i][2] = covers[i].right;
+        c->cover[i][3] = covers[i].bottom;
+    }
+    __atomic_store_n(&c->cover_n, (uint32_t)(n < HWGPU_COVERS ? n : HWGPU_COVERS), __ATOMIC_RELEASE);
+}
+
+/* Set by a driver that passes covers on (hwgpu_window_overlay_covers + hwgpu_set_covers at each present). */
+static int g_hwgpu_take_covers;
 static int g_hwgpu_watch_overlay;
 
 static inline int hwgpu_extract_cursor_rgba(HCURSOR hcur, uint32_t *out_w, uint32_t *out_h,
@@ -733,10 +797,15 @@ static DWORD WINAPI hwgpu_fullscreen_watch_proc(LPVOID param)
             unfocused = 0;
             continue;
         }
+        RECT covers[HWGPU_COVERS];
+        int ncovers = 0;
         int active = (mode == 3) ? hwgpu_window_covers_screen(wnd) /* direct flip */
                      : (mode == 2) ? hwgpu_primary_window_ok(wnd)
-                                 : (mode == 1 ? hwgpu_window_overlay_ok(wnd, NULL, NULL)
+                                 : (mode == 1 ? hwgpu_window_overlay_covers(wnd, NULL, NULL, g_hwgpu_take_covers ? covers : NULL,
+                                                                            &ncovers)
                                               : hwgpu_window_fills_screen(wnd));
+        /* a window moved over a program that is not presenting: the phone still learns where the desktop stays */
+        if (active && mode == 1 && g_hwgpu_take_covers) hwgpu_set_covers(ctl, covers, ncovers);
         if (active) {
             unfocused = 0;
             hwgpu_publish_cursor_pos(ctl, wnd, NULL);
@@ -769,11 +838,17 @@ static inline void hwgpu_update_cursor_ex(
     }
     CURSORINFO ci;
     hwgpu_publish_cursor_pos(ctl, wnd, &ci);
-    if ((ci.flags & CURSOR_SHOWING) && ci.hCursor && ci.hCursor != g_hwgpu_last_hcursor && send_shape) {
+    /* Sent when it changes, and again every second: the phone's pointer layer can be made anew (a new screen
+     * surface, the other process), and without a shape it shows a plain built-in arrow instead of Windows' own. */
+    static ULONGLONG sent_ms;
+    const ULONGLONG now_ms = GetTickCount64();
+    if ((ci.flags & CURSOR_SHOWING) && ci.hCursor && send_shape &&
+        (ci.hCursor != g_hwgpu_last_hcursor || now_ms - sent_ms >= 1000)) {
         uint32_t cw = 0, ch = 0, rgba[64 * 64];
         int32_t hx = 0, hy = 0;
         if (hwgpu_extract_cursor_rgba(ci.hCursor, &cw, &ch, &hx, &hy, rgba)) {
             g_hwgpu_last_hcursor = ci.hCursor;
+            sent_ms = now_ms;
             send_shape(cw, ch, hx, hy, rgba);
         }
     }

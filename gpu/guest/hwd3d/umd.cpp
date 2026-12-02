@@ -234,7 +234,7 @@ struct Dev {
     bool scanning_out;    /* fullscreen direct scanout active on the phone's layer */
     bool primary_scanout; /* fullscreen primary flip (scanout method 0) active on the phone's layer */
     bool overlay_on;      /* a windowed present on the phone's own layer (no readback), scanning_out is set too */
-    bool overlay_bad;     /* the phone refused it: back to the read-back for this device */
+    ULONGLONG overlay_retry_at;     /* temporarily use composition after a refused overlay */
     uint32_t overlay_n;
     uint32_t fif_seq;     /* frames sent on the layer without an answer (HWD3D_FIF) */
     uint32_t fast_streak; /* consecutive fast windowed blt presents (<3ms) -> uncapped; skip notify_dwm */
@@ -3878,6 +3878,12 @@ static uint32_t next_fif_seq()
     return s;
 }
 
+/* A renderer or surface can become available after resize or a display transition. */
+static bool overlay_ready(ULONGLONG retry_at)
+{
+    return !retry_at || GetTickCount64() >= retry_at;
+}
+
 static void wait_fif_seq(uint32_t seq, int max_ahead)
 {
     volatile struct hwd3d_query_slot *fs = &g_qpage[HWD3D_QUERY_SLOTS - 1];
@@ -3895,7 +3901,7 @@ static void wait_fif_seq(uint32_t seq, int max_ahead)
  * Returns true if the frame was shown directly on the phone's layer (skipping CPU readback & DWM). */
 static bool hwt_try_direct_overlay(Dev *d, Obj *src, bool app_vsync, bool flip_window)
 {
-    if (!d || !src || src->dim != 3 || !src->h || d->overlay_bad) return false;
+    if (!d || !src || src->dim != 3 || !src->h || !overlay_ready(d->overlay_retry_at)) return false;
     if (!g_stage && !g_stage_tried) {
         AcquireSRWLockExclusive(&g_lock);
         ensure_staging();
@@ -3964,8 +3970,21 @@ static bool hwt_try_direct_overlay(Dev *d, Obj *src, bool app_vsync, bool flip_w
         }
     } else {
         RECT cr = {}, vr = {};
-        const int ok_win = hwgpu_window_overlay_ok(win, &cr, &vr);
-        if (ok_win && (UINT)(cr.right - cr.left) == w && (UINT)(cr.bottom - cr.top) == h) {
+        RECT covers[HWGPU_COVERS];
+        int ncovers = 0;
+        g_hwgpu_take_covers = 1;
+        const int ok_win = hwgpu_window_overlay_covers(win, &cr, &vr, covers, &ncovers);
+        if (ok_win && g_chan) hwgpu_set_covers(hwgpu_chan_ctl(g_chan), covers, ncovers);
+        /* A back buffer of another size than the window is stretched to it by the phone's layer: the visible part
+         * goes over in the buffer's pixels. */
+        const UINT cw = (UINT)(cr.right - cr.left), ch = (UINT)(cr.bottom - cr.top);
+        if (ok_win && cw && ch && (cw != w || ch != h)) {
+            vr.left = (LONG)((int64_t)vr.left * w / cw);
+            vr.right = (LONG)((int64_t)vr.right * w / cw);
+            vr.top = (LONG)((int64_t)vr.top * h / ch);
+            vr.bottom = (LONG)((int64_t)vr.bottom * h / ch);
+        }
+        if (ok_win && cw && ch) {
             if (d->scanning_out && !d->overlay_on) {
                 d->scanning_out = false;
                 if (g_chan) hwgpu_stop_fullscreen_watch(hwgpu_chan_ctl(g_chan));
@@ -3976,8 +3995,8 @@ static bool hwt_try_direct_overlay(Dev *d, Obj *src, bool app_vsync, bool flip_w
             put32(ob, src->h);
             put32(ob, (uint32_t)cr.left);
             put32(ob, (uint32_t)cr.top);
-            put32(ob, w);
-            put32(ob, h);
+            put32(ob, cw);
+            put32(ob, ch);
             put32(ob, (uint32_t)vr.left);
             put32(ob, (uint32_t)vr.top);
             put32(ob, (uint32_t)vr.right);
@@ -3997,10 +4016,11 @@ static bool hwt_try_direct_overlay(Dev *d, Obj *src, bool app_vsync, bool flip_w
                 if (SUCCEEDED(ohr)) {
                     if (!d->overlay_on) ulog("hwd3d_umd: hwtriton windowed overlay on (%ux%u)\n", w, h);
                     set_overlay_on(d, true);
+                    d->overlay_retry_at = 0;
                     d->scanning_out = true;
                     return true;
                 }
-                d->overlay_bad = true;
+                d->overlay_retry_at = GetTickCount64() + 5000;
             } else {
                 call_async(ob);
                 return true;
@@ -4092,14 +4112,18 @@ static HRESULT present_surface(Dev *d, Obj *src, void *dxgi_context, bool app_vs
     }
     /* A shared BGRA surface is RGBA on the phone (swap_rb), which is what the window's layer takes. */
     /* BGRA frames too: the phone converts them while it copies them into the layer's buffer (speed plan, phase 1). */
-    if (!full && src->h && !d->overlay_bad &&
+    if (!full && src->h && overlay_ready(d->overlay_retry_at) &&
         (src->swap_rb || fmt == DXGI_FORMAT_R8G8B8A8_UNORM || fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
          fmt == DXGI_FORMAT_B8G8R8A8_UNORM || fmt == DXGI_FORMAT_B8G8R8X8_UNORM || fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)) {
         /* Nothing covers the window: its frames stay on the phone, on a layer at the client rect. No
          * read-back, no GDI, DWM has nothing new to compose. Every second frame waits for the answer, which
          * keeps the guest no more than two frames ahead of the phone. */
         RECT cr = {}, vr = {};
-        const int ok_win = hwgpu_window_overlay_ok(win, &cr, &vr);
+        RECT covers[HWGPU_COVERS];
+        int ncovers = 0;
+        g_hwgpu_take_covers = 1;
+        const int ok_win = hwgpu_window_overlay_covers(win, &cr, &vr, covers, &ncovers);
+        if (ok_win && g_chan) hwgpu_set_covers(hwgpu_chan_ctl(g_chan), covers, ncovers);
         if (!ok_win || (UINT)(cr.right - cr.left) != w || (UINT)(cr.bottom - cr.top) != h) {
             static LONG told_no;
             if (InterlockedIncrement(&told_no) <= 3)
@@ -4121,7 +4145,16 @@ static HRESULT present_surface(Dev *d, Obj *src, void *dxgi_context, bool app_vs
                 }
             }
         }
-        if (ok_win && (UINT)(cr.right - cr.left) == w && (UINT)(cr.bottom - cr.top) == h) {
+        /* A back buffer of another size than the window is stretched to it by the phone's layer: the visible part
+         * goes over in the buffer's pixels. */
+        const UINT cw = (UINT)(cr.right - cr.left), ch = (UINT)(cr.bottom - cr.top);
+        if (ok_win && cw && ch && (cw != w || ch != h)) {
+            vr.left = (LONG)((int64_t)vr.left * w / cw);
+            vr.right = (LONG)((int64_t)vr.right * w / cw);
+            vr.top = (LONG)((int64_t)vr.top * h / ch);
+            vr.bottom = (LONG)((int64_t)vr.bottom * h / ch);
+        }
+        if (ok_win && cw && ch) {
             if (d->scanning_out && !d->overlay_on) {   /* from the whole screen to the window's layer */
                 d->scanning_out = false;
                 if (g_chan) hwgpu_stop_fullscreen_watch(hwgpu_chan_ctl(g_chan));
@@ -4132,8 +4165,8 @@ static HRESULT present_surface(Dev *d, Obj *src, void *dxgi_context, bool app_vs
             put32(ob, src->h);
             put32(ob, (uint32_t)cr.left);
             put32(ob, (uint32_t)cr.top);
-            put32(ob, w);
-            put32(ob, h);
+            put32(ob, cw);
+            put32(ob, ch);
             put32(ob, (uint32_t)vr.left);
             put32(ob, (uint32_t)vr.top);
             put32(ob, (uint32_t)vr.right);
@@ -4153,10 +4186,11 @@ static HRESULT present_surface(Dev *d, Obj *src, void *dxgi_context, bool app_vs
                 if (SUCCEEDED(ohr)) {
                     if (!d->overlay_on) ulog("hwd3d_umd: windowed present on its own layer (%ux%u)\n", w, h);
                     set_overlay_on(d, true);
+                    d->overlay_retry_at = 0;
                     d->scanning_out = true;
                     return S_OK;
                 }
-                d->overlay_bad = true;
+                d->overlay_retry_at = GetTickCount64() + 5000;
                 set_overlay_on(d, false);
                 d->scanning_out = false;
                 if (g_chan) hwgpu_stop_fullscreen_watch(hwgpu_chan_ctl(g_chan));

@@ -25,6 +25,17 @@ data class Machine(
     var testSigning: Boolean = true,
     /** Guest uses the phone's own Wi-Fi address instead of a private NAT address. */
     var lanMode: Boolean = false,
+    /** Debloat toggles applied at first boot (setup.c). Each defaults to on for a gaming VM. */
+    var dbDefender: Boolean = true,
+    var dbUpdates: Boolean = true,
+    var dbOneDrive: Boolean = true,
+    var dbTelemetry: Boolean = true,
+    var dbCortana: Boolean = true,
+    var dbSuperfetch: Boolean = true,
+    var dbSearch: Boolean = true,
+    var dbBackground: Boolean = true,
+    var dbGameBar: Boolean = true,
+    var dbTips: Boolean = true,
     /** Checksum of our boot files as last written to this disk's boot partition. */
     var loaderStamp: Long = 0,
     /** Fingerprint of our guest drivers/tools as last written to this Windows disk. */
@@ -65,6 +76,16 @@ data class Machine(
             .put("computerName", computerName)
             .put("testSigning", testSigning)
             .put("lanMode", lanMode)
+            .put("dbDefender", dbDefender)
+            .put("dbUpdates", dbUpdates)
+            .put("dbOneDrive", dbOneDrive)
+            .put("dbTelemetry", dbTelemetry)
+            .put("dbCortana", dbCortana)
+            .put("dbSuperfetch", dbSuperfetch)
+            .put("dbSearch", dbSearch)
+            .put("dbBackground", dbBackground)
+            .put("dbGameBar", dbGameBar)
+            .put("dbTips", dbTips)
             .put("loaderStamp", loaderStamp)
             .put("guestStamp", guestStamp)
             .put("prepared", prepared)
@@ -102,6 +123,16 @@ data class Machine(
                 computerName = d.optString("computerName", "HYPERWIN"),
                 testSigning = d.optBoolean("testSigning", true),
                 lanMode = d.optBoolean("lanMode", false),
+                dbDefender = d.optBoolean("dbDefender", true),
+                dbUpdates = d.optBoolean("dbUpdates", true),
+                dbOneDrive = d.optBoolean("dbOneDrive", true),
+                dbTelemetry = d.optBoolean("dbTelemetry", true),
+                dbCortana = d.optBoolean("dbCortana", true),
+                dbSuperfetch = d.optBoolean("dbSuperfetch", true),
+                dbSearch = d.optBoolean("dbSearch", true),
+                dbBackground = d.optBoolean("dbBackground", true),
+                dbGameBar = d.optBoolean("dbGameBar", true),
+                dbTips = d.optBoolean("dbTips", true),
                 loaderStamp = d.optLong("loaderStamp", 0),
                 guestStamp = d.optString("guestStamp", ""),
                 prepared = d.optBoolean("prepared", false),

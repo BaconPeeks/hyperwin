@@ -93,7 +93,7 @@
       <FirstLogonCommands>
         <SynchronousCommand wcm:action="add">
           <Order>1</Order>
-          <CommandLine>cmd.exe /c mkdir C:\HyperWin &amp; for %D in (D E F G H I) do @if exist %D:\hyperwin.id xcopy /E /I /Y %D:\hyperwin C:\HyperWin\ &amp; reg add HKLM\SOFTWARE\Khronos\Vulkan\Drivers /v C:\HyperWin\vulkan_gfxstream.json /t REG_DWORD /d 0 /f</CommandLine>
+          <CommandLine>cmd.exe /c mkdir C:\HyperWin &amp; for %D in (D E F G H I) do @if exist %D:\hyperwin.id xcopy /E /I /Y %D:\hyperwin C:\HyperWin\</CommandLine>
           <RequiresUserInput>false</RequiresUserInput>
         </SynchronousCommand>
       </FirstLogonCommands>

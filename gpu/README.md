@@ -1,28 +1,25 @@
-# HyperWin GPU over shared RAM
+# HyperWin GPU pipelines
 
-SweetCider's gfxstream bridge, moved from vsock into the shared window and pointed at Windows.
+The APK's Windows graphics path uses HyperWin's direct GPU channels. It does not package
+`libgfxstream_backend.so` or the Gfxstream guest Vulkan ICD. Android's AVF configuration still
+requests its platform Gfxstream virtual-GPU backend; that implementation is part of Android, not
+the APK's renderer library.
 
 ```
-Windows app ── vulkan-1.dll ── vulkan_hwgpu.dll (Mesa gfxstream encoder, windows.patch)
-                                   │  sgpu requests (include/sgpu_proto.h)
-                                   ▼
-             channel in the shared window (include/hwgpu_ring.h, offset 0x6000000)
-                                   │
-Android app ── libhwgpu.so (host/hwgpu_host.cpp) ── libgfxstream_backend.so ── phone Vulkan driver
+Windows Vulkan app ── vulkan-1.dll ── vulkan_hwvk.dll ──┐
+Windows OpenGL app ── system opengl32.dll ── Zink ──────┼─ shared GPU channel ─ libhwgpu.so / libhwvk.so ─ phone Vulkan
+Windows D3D app ── hwd3d_umd.dll ───────────────────────┘                     └ libhwd3d.so / DXVK
 ```
 
-The wire format is SweetCider's sgpu plus one reply, `SGPU_RESP_OK_MAP_HEAP` (`sgpu_proto.h` began as a copy of
-`sweetcider-gpu/tools/gfxstream-android/sgpu/sgpu_proto.h`). The host server is SweetCider's
-`sgpu_server.cpp` with the socket swapped for ring channels. The phone-side renderer is gfxstream
-with SweetCider's Android changes and HyperWin's heap hook (`host/gfxstream.patch`, built by
-`host/build-gfxstream.sh`). The guest
-driver is the Mesa revision that `sweetcider-gpu/tools/gfxstream-guest/build.sh` builds, with
-SweetCider's sync hooks and a Windows backend instead of the Darwin one.
+HwVk translates Vulkan calls in the guest ICD into the direct channel protocol; `libhwvk.so` executes
+them on the phone's Vulkan driver. Zink runs in the guest and submits through HwVk. HwD3D sends its
+channel to the separate `libhwd3d.so` path. The app's renderer process maps the shared window and
+starts the channel servers.
 
-Because the renderer runs in the app, the app picks the Vulkan driver it renders on. Changing it
-does not touch Windows.
+> The SGPU and Gfxstream sections below document the earlier Phase 0 implementation. The legacy
+> virtio-GPU command handler now fails closed through `stream_renderer_disabled.cpp`.
 
-## The ring
+## Retired SGPU/Gfxstream ring (Phase 0)
 
 Eight channels, one per Windows process that opens the GPU. Each channel is a control page, a 2 MiB
 guest-to-phone ring and a 1 MiB phone-to-guest ring, 24 MiB in all. It sits above the largest frame
@@ -128,18 +125,17 @@ into its address space. After that every Vulkan call is plain memory writes with
 Closing the handle, or the process dying, frees the channel. Vulkan only: D3D and OpenGL apps see
 no adapter, and anything that checks for a real display adapter will refuse.
 
-**Triton WDDM adapter** (`guest/triton`, active). Windows sees the ACPI GPU adapter, and the Vulkan
+**Triton WDDM adapter** (`guest/triton`, active). Windows sees the ACPI GPU adapter, and the HwVk
 ICD uses D3DKMT to query the adapter, create a device/context, and open/map its per-process channel
-through Triton's escapes. The same `vulkan_hwgpu.dll` works with Triton and the older `hwgpuw`
-adapter; `hww_user_dual.h` detects Triton first and retains the legacy fallback. The ARM64X DLL serves
+through Triton's escapes. The same `vulkan_hwvk.dll` works with Triton and the older `hwgpuw`
+adapter. The ARM64X DLL serves
 ARM64 and x64 processes; the i686 build is registered for 32-bit programs. `hwtriton.inf` registers
 the ICD for native and WOW Vulkan loaders.
 
-**OpenGL target path** keeps Zink on the phone: Windows' Mesa OpenGL front end will send Gallium
-state, draws, and NIR through `hwpipe` over the shared-memory ring to the `:gpu` host process, which
-will call Zink and the selected phone Vulkan stack. The host-side Zink probe works on Mali; the Windows
-Gallium driver and ring server remain to be implemented. The older `hwgpuw` package still has a
-Windows-side Zink ICD for comparison, but Triton does not register or package it.
+**OpenGL path.** Windows' system `opengl32.dll` loads the WDDM dispatcher. With Zink selected, the
+guest Gallium ICD submits Vulkan through `vulkan_hwvk.dll` and the direct channel; Gladio is the
+alternate GLES-backed path. Both are registered by the Triton package and selected in HyperWin's GPU
+settings.
 
 ## Frames to the screen
 
@@ -174,11 +170,9 @@ draws into that buffer only after that.
 ## Build
 
 ```
-gpu/host/test-mac.sh          # ring server + gfxstream on MoltenVK, prints PASS
-gpu/host/build-gfxstream.sh   # gpu/work/gfx-out: libgfxstream_backend.so with host/gfxstream.patch
-gpu/host/build-android.sh     # gpu/work/android/arm64-v8a/{libhwgpu,libgfxstream_backend,libc++_shared}.so
+gpu/host/build-android.sh     # gpu/work/android/arm64-v8a/{libhwgpu,libhwvk,libhwd3d,libc++_shared}.so
+gpu/guest/hwvk/build.sh       # gpu/work/out/hwvk/{vulkan_hwvk.dll,vulkan_hwvk_x86.dll,*.json}
 gpu/guest/direct/build.sh     # gpu/work/direct/hwgpu.sys, test-signed
-gpu/guest/mesa/build.sh       # gpu/work/out/{vulkan_hwgpu.dll,vulkan_hwgpu.json,vktest.exe,vktest-x64.exe}
 gpu/guest/dx/build.sh         # gpu/work/out/dx/{dxvk,vkd3d,zink}
 gpu/guest/dx/test/build.sh    # gpu/work/out/dx/test/{dxtest,gltest}-{arm64,x64}.exe
 gpu/guest/loader/build.sh     # gpu/work/out/vulkan-1.dll, the Khronos loader (Windows has none)
@@ -186,11 +180,10 @@ gpu/guest/loader/build.sh     # gpu/work/out/vulkan-1.dll, the Khronos loader (W
 
 ## In the app
 
-`app/build.gradle.kts` packs `gpu/work/android/arm64-v8a` into the APK and runs `host/build-android.sh`
-first when `libhwgpu.so` is missing; that builds gfxstream itself when needed. The renderer runs in its own
-process, `GpuService` (`:gpu`, `HwGpu.kt`), which maps the shared window. The app starts it before
-every VM boot and stops it when the VM exits. A build without the libraries still runs Windows,
-without a GPU.
+`app/build.gradle.kts` packs `gpu/work/android/arm64-v8a` into the APK and runs
+`gpu/host/build-android.sh` when its host libraries are missing or stale. This path does not build or
+package `libgfxstream_backend.so`. `GpuService` (`:gpu`, `HwGpu.kt`) maps the shared window and starts
+the HwVk/HwD3D channel servers before each VM boot.
 
 Because the driver lives in that process, it can change under a running Windows: the app ends the
 process and starts another. A new renderer marks the channels the old one served as dropped, so
@@ -206,26 +199,24 @@ opens the next) and `HWGPU_VK_DRIVER` (the driver under the last one). `bcn_laye
 stack, in BC textures when it is on, else in Vortek. Drivers built as Android HAL modules link to
 `libhardware.so`, which apps cannot load, so the app carries a stand-in (`icd/libhardware_stub.c`).
 
-gfxstream looks up some instance and device calls once with no instance, as from a loader, and
-calls them for every handle. Wrappers answer those with stubs that find the right chain from the
-first handle (`wrap.cpp`, `any_handle`); without them gfxstream crashed destroying instances.
+The Vulkan wrapper supports loader-style instance and device calls without an instance. It finds the
+right chain from the first handle (`wrap.cpp`, `any_handle`) so direct HwD3D can use the same selectable
+phone driver stack.
 
 Windows gets the guest side from the machine assets: `tools/machine_assets.sh` builds `hwgpu.sys`
-and `vulkan_hwgpu.dll` when missing and stages them, with `vulkan_hwgpu.json` and `vktest.exe`, in
-`machine/guest/gpu`, which machine prep copies to `C:\HyperWin\gpu`. `firstboot.cmd` runs
-`gpu-install.cmd`: it loads `hwgpu.sys` as an auto-start kernel service and registers the manifest
-under `HKLM\SOFTWARE\Khronos\Vulkan\Drivers`. On machines made before this, or by an older app,
+and `vulkan_hwvk.dll` when missing and stages the driver package in `machine/guest/gpu`, which
+machine prep copies to `C:\HyperWin\gpu`. `firstboot.cmd` runs `gpu-install.cmd`: it loads
+`hwgpu.sys` as an auto-start kernel service and registers HwVk on the WDDM adapter. On machines made
+before this, or by an older app,
 the app compares `C:\HyperWin\gpu\stamp.txt` with its own files when the guest agent connects,
 and sends and installs them when they differ.
-
-Check in Windows: `C:\HyperWin\gpu\vktest.exe C:\HyperWin\gpu\vulkan_hwgpu.dll`.
 
 Windows apps reach the driver through `vulkan-1.dll` (`guest/loader/build.sh`), which
 `gpu-install.cmd` puts in System32 when Windows has none, and updates when the copy there is ours.
 
 Every Windows DLL here is ARM64X (`guest/arm64x`): one file with ARM64 code for ARM64 programs and
 ARM64EC code for x64 programs under emulation, so both run natively against the same driver and
-loader. 32-bit x86 programs have their own plain i686 build of both: `vulkan_hwgpu_x86.dll` (linked
+loader. 32-bit x86 programs have their own plain i686 build of both: `vulkan_hwvk_x86.dll` (linked
 with `--kill-at`, or the loader cannot find `vk_icdGetInstanceProcAddr`) found through the adapter's
 `VulkanDriverNameWow`, and `vulkan-1_x86.dll`, which `gpu-install.cmd` puts in SysWOW64. ARM64EC claims `__x86_64__`, so windows.patch also
 keeps Mesa off its x86 paths there, and gives Mesa's optional entry points `/alternatename`

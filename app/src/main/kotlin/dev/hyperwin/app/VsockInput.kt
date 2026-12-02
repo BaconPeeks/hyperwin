@@ -229,11 +229,12 @@ object VsockInput {
 
     /**
      * Finger on the guest view. Touch mode sends every finger to Windows as a touch screen contact
-     * when the guest agent is up, else one finger as the pointer. Trackpad mode moves the pointer.
+     * when the guest agent is up, else one finger as the pointer. Trackpad mode moves the pointer,
+     * except on Windows' touch keyboard, whose keys take touches in both modes.
      */
     fun touch(event: MotionEvent, viewWidth: Int, viewHeight: Int): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) gesture = when {
-            touchMode == TouchMode.TRACKPAD -> 2
+            touchMode == TouchMode.TRACKPAD && !onWindowsKeyboard(event.getX(0), event.getY(0), viewWidth, viewHeight) -> 2
             HidInput.connected || GuestAgent.touchReady -> 1
             else -> 0
         }
@@ -248,6 +249,12 @@ object VsockInput {
             2 -> trackpad(event, viewWidth, viewHeight)
             else -> finger(event, viewWidth, viewHeight)
         }
+    }
+
+    private fun onWindowsKeyboard(x: Float, y: Float, viewWidth: Int, viewHeight: Int): Boolean {
+        val keys = GuestAgent.windowsKeyboard ?: return false
+        val (gx, gy) = guestPosition(x, y, viewWidth, viewHeight) ?: return false
+        return keys.contains(gx, gy)
     }
 
     /** All fingers still down, as HW_AGENT_TOUCH: count, then id, x, y per contact. */

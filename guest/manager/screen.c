@@ -244,13 +244,10 @@ static void follow(TritonKmt *t, int wait_s)
 {
     int w = 0, h = 0;
     char found[32];
-    if (!triton_get_custom_res(t, &w, &h) || !find_display(found, wait_s)) return;
+    if (!triton_get_custom_res(t, &w, &h)) return;
     DWORD want = (DWORD)w << 16 | (DWORD)h, last = 0, n = sizeof last;
     RegGetValueA(HKEY_CURRENT_USER, "Software\\HyperWin\\Manager", "ScreenApplied", RRF_RT_REG_DWORD, NULL, &last, &n);
-    if (want == last) {
-        printf("%s: the app still asks for %dx%d\n", found, w, h);
-        return;
-    }
+    if (want == last || !find_display(found, wait_s)) return;   /* the app still asks for what was applied */
     apply_mode(found, w, h, 0, 1);
     RegSetKeyValueA(HKEY_CURRENT_USER, "Software\\HyperWin\\Manager", "ScreenApplied", REG_DWORD, &want, sizeof want);
 }
@@ -268,18 +265,18 @@ int screen_watch(void)
     }
     WCHAR evname[96];
     _snwprintf(evname, 96, L"Global\\VioGpuResolutionEvent%lu", (unsigned long)id);
+    /* The driver's event may be out of reach of the signed-in user: then the size is only polled. */
     HANDLE ev = OpenEventW(SYNCHRONIZE, FALSE, evname);
-    if (!ev) {
-        triton_close(&t);
-        CloseHandle(mtx);
-        return 1;
-    }
     follow(&t, 90);   /* waits up to 90 s for the screen to appear */
+    /* The driver pulses the event when the app changes the size. A pulse that comes while this thread is not
+     * waiting (applying a size, or the first 90 s) is lost, so the size is also checked every 2 s: an escape and a
+     * registry read, nothing more unless it changed. */
     for (;;) {
-        if (WaitForSingleObject(ev, INFINITE) != WAIT_OBJECT_0) break;
+        if (!ev) Sleep(2000);
+        else if (WaitForSingleObject(ev, 2000) == WAIT_FAILED) break;
         follow(&t, 0);
     }
-    CloseHandle(ev);
+    if (ev) CloseHandle(ev);
     triton_close(&t);
     CloseHandle(mtx);
     return 0;

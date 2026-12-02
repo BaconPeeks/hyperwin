@@ -18,7 +18,7 @@
  *   the screen (screen.c, once dispset.exe): the HyperWin screen is the display, at the size the app asks for
  *     whenever the app changes it (at sign-in and on the driver's event); a size picked in Windows' display
  *     settings stays until then
- *   hwmanager.exe screen auto | <display> <width> <height> [rate]     the same once, for firstboot.cmd
+ *   hwmanager.exe screen auto | <display> <width> <height> [rate]     the same once, for firstboot
  *   hwmanager.exe files     prints "SHA256 path" for each HyperWin file, "display <driver>", the driver
  *     on the HyperWin GPU, and "SHA256 installed\<name>" for the files Windows installed that driver from. The app asks this at every start (GuestAgent.syncDrivers) and sends what differs.
  * The agent service stays its own process: it runs as SYSTEM before anyone signs in, and this cannot. */
@@ -34,6 +34,10 @@ enum { IDI_ON_DARK = 1, IDI_ON_LIGHT = 2, IDI_WARN = 2 };   /* manager.rc: 3 and
 
 int screen_set(int argc, char **argv);   /* screen.c */
 int screen_watch(void);
+int setup_firstboot(void);               /* setup.c */
+int setup_gpu_entry(BOOL force);
+int setup_gpu_pending(void);
+int setup_cleanup(void);
 
 static WCHAR gpu[MAX_PATH];   /* C:\HyperWin\gpu, beside this program */
 static NOTIFYICONDATAW nid;
@@ -607,6 +611,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, WCHAR *cmd, int showcmd)
 
     argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv && argc > 1 && !wcscmp(argv[1], L"files")) return list_files();
+    if (argv && argc > 1 && !wcscmp(argv[1], L"firstboot")) return setup_firstboot();
+    if (argv && argc > 1 && !wcscmp(argv[1], L"specialize")) return 0;
+    if (argv && argc > 1 && !wcscmp(argv[1], L"gpu-install")) return setup_gpu_entry(argc > 2 && !_wcsicmp(argv[2], L"force"));
+    if (argv && argc > 1 && !wcscmp(argv[1], L"gpu-install-pending")) return setup_gpu_pending();
+    if (argv && argc > 1 && !wcscmp(argv[1], L"cleanup")) return setup_cleanup();
     if (argv && argc > 2 && !wcscmp(argv[1], L"gamemode")) {
         BOOL on = !_wcsicmp(argv[2], L"on") || !wcscmp(argv[2], L"1");
         set_gamemode_marker(on);

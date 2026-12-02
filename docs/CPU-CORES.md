@@ -58,11 +58,18 @@ From the driver's own profile (`HWD3D_PROFILE=1`), about 58 ms a frame:
 No thread was full: Windows' processors ran 29 to 67% of a core each, the phone's graphics threads 14 to 18% each,
 the graphics chip about half. The frame is a chain, not a lack of cores.
 
-## Next: do not wait for the frame
+## The desktop waits for the frame, not the program (2026-12-01)
 
-The 20 ms wait is there so Windows' desktop never takes a half-drawn frame. Overlapping it with the game's work
-would take the frame from about 58 ms towards 35 ms. It needs the phone's desktop renderer to wait instead of the
-program: a fence between the games process and the desktop process. Not built. A full-screen program with
-[direct flip](../gpu/DIRECT-FLIP.md) already skips this wait.
+A windowed program whose frames Windows' desktop draws (DWM composes them) no longer waits for its GPU work at each
+present. The phone answers its FINISH at once and waits for the GPU after the answer; the frame is counted in the
+channel's `game_frame_sent`, and `game_frame_done` when its work ends (`gpu/include/hwgpu_ring.h`). Before the
+desktop process draws Windows' desktop it waits until every handed-over frame is done (`hwgpu_host_wait_game_frames`,
+at most 100 ms, logged when it gives up), so a half-drawn frame is never shown. `setprop debug.hyperwin.handoff 0`
+(read once per process) turns it off. Checked with a flip-model test window behind another window: the log line
+"windowed frames go to the desktop unfinished" and a clean picture. Not measured on Stickman.
+
+Windows drawn over a windowed program no longer send its frames back to Windows: the driver lists them (up to 16,
+`cover[]` in the channel's control block) and the phone keeps the desktop's picture there and shows the frame around
+them. Checked covered with D3D9, D3D11, Vulkan and OpenGL (Zink) cubes: 0 copied presents, 0 MB read back.
 
 The 32-bit driver is plain x86 and is translated; the 64-bit one is ARM64X and runs natively.

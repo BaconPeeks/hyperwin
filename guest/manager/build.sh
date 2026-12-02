@@ -63,7 +63,7 @@ END
 EOF
 (cd "$OUT" && ../../$BIN/aarch64-w64-mingw32-windres manager.rc -O coff -o manager.res)
 "$BIN/aarch64-w64-mingw32-clang" -O2 -Wall -Wextra -municode -mwindows -o "$OUT/hwmanager.exe" \
-  guest/manager/hwmanager.c guest/manager/screen.c "$OUT/manager.res" -lshell32 -ladvapi32 -lbcrypt -luser32 -lgdi32
+  guest/manager/hwmanager.c guest/manager/screen.c guest/manager/setup.c "$OUT/manager.res" -lshell32 -ladvapi32 -lbcrypt -luser32 -lgdi32
 if [ -n "${TESTCERT:-}" ]; then
   osslsigncode sign -certs "$TESTCERT/hyperwin-pkg-chain.crt" -key "$TESTCERT/hyperwin-pkg.key" -h sha256 \
     -n "HyperWin Manager" -in "$OUT/hwmanager.exe" -out "$OUT/hwmanager.signed.exe" >/dev/null

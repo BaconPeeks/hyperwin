@@ -827,7 +827,9 @@ static void mount(struct volume *v, const struct hwf_volume *hv)
     v->drive[0] = drive;
     v->drive[1] = L':';
     v->drive[2] = 0;
-    if (!NT_SUCCESS(fsp_set_mount_point(fs, v->drive)) || !NT_SUCCESS(fsp_start(fs, 8))) {
+    WCHAR mp[] = L"\\\\.\\X:";
+    mp[4] = drive;
+    if (!NT_SUCCESS(fsp_set_mount_point(fs, mp)) || !NT_SUCCESS(fsp_start(fs, 8))) {
         fsp_delete(fs);
         v->id = 0;
         return;

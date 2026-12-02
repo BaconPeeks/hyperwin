@@ -27,13 +27,16 @@ sc create HyperWinAgent binPath= "C:\HyperWin\hwagent.exe" start= auto DisplayNa
 sc failure HyperWinAgent reset= 60 actions= restart/2000/restart/2000/restart/2000
 sc start HyperWinAgent
 
+rem Debloat: apply the toggles the user chose in the app (debloat.cfg, written by machine prep).
+if exist C:\HyperWin\debloat.cmd call C:\HyperWin\debloat.cmd
+
 rem GPU: Vulkan over the shared window, rendered by the phone (gpu/README.md), and the rest of the
 rem HyperWin drivers, sound among them.
 call C:\HyperWin\gpu-install.cmd
 
 rem The desktop on the phone's GPU: once, make the HyperWin screen the only display, so programs find the
 rem HyperWin GPU as the default adapter. Done in this session because it changes the user's display settings.
-rem Not marked done when the screen never showed up; the next logon tries again.
-if not exist C:\HyperWin\gpu\screen.done if exist C:\HyperWin\gpu\hwmanager.exe (
-  C:\HyperWin\gpu\hwmanager.exe screen auto && (echo.> C:\HyperWin\gpu\screen.done & shutdown /r /t 10)
-)
+if exist C:\HyperWin\gpu\hwmanager.exe C:\HyperWin\gpu\hwmanager.exe screen auto
+
+rem The new drivers take over cleanly only after a restart. Windows shows this message while it counts down.
+shutdown /r /t 30 /c "HyperWin has installed its drivers. Windows will restart by itself in 30 seconds."
