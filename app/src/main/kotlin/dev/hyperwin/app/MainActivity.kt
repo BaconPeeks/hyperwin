@@ -806,6 +806,12 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
             actionCard("Close window", "Close the active Windows app (Alt + F4).", R.drawable.ic_shortcuts) {
                 AvfLaunch.shortcut(KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_F4)
             }.root,
+            actionCard("Escape", "Press Esc: back out of menus and dialogs.", R.drawable.ic_shortcuts) {
+                AvfLaunch.shortcut(KeyEvent.KEYCODE_ESCAPE)
+            }.root,
+            actionCard("Full screen", "Press F11: switch the app in and out of full screen.", R.drawable.ic_shortcuts) {
+                AvfLaunch.shortcut(KeyEvent.KEYCODE_F11)
+            }.root,
         )
 
         data class ModalPage(val title: String, val icon: Int, val view: View)
@@ -877,6 +883,21 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
         val barGmBtn = bottomBarButton("Game Mode", R.drawable.ic_bolt, "Toggle Game Mode") {
             toggleGameModeAction(closeWhenOn = true)
         }
+        val barRestartBtn = bottomBarButton("Restart", R.drawable.ic_power, "Restart Windows") {
+            if (!GuestAgent.connected) {
+                Toast.makeText(this@MainActivity, "Windows is still starting. Try again in a moment.", Toast.LENGTH_SHORT).show()
+            } else {
+                MaterialAlertDialogBuilder(this@MainActivity)
+                    .setTitle("Restart Windows?")
+                    .setMessage("Unsaved work in Windows will be lost.")
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Restart") { _, _ ->
+                        showBar(false)
+                        GuestAgent.exec("shutdown /r /t 0")
+                    }
+                    .show()
+            }
+        }
         val barSettingsBtn = bottomBarButton("Settings", R.drawable.ic_settings, "Open HyperWin Settings") {
             showBar(false)
             show(Screen.HOME)
@@ -946,6 +967,7 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
             setBackgroundColor(railBg)
             setPadding(dp(12), dp(8), dp(12), dp(8))
             addView(barGmBtn, LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP).apply { marginEnd = dp(10) })
+            addView(barRestartBtn, LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP).apply { marginEnd = dp(10) })
             addView(barSettingsBtn, LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP))
         }
 

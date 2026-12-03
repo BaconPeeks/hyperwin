@@ -25,6 +25,8 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
+#include <winternl.h>
+#include <appmodel.h>
 #include <bcrypt.h>
 #include <stdio.h>
 
@@ -48,6 +50,9 @@ static BOOL gamemode_active;
 static HWND gamemode_backdrop;
 static DWORD gamemode_tracked[64];
 static int gamemode_tracked_count;
+/* Programs Game Mode closed, started again when it ends: the command line each one ran with. */
+static WCHAR gamemode_closed[32][1024];
+static int gamemode_closed_count;
 
 static BOOL exists(const WCHAR *name)
 {
@@ -302,6 +307,100 @@ static BOOL is_shell_name(const WCHAR *exe)
 static void set_gamemode_marker(BOOL on);
 static void gamemode_leave(void);
 
+/* Windows' error reporter and games' own crash reporters: a game that crashed is gone even while these run. */
+static BOOL is_crash_reporter(const WCHAR *exe)
+{
+    WCHAR low[MAX_PATH];
+    wcsncpy(low, exe, MAX_PATH - 1);
+    low[MAX_PATH - 1] = 0;
+    _wcslwr(low);
+    return !wcsncmp(low, L"werfault", 8) || wcsstr(low, L"crashreport") || wcsstr(low, L"crashpad") ||
+           wcsstr(low, L"crashhandler") || wcsstr(low, L"crash_handler") || wcsstr(low, L"crashsender");
+}
+
+/* The command line a process was started with (ProcessCommandLineInformation, Windows 8.1 and later). */
+static BOOL command_line(HANDLE h, WCHAR *out, size_t cap)
+{
+    typedef LONG (NTAPI *Query)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    static Query q;
+    ULONGLONG buf[1100];
+    UNICODE_STRING *s = (UNICODE_STRING *)buf;
+    ULONG got = 0;
+    size_t n;
+    if (!q) q = (Query)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess");
+    if (!q || q(h, 60, buf, sizeof buf, &got) < 0 || !s->Buffer) return FALSE;
+    n = s->Length / sizeof(WCHAR);
+    if (n == 0 || n >= cap) return FALSE;
+    memcpy(out, s->Buffer, n * sizeof(WCHAR));
+    out[n] = 0;
+    return TRUE;
+}
+
+/* The process WerFault.exe is reporting on: its "-p <pid>" argument. */
+static DWORD reported_pid(DWORD werfault)
+{
+    WCHAR cmd[1024], *p;
+    DWORD pid = 0;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, werfault);
+    if (!h) return 0;
+    if (command_line(h, cmd, ARRAYSIZE(cmd)) && (p = wcsstr(cmd, L" -p ")) != NULL) pid = wcstoul(p + 4, NULL, 10);
+    CloseHandle(h);
+    return pid;
+}
+
+/* Closes a program for Game Mode. One the user started (from Explorer, or whose starter is gone) is
+ * remembered so it comes back after; helpers that Windows or another program started come back on their own. */
+static void gamemode_close(const ProcInfo *p, BOOL user_started)
+{
+    WCHAR path[MAX_PATH], app[256], *cmd = gamemode_closed[gamemode_closed_count];
+    const size_t cap = ARRAYSIZE(gamemode_closed[0]);
+    DWORD len = MAX_PATH;
+    UINT32 app_len = ARRAYSIZE(app);
+    BOOL remember = FALSE;
+    int i;
+    HANDLE h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, p->pid);
+    if (!h) return;
+    if (user_started && gamemode_closed_count < (int)ARRAYSIZE(gamemode_closed) && QueryFullProcessImageNameW(h, 0, path, &len)) {
+        if (GetApplicationUserModelId(h, &app_len, app) == ERROR_SUCCESS) {
+            /* A Store app (Windows 11's Notepad, Terminal, Paint): only its app id starts it again. */
+            GetWindowsDirectoryW(path, MAX_PATH);
+            swprintf(cmd, cap, L"\"%ls\\explorer.exe\" shell:AppsFolder\\%ls", path, app);
+            remember = TRUE;
+        } else if (!wcsstr(path, L"\\WindowsApps\\") && !wcsstr(path, L"\\SystemApps\\")) {
+            if (!command_line(h, cmd, cap)) swprintf(cmd, cap, L"\"%ls\"", path);
+            remember = TRUE;
+        }
+        for (i = 0; remember && i < gamemode_closed_count; i++)
+            if (!wcscmp(gamemode_closed[i], cmd)) remember = FALSE;   /* one app, several processes: start it once */
+    }
+    if (TerminateProcess(h, 0) && remember) gamemode_closed_count++;
+    CloseHandle(h);
+}
+
+/* Starts again what Game Mode closed, in each program's own folder. */
+static void gamemode_reopen(void)
+{
+    int i;
+    for (i = 0; i < gamemode_closed_count; i++) {
+        WCHAR dir[1024], *exe = gamemode_closed[i], *end;
+        STARTUPINFOW si = {0};
+        PROCESS_INFORMATION pi = {0};
+        si.cb = sizeof si;
+        /* The folder: the program's path, quoted or not, up to its last backslash. */
+        wcscpy(dir, exe[0] == L'"' ? exe + 1 : exe);
+        _wcslwr(dir);   /* Windows paths ignore case; ".EXE" is found too */
+        end = wcsstr(dir, exe[0] == L'"' ? L"\"" : L".exe");
+        if (end) *end = 0;
+        end = wcsrchr(dir, L'\\');
+        if (end) *end = 0;
+        if (CreateProcessW(NULL, exe, NULL, NULL, FALSE, 0, NULL, end ? dir : NULL, &si, &pi)) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+    }
+    gamemode_closed_count = 0;
+}
+
 static void gamemode_enter(void)
 {
     static ProcInfo procs[512];
@@ -421,46 +520,73 @@ static void gamemode_enter(void)
     }
 
     /* Terminate every remaining non-protected process in the user's session. */
+    gamemode_closed_count = 0;
     for (i = 0; i < count; i++) {
+        int j, parent = -1;
         if (procs[i].keep || procs[i].sid != my_sid) continue;
         if (!_wcsicmp(procs[i].exe, L"explorer.exe")) continue;   /* handled gracefully above */
-        HANDLE ph = OpenProcess(PROCESS_TERMINATE, FALSE, procs[i].pid);
-        if (ph) { TerminateProcess(ph, 0); CloseHandle(ph); }
+        for (j = 0; j < count; j++) if (procs[j].pid == procs[i].ppid) { parent = j; break; }
+        gamemode_close(&procs[i], !is_shell_name(procs[i].exe) && !is_crash_reporter(procs[i].exe) &&
+                                  (parent < 0 || !_wcsicmp(procs[parent].exe, L"explorer.exe")));
     }
     gamemode_active = TRUE;
 }
 
 /* Check once per second while Game Mode is active: absorb any newly spawned children of the
  * tracked game, and exit Game Mode automatically once the game and all its children are gone. */
+static BOOL is_tracked(DWORD pid)
+{
+    int i;
+    for (i = 0; i < gamemode_tracked_count; i++) if (gamemode_tracked[i] == pid) return TRUE;
+    return FALSE;
+}
+
+/* A game that crashed counts as gone: Windows' error reporter may hold it open, or spawn as its child. */
 static void check_gamemode_alive(void)
 {
+    static ProcInfo procs[512];
+    DWORD faulted[8];
+    int count = 0, nf = 0, i, j, kept;
+    BOOL changed;
     HANDLE snap;
     PROCESSENTRY32W pe;
-    BOOL alive = FALSE;
     if (!gamemode_active || gamemode_tracked_count <= 0) return;
     snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return;
     pe.dwSize = sizeof pe;
     if (Process32FirstW(snap, &pe)) {
         do {
-            int i;
-            for (i = 0; i < gamemode_tracked_count; i++) {
-                if (pe.th32ProcessID == gamemode_tracked[i]) {
-                    alive = TRUE;
-                } else if (pe.th32ParentProcessID == gamemode_tracked[i]) {
-                    int k, already = 0;
-                    for (k = 0; k < gamemode_tracked_count; k++)
-                        if (gamemode_tracked[k] == pe.th32ProcessID) { already = 1; break; }
-                    if (!already && gamemode_tracked_count < (int)ARRAYSIZE(gamemode_tracked)) {
-                        gamemode_tracked[gamemode_tracked_count++] = pe.th32ProcessID;
-                        alive = TRUE;
-                    }
-                }
+            if (count >= (int)ARRAYSIZE(procs)) break;
+            procs[count].pid = pe.th32ProcessID;
+            procs[count].ppid = pe.th32ParentProcessID;
+            procs[count].keep = is_crash_reporter(pe.szExeFile);   /* here: "is a crash reporter" */
+            if (procs[count].keep && !_wcsnicmp(pe.szExeFile, L"WerFault", 8) && nf < (int)ARRAYSIZE(faulted)) {
+                DWORD p = reported_pid(pe.th32ProcessID);
+                if (p) faulted[nf++] = p;
             }
+            count++;
         } while (Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
-    if (!alive) {
+    /* New children of the game join it (a launcher handing over to the game), crash reporters never. */
+    do {
+        changed = FALSE;
+        for (i = 0; i < count; i++) {
+            if (procs[i].keep || is_tracked(procs[i].pid) || !is_tracked(procs[i].ppid)) continue;
+            if (gamemode_tracked_count >= (int)ARRAYSIZE(gamemode_tracked)) break;
+            gamemode_tracked[gamemode_tracked_count++] = procs[i].pid;
+            changed = TRUE;
+        }
+    } while (changed);
+    /* Then only what still runs, and has not crashed, stays tracked. */
+    for (i = kept = 0; i < gamemode_tracked_count; i++) {
+        BOOL live = FALSE;
+        for (j = 0; j < count && !live; j++) live = procs[j].pid == gamemode_tracked[i];
+        for (j = 0; j < nf && live; j++) live = faulted[j] != gamemode_tracked[i];
+        if (live) gamemode_tracked[kept++] = gamemode_tracked[i];
+    }
+    gamemode_tracked_count = kept;
+    if (!kept) {
         set_gamemode_marker(FALSE);
         gamemode_leave();
     }
@@ -491,6 +617,7 @@ static void gamemode_leave(void)
             Sleep(100);
     }
     show_backdrop(FALSE);
+    gamemode_reopen();
 }
 
 static void sync_gamemode(void)
@@ -654,9 +781,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, WCHAR *cmd, int showcmd)
         MSG m;
         DWORD n = change != INVALID_HANDLE_VALUE;
         DWORD r = MsgWaitForMultipleObjects(n, &change, FALSE, gamemode_active ? 1000 : INFINITE, QS_ALLINPUT);
+        /* Each second while Game Mode is on, however busy the message queue: a steady trickle of
+         * messages would otherwise keep the wait from ever timing out, and a closed game unseen. */
+        static ULONGLONG last_check;
+        if (gamemode_active && GetTickCount64() - last_check >= 1000) { last_check = GetTickCount64(); check_gamemode_alive(); }
         /* Re-arm the folder watch BEFORE handling changes so a rapid toggle during gamemode_enter is never missed. */
         if (n && r == WAIT_OBJECT_0) { FindNextChangeNotification(change); show(w, NIM_MODIFY); sync_gamemode(); continue; }
-        if (r == WAIT_TIMEOUT) { check_gamemode_alive(); continue; }
+        if (r == WAIT_TIMEOUT) continue;
         while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
             if (m.message == WM_QUIT) return 0;
             DispatchMessageW(&m);
