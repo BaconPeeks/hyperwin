@@ -3080,7 +3080,7 @@ int hwgpu_host_gladio_direct_available(void) {
 int hwgpu_host_show_gladio_buffer(uint32_t slot, uint32_t generation, uint32_t index, uint32_t seq,
                                  void* ahb, uint32_t width, uint32_t height, int32_t x, int32_t y,
                                  uint32_t cw, uint32_t ch, const uint32_t* crop, int vsync,
-                                 int acquire_fence_fd) {
+                                 int acquire_fence_fd, int bottom_up) {
 #ifdef __ANDROID__
     if (g_session_locked.load(std::memory_order_acquire)) {
         if (acquire_fence_fd >= 0) close(acquire_fence_fd);
@@ -3136,6 +3136,8 @@ int hwgpu_host_show_gladio_buffer(uint32_t slot, uint32_t generation, uint32_t i
     g_set_buffer_with_release(t, g_scan.overlay_layer, static_cast<AHardwareBuffer*>(ahb), acquire_fence_fd,
                               new Frame(frame), on_buffer_release);
     ASurfaceTransaction_setBufferTransparency(t, g_scan.overlay_layer, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+    ASurfaceTransaction_setBufferTransform(t, g_scan.overlay_layer,
+                                           bottom_up ? ANATIVEWINDOW_TRANSFORM_MIRROR_VERTICAL : ANATIVEWINDOW_TRANSFORM_IDENTITY);
     ASurfaceTransaction_setPosition(t, g_scan.overlay_layer, x, y);
     ASurfaceTransaction_setScale(t, g_scan.overlay_layer, float(cw) / float(width), float(ch) / float(height));
     if (crop && crop[2] > crop[0] && crop[3] > crop[1]) {

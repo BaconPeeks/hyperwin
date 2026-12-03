@@ -16,6 +16,7 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include "gl_context.h"
@@ -37,6 +38,11 @@ EGLContext globalEGLContext = EGL_NO_CONTEXT; /* required by gladiorenderer/src/
 extern void *gladio_cli_alloc_context(int id, void *req_ring, void *rep_ring, void *share_cli_ctx);
 extern void gladio_cli_free_context(void *p);
 extern void gladio_cli_set_current(void *p);
+extern void gladio_cli_set_server_fd(int fd);
+
+/* Gladio hands each buffer's shared memory from its server half to its client half as a file handle
+ * on a socket. Both halves live in this process and calls are serialized, so one pair serves all. */
+static int g_fd_pair[2] = {-1, -1};
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "HwGL-Gladio", __VA_ARGS__)
 #define GLADIO_OUTPUT_BUFFERS HWGPU_SCANOUT_BUFFERS
@@ -360,6 +366,7 @@ static void *drv_create_context(struct hwgl_driver *drv, const struct hwgl_ctx_c
     c->srv_ctx->glxContext = c->srv_glx;
     c->srv_ctx->serverRing = c->req_ring;
     c->srv_ctx->clientRing = c->rep_ring;
+    c->srv_ctx->clientFd = g_fd_pair[0];
     c->srv_ctx->currentWindowId = 0;
     c->srv_ctx->threadPool = ThreadPool_init(THREAD_POOL_NUM_THREADS);
 
@@ -509,7 +516,7 @@ static bool drv_present(struct hwgl_driver *drv, void *ctx_ptr, void *chan,
         if (hwgpu_host_show_gladio_buffer(slot, generation, idx, seq, c->output.buffers[idx].ahb,
                                           c->output.width, c->output.height, p->x, p->y,
                                           c->output.width, c->output.height, p->crop,
-                                          p->swap_interval > 0, fence)) {
+                                          p->swap_interval > 0, fence, 1)) {
             if (!c->output.direct_active)
                 LOG("channel %u: Gladio direct AHB presents active (%ux%u)", slot,
                     c->output.width, c->output.height);
@@ -596,6 +603,11 @@ struct hwgl_driver *hwgl_driver_create(const char *arg) {
         LOG("eglInitialize failed");
         return NULL;
     }
+    if (g_fd_pair[0] < 0 && socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, g_fd_pair) != 0) {
+        LOG("socketpair failed");
+        return NULL;
+    }
+    gladio_cli_set_server_fd(g_fd_pair[1]);
     struct gladio_drv *d = (struct gladio_drv *)calloc(1, sizeof *d);
     if (!d) return NULL;
     d->base.ops = &kGladioOps;

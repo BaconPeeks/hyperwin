@@ -66,6 +66,22 @@ t_h = pathlib.Path("$CLIENT/include/texture_utils.h").read_text()
 t_h = t_h.replace("#ifdef __ANDROID__\r\n#include <GLES2/gl2.h>\r\n#endif", '#include "GL/gl.h"\n#include "GL/glext.h"')
 t_h = t_h.replace("#ifdef __ANDROID__\n#include <GLES2/gl2.h>\n#endif", '#include "GL/gl.h"\n#include "GL/glext.h"')
 pathlib.Path("$CLI_INC/texture_utils.h").write_text(t_h)
+
+# A buffer's memory comes back as a file handle on a socket. Nothing has run the request yet in this
+# synchronous build, so run it before waiting for the handle.
+s_h = pathlib.Path("$CLIENT/include/socket_utils.h").read_text()
+old_recv = "static inline int recv_fds("
+assert old_recv in s_h, "recv_fds not found in socket_utils.h"
+s_h = s_h.replace(old_recv, "static inline int recv_fds_raw(")
+tail = s_h.rindex("#endif")
+s_h = s_h[:tail] + """extern void gladio_sync_drain(void);
+static inline int recv_fds(int sockFd, int* outFds, int* outNumFds, void* outData, int size) {
+    gladio_sync_drain();
+    return recv_fds_raw(sockFd, outFds, outNumFds, outData, size);
+}
+
+""" + s_h[tail:]
+pathlib.Path("$CLI_INC/socket_utils.h").write_text(s_h)
 PY
 
 NDK=${ANDROID_HOME:-$HOME/Library/Android/sdk}/ndk/27.2.12479018

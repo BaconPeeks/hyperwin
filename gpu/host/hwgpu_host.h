@@ -68,12 +68,13 @@ void hwgpu_host_show_game_buffer(uint32_t slot, uint32_t generation, void* ahb, 
 void hwgpu_host_hide_game_buffer(uint32_t slot);
 void hwgpu_host_show_window_buffer(uint32_t slot, void* ahb, uint32_t width, uint32_t height, int32_t x, int32_t y, uint32_t cw, uint32_t ch, const uint32_t* crop, int vsync);
 /* Gladio's window-buffer path. The compositor release callback returns index/seq to this channel's
- * scanout_free ring; acquire_fence_fd ownership passes to SurfaceControl on success. */
+ * scanout_free ring; acquire_fence_fd ownership passes to SurfaceControl on success. bottom_up says the
+ * buffer's first row is the bottom of the picture, as OpenGL draws it; the compositor turns it over. */
 int hwgpu_host_gladio_direct_available(void);
 int hwgpu_host_show_gladio_buffer(uint32_t slot, uint32_t generation, uint32_t index, uint32_t seq,
                                   void* ahb, uint32_t width, uint32_t height, int32_t x, int32_t y,
                                   uint32_t cw, uint32_t ch, const uint32_t* crop, int vsync,
-                                  int acquire_fence_fd);
+                                  int acquire_fence_fd, int bottom_up);
 /* Increments the shared-memory game present counter and records API (9 or 11) for the app's FPS HUD. */
 void hwgpu_host_note_game_present(uint32_t api);
 int hwgpu_host_window_covers(int32_t (*ltrb)[4]);

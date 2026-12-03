@@ -343,7 +343,7 @@ bool icd_present(struct hwgl_driver *drv, void *ctx_ptr, void *chan, uint32_t sl
 
         if (hwgpu_host_show_gladio_buffer(slot, generation, idx, seq, c->ahb[idx],
                                           c->width, c->height, p->x, p->y, c->width, c->height,
-                                          p->crop, p->swap_interval > 0, fence)) {
+                                          p->crop, p->swap_interval > 0, fence, 0)) {
             c->direct_active = true;
             if (out_direct) *out_direct = true;
             hwgpu_host_note_game_present(1);

@@ -609,7 +609,7 @@ static bool drv_present(struct hwgl_driver *drv, void *ctx_ptr, void *chan,
             t0 = zink_now_ns();
             if (hwgpu_host_show_gladio_buffer(slot, generation, idx, seq, c->ahb[idx],
                                               c->width, c->height, p->x, p->y, c->width, c->height,
-                                              p->crop, p->swap_interval > 0, fence_fd)) {
+                                              p->crop, p->swap_interval > 0, fence_fd, 0)) {
                 if (!c->direct_active)
                     LOG("channel %u: Zink direct AHB presents active (%ux%u)", slot, c->width, c->height);
                 c->direct_active = true;

@@ -163,6 +163,10 @@ void gladio_cli_free_context(void *p) {
     free(ctx);
 }
 
+void gladio_cli_set_server_fd(int fd) {
+    serverFd = fd;
+}
+
 void gladio_cli_set_current(void *p) {
     currentGLContext = (GLContext *)p;
 }
