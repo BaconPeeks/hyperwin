@@ -66,6 +66,26 @@ index 920682d..10fa3e4 100644
  static struct pipe_stream_output_target *
  zink_create_stream_output_target(struct pipe_context *pctx,
                                   struct pipe_resource *pres,
+diff --git a/src/gallium/drivers/zink/zink_program.c b/src/gallium/drivers/zink/zink_program.c
+index 61560b5..8490539 100644
+--- a/src/gallium/drivers/zink/zink_program.c
++++ b/src/gallium/drivers/zink/zink_program.c
+@@ -3107,6 +3107,7 @@ zink_set_primitive_emulation_keys(struct zink_context *ctx)
+    if (!screen->optimal_keys) {
+       lower_line_stipple = ctx->gfx_pipeline_state.rast_prim == MESA_PRIM_LINES &&
+                                 screen->driver_workarounds.no_linestipple &&
++                                !screen->driver_workarounds.no_line_gs &&
+                                 ctx->rast_state->base.line_stipple_enable &&
+                                 !ctx->num_so_targets;
+ 
+@@ -3122,6 +3123,7 @@ zink_set_primitive_emulation_keys(struct zink_context *ctx)
+ 
+       lower_line_smooth = ctx->gfx_pipeline_state.rast_prim == MESA_PRIM_LINES &&
+                           screen->driver_workarounds.no_linesmooth &&
++                          !screen->driver_workarounds.no_line_gs &&
+                           ctx->rast_state->base.line_smooth &&
+                           !ctx->num_so_targets;
+ 
 diff --git a/src/gallium/drivers/zink/zink_resource.c b/src/gallium/drivers/zink/zink_resource.c
 index 5f76edc..4f10a6d 100644
 --- a/src/gallium/drivers/zink/zink_resource.c
@@ -268,7 +288,7 @@ index 02cd1a0..4153103 100644
  }
  #endif
 diff --git a/src/gallium/drivers/zink/zink_screen.c b/src/gallium/drivers/zink/zink_screen.c
-index a099704..ec74916 100644
+index a099704..60e75da 100644
 --- a/src/gallium/drivers/zink/zink_screen.c
 +++ b/src/gallium/drivers/zink/zink_screen.c
 @@ -78,7 +78,7 @@ bool zink_tracing = false;
@@ -321,7 +341,18 @@ index a099704..ec74916 100644
     return get_device(screen, &dci);
  }
  
-@@ -3795,21 +3829,30 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
+@@ -3194,6 +3228,10 @@ init_driver_workarounds(struct zink_screen *screen)
+        */
+       screen->driver_workarounds.no_linestipple = true;
+    }
++   /* HyperWin: Arm's Mali compiler grows without bound (gigabytes, until Android kills the process) while it
++    * builds the geometry shaders that emulate line stipple and line smoothing. Those lines are drawn plain. */
++   if (screen->info.props.vendorID == 0x13B5)
++      screen->driver_workarounds.no_line_gs = true;
+ 
+    /* hardware line stipple needs a dynamic enable, since EDS3 pipelines keep the enable
+     * they were created with
+@@ -3795,21 +3833,30 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
  
     u_trace_state_init();
  
@@ -358,7 +389,7 @@ index a099704..ec74916 100644
  
     if (config) {
        driParseConfigFiles(config->options, config->options_info,
-@@ -3837,6 +3880,14 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
+@@ -3837,6 +3884,14 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
     screen->instance_info = &instance_info;
     simple_mtx_unlock(&instance_lock);
  
@@ -374,7 +405,7 @@ index a099704..ec74916 100644
        if (!screen->instance_info->have_layer_KHRONOS_validation &&
            !screen->instance_info->have_layer_LUNARG_standard_validation) {
 diff --git a/src/gallium/drivers/zink/zink_types.h b/src/gallium/drivers/zink/zink_types.h
-index 48a734b..2d208f2 100644
+index 48a734b..02e59f9 100644
 --- a/src/gallium/drivers/zink/zink_types.h
 +++ b/src/gallium/drivers/zink/zink_types.h
 @@ -28,6 +28,10 @@
@@ -388,3 +419,11 @@ index 48a734b..2d208f2 100644
  
  #include "compiler/nir/nir_defines.h"
  #include "compiler/nir/nir_shader_compiler_options.h"
+@@ -1730,6 +1734,7 @@ struct zink_screen {
+       bool always_feedback_loop_zs;
+       bool track_renderpasses;
+       bool no_linestipple;
++      bool no_line_gs;
+       bool no_linesmooth;
+       bool no_thin_rectangular_lines;
+       bool can_do_invalid_linear_modifier;
