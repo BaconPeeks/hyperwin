@@ -15,8 +15,8 @@ android {
         applicationId = "dev.hyperwin.app"
         minSdk = 34
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.1.3"
+        versionCode = 4
+        versionName = "0.1.4"
         ndk { abiFilters += "arm64-v8a" }
     }
 

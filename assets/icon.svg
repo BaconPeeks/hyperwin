@@ -1,4 +1,17 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#0891b2"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">H</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="18 18 72 72">
+  <defs>
+    <clipPath id="shape"><rect x="18" y="18" width="72" height="72" rx="16"/></clipPath>
+    <linearGradient id="g1" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="108" y2="108"><stop offset="0.0" stop-color="#090d16"/><stop offset="1.0" stop-color="#141d33"/></linearGradient>
+    <radialGradient id="g2" gradientUnits="userSpaceOnUse" cx="54" cy="54" r="42"><stop offset="0.0" stop-color="#2563eb" stop-opacity="0.278"/><stop offset="1.0" stop-color="#090d16" stop-opacity="0"/></radialGradient>
+    <linearGradient id="g3" gradientUnits="userSpaceOnUse" x1="29" y1="29" x2="43" y2="79"><stop offset="0.0" stop-color="#38bdf8"/><stop offset="1.0" stop-color="#2563eb"/></linearGradient>
+    <linearGradient id="g4" gradientUnits="userSpaceOnUse" x1="65" y1="29" x2="79" y2="79"><stop offset="0.0" stop-color="#818cf8"/><stop offset="1.0" stop-color="#4f46e5"/></linearGradient>
+    <linearGradient id="g5" gradientUnits="userSpaceOnUse" x1="36" y1="54" x2="72" y2="54"><stop offset="0.0" stop-color="#67e8f9"/><stop offset="0.5" stop-color="#f8fafc"/><stop offset="1.0" stop-color="#a5b4fc"/></linearGradient>
+  </defs>
+  <g clip-path="url(#shape)">
+    <path d="M0,0h108v108h-108z" fill="url(#g1)"/>
+    <path d="M54,12A42,42 0 1,1 54,96A42,42 0 1,1 54,12Z" fill="url(#g2)"/>
+    <path d="M30,33L42,28L42,75L30,80Z" fill="url(#g3)"/>
+    <path d="M66,33L78,28L78,75L66,80Z" fill="url(#g4)"/>
+    <path d="M36,53.5L72,44.5L72,54.5L36,63.5Z" fill="url(#g5)"/>
+  </g>
 </svg>

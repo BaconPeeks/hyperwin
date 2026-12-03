@@ -3,6 +3,7 @@ virtio-win.txt|VirtIO drivers for Windows (Red Hat)|Disk and socket drivers in W
 dxvk.txt|DXVK and DXVK-Sarek|Direct3D 8 to 11|zlib
 vkd3d-proton.txt|vkd3d-proton|Direct3D 12|LGPL 2.1
 mesa.txt|Mesa|Vulkan driver in Windows, and OpenGL through Zink|MIT
+Gladio-LGPL-2.1.txt|Gladio and Winlator's GL renderer (brunodev85)|Experimental OpenGL renderer on the phone's GLES driver|LGPL 2.1
 vulkan-loader.txt|Vulkan Loader (Khronos)|Finds the Vulkan driver in Windows|Apache 2.0
 vortek.txt|Winlator and Vortek|Vulkan compatibility layer; touch control profiles|LGPL 2.1
 fsr1.txt|FidelityFX-FSR (AMD)|FSR 1.0 EASU and RCAS shaders|MIT
