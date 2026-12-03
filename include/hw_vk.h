@@ -769,6 +769,8 @@ struct hwvk_queue_present {
     uint32_t ch;
     uint32_t fullscreen;
     uint32_t vsync;
+    uint32_t render_fence_id;  /* coalesced queue-submit completion fence, if available */
+    uint32_t render_fence_gen;
     uint32_t wait_sem_count;
     uint32_t pad;
     /* wait_sem_count * uint32_t wait_sem_ids follow */

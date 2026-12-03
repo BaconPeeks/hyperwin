@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "hw_gl.h"
@@ -96,16 +97,37 @@ struct zink_ctx {
     uint32_t width;
     uint32_t height;
     AHardwareBuffer *ahb[HWGPU_SCANOUT_BUFFERS];
+    struct pipe_resource *present_res[HWGPU_SCANOUT_BUFFERS];
     struct pipe_resource *color_res[HWGPU_SCANOUT_BUFFERS];
+    struct pipe_fence_handle *draw_fence[HWGPU_SCANOUT_BUFFERS];
     uint32_t buf_seq[HWGPU_SCANOUT_BUFFERS];
     struct pipe_resource *zs_res;
     uint32_t current_buf;
+    uint32_t next_draw_buf;
     uint32_t next_seq;
+    uint32_t current_ahb_idx;
+    uint32_t diag_frames;
+    uint32_t diag_no_buffer;
+    uint32_t diag_fence_fd_ok;
+    uint32_t diag_fence_fd_fail;
+    uint64_t diag_flush_ns;
+    uint64_t diag_copy_ns;
+    uint64_t diag_submit_ns;
+    uint64_t diag_fallback_wait_ns;
+    uint64_t diag_show_ns;
     bool have_ahb;
     bool direct_active;
+    bool current_is_ahb;
+    bool flush_deferred;
 };
 
 static _Atomic uint32_t g_drawable_id = 1;
+
+static uint64_t zink_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
 
 static enum pipe_format pick_zs_format(struct pipe_screen *screen) {
     static const enum pipe_format cands[] = {
@@ -128,6 +150,12 @@ static void free_drawable_buffers(struct pipe_screen *screen, struct zink_ctx *c
     for (uint32_t i = 0; i < HWGPU_SCANOUT_BUFFERS; i++) {
         if (c->color_res[i])
             pipe_resource_reference(&c->color_res[i], NULL);
+        if (c->present_res[i])
+            pipe_resource_reference(&c->present_res[i], NULL);
+        if (c->draw_fence[i] && screen) {
+            screen->fence_reference(screen, &c->draw_fence[i], NULL);
+            c->draw_fence[i] = NULL;
+        }
         if (c->ahb[i]) {
             AHardwareBuffer_release(c->ahb[i]);
             c->ahb[i] = NULL;
@@ -138,7 +166,10 @@ static void free_drawable_buffers(struct pipe_screen *screen, struct zink_ctx *c
         pipe_resource_reference(&c->zs_res, NULL);
     c->have_ahb = false;
     c->current_buf = 0;
+    c->next_draw_buf = 0;
     c->next_seq = 0;
+    c->current_ahb_idx = 0;
+    c->current_is_ahb = false;
     (void)screen;
 }
 
@@ -180,8 +211,8 @@ static bool alloc_drawable_buffers(struct zink_ctx *c, uint32_t width, uint32_t 
                 break;
             }
         }
-        c->color_res[i] = zink_resource_from_ahb(screen, &ctempl, c->ahb[i]);
-        if (!c->color_res[i]) {
+        c->present_res[i] = zink_resource_from_ahb(screen, &ctempl, c->ahb[i]);
+        if (!c->present_res[i]) {
             all_ahb = false;
             break;
         }
@@ -194,6 +225,16 @@ static bool alloc_drawable_buffers(struct zink_ctx *c, uint32_t width, uint32_t 
             return false;
         c->have_ahb = false;
     } else {
+        /* Keep the drawable off SurfaceFlinger's buffers. Direct presents copy the completed
+         * frame into a released AHB when one is available, then rotate this private render ring
+         * immediately so uncapped applications never wait for a display release fence. */
+        for (uint32_t i = 0; i < HWGPU_SCANOUT_BUFFERS; i++) {
+            c->color_res[i] = screen->resource_create(screen, &ctempl);
+            if (!c->color_res[i]) {
+                free_drawable_buffers(screen, c);
+                return false;
+            }
+        }
         c->have_ahb = true;
     }
 
@@ -234,7 +275,9 @@ static bool zink_drawable_validate(struct st_context *st,
         switch (statts[i]) {
         case ST_ATTACHMENT_BACK_LEFT:
         case ST_ATTACHMENT_FRONT_LEFT:
-            if (c->color_res[c->current_buf])
+            if (c->current_is_ahb && c->present_res[c->current_ahb_idx])
+                pipe_resource_reference(&out[i], c->present_res[c->current_ahb_idx]);
+            else if (c->color_res[c->current_buf])
                 pipe_resource_reference(&out[i], c->color_res[c->current_buf]);
             break;
         case ST_ATTACHMENT_DEPTH_STENCIL:
@@ -422,23 +465,41 @@ static bool drv_direct_available(struct hwgl_driver *drv, void *ctx_ptr) {
     return c && c->have_ahb && hwgpu_host_gladio_direct_available() != 0;
 }
 
-static bool output_next_buffer(struct zink_ctx *c, void *chan, uint32_t generation) {
+static void validate_draw_target(struct zink_ctx *c) {
+    p_atomic_inc(&c->drawable.stamp);
+    if (st_api_get_current() == c->st)
+        st_manager_validate_framebuffers(c->st);
+}
+
+static int find_output_buffer(struct zink_ctx *c, void *chan) {
     struct hwgpu_ctl *ctl = hwgpu_chan_ctl(chan);
-    for (;;) {
-        for (uint32_t i = 0; i < HWGPU_SCANOUT_BUFFERS; i++) {
-            const uint32_t free_seq = __atomic_load_n(&ctl->scanout_free[i], __ATOMIC_ACQUIRE);
-            if (free_seq == c->buf_seq[i] && i != c->current_buf) {
-                c->current_buf = i;
-                p_atomic_inc(&c->drawable.stamp);
-                if (st_api_get_current() == c->st)
-                    st_manager_validate_framebuffers(c->st);
-                return true;
-            }
-        }
-        if (!hwgpu_alive(ctl, generation))
-            return false;
-        usleep(1000);
+    for (uint32_t i = 0; i < HWGPU_SCANOUT_BUFFERS; i++) {
+        const uint32_t free_seq = __atomic_load_n(&ctl->scanout_free[i], __ATOMIC_ACQUIRE);
+        if (free_seq == c->buf_seq[i]) return (int)i;
     }
+    return -1;
+}
+
+static void select_next_draw_target(struct zink_ctx *c, void *chan, bool just_drew_private) {
+    if (just_drew_private)
+        c->current_buf = (c->current_buf + 1u) % HWGPU_SCANOUT_BUFFERS;
+
+    const int ahb_idx = find_output_buffer(c, chan);
+    if (ahb_idx >= 0) {
+        c->current_is_ahb = true;
+        c->current_ahb_idx = (uint32_t)ahb_idx;
+        validate_draw_target(c);
+        return;
+    }
+
+    c->current_is_ahb = false;
+    if (c->draw_fence[c->current_buf] && c->drv->screen->fence_finish)
+        c->drv->screen->fence_finish(c->drv->screen, c->st->pipe,
+                                     c->draw_fence[c->current_buf], OS_TIMEOUT_INFINITE);
+    if (c->draw_fence[c->current_buf])
+        c->drv->screen->fence_reference(c->drv->screen, &c->draw_fence[c->current_buf], NULL);
+    c->next_draw_buf = c->current_buf;
+    validate_draw_target(c);
 }
 
 static bool valid_present_geom(const struct hwgl_present_info *p, uint32_t bw, uint32_t bh) {
@@ -500,40 +561,93 @@ static bool drv_present(struct hwgl_driver *drv, void *ctx_ptr, void *chan,
                        hwgpu_host_gladio_direct_available() && valid_present_geom(p, c->width, c->height);
 
     if (want_direct) {
-        st_context_flush(c->st, 0, NULL, NULL, NULL);
-        struct pipe_resource *cur_res = c->color_res[c->current_buf];
-        zink_resource_prepare_present(c->st->pipe, cur_res);
-        struct pipe_fence_handle *fence = NULL;
-        c->st->pipe->flush(c->st->pipe, &fence, PIPE_FLUSH_FENCE_FD | PIPE_FLUSH_END_OF_FRAME);
+        struct hwgpu_ctl *ctl = hwgpu_chan_ctl(chan);
+        const bool drew_private = !c->current_is_ahb;
+        const int out_idx = c->current_is_ahb ? (int)c->current_ahb_idx : find_output_buffer(c, chan);
+        if (out_idx >= 0) {
+            const uint32_t idx = (uint32_t)out_idx;
+            struct pipe_context *pipe = c->st->pipe;
+            struct pipe_resource *src = drew_private ? c->color_res[c->current_buf] : NULL;
+            struct pipe_resource *dst = c->present_res[idx];
+            const struct pipe_box full = {0, 0, 0, (int)c->width, (int)c->height, 1};
+            uint64_t t0 = zink_now_ns();
+            st_context_flush(c->st, 0, NULL, NULL, NULL);
+            c->flush_deferred = false;
+            c->diag_flush_ns += zink_now_ns() - t0;
+            if (drew_private) {
+                t0 = zink_now_ns();
+                pipe->resource_copy_region(pipe, dst, 0, 0, 0, 0, src, 0, &full);
+                c->diag_copy_ns += zink_now_ns() - t0;
+            }
+            zink_resource_prepare_present(pipe, dst);
 
-        int fence_fd = -1;
-        if (fence) {
-            if (d->screen->fence_get_fd)
-                fence_fd = d->screen->fence_get_fd(d->screen, fence);
-            if (fence_fd < 0 && d->screen->fence_finish)
-                d->screen->fence_finish(d->screen, c->st->pipe, fence, OS_TIMEOUT_INFINITE);
-            d->screen->fence_reference(d->screen, &fence, NULL);
-        }
+            struct pipe_fence_handle *fence = NULL;
+            t0 = zink_now_ns();
+            pipe->flush(pipe, &fence, PIPE_FLUSH_FENCE_FD | PIPE_FLUSH_END_OF_FRAME);
+            c->diag_submit_ns += zink_now_ns() - t0;
+            int fence_fd = -1;
+            if (fence) {
+                if (d->screen->fence_get_fd)
+                    fence_fd = d->screen->fence_get_fd(d->screen, fence);
+                if (fence_fd >= 0) c->diag_fence_fd_ok++;
+                else {
+                    c->diag_fence_fd_fail++;
+                    t0 = zink_now_ns();
+                    if (d->screen->fence_finish)
+                        d->screen->fence_finish(d->screen, pipe, fence, OS_TIMEOUT_INFINITE);
+                    c->diag_fallback_wait_ns += zink_now_ns() - t0;
+                }
+                if (drew_private)
+                    c->draw_fence[c->current_buf] = fence;
+                else
+                    d->screen->fence_reference(d->screen, &fence, NULL);
+            }
 
-        const uint32_t idx = c->current_buf;
-        uint32_t seq = ++c->next_seq;
-        if (!seq) seq = ++c->next_seq;
-        c->buf_seq[idx] = seq;
-
-        if (hwgpu_host_show_gladio_buffer(slot, generation, idx, seq, c->ahb[idx],
-                                          c->width, c->height, p->x, p->y, c->width, c->height,
-                                          p->crop, p->swap_interval > 0, fence_fd)) {
-            if (!c->direct_active)
-                LOG("channel %u: Zink direct AHB presents active (%ux%u)", slot, c->width, c->height);
-            c->direct_active = true;
-            if (out_direct) *out_direct = true;
-            hwgpu_host_note_game_present(1);
-            ok = output_next_buffer(c, chan, generation);
-            goto after_present;
+            uint32_t seq = ++c->next_seq;
+            if (!seq) seq = ++c->next_seq;
+            c->buf_seq[idx] = seq;
+            t0 = zink_now_ns();
+            if (hwgpu_host_show_gladio_buffer(slot, generation, idx, seq, c->ahb[idx],
+                                              c->width, c->height, p->x, p->y, c->width, c->height,
+                                              p->crop, p->swap_interval > 0, fence_fd)) {
+                if (!c->direct_active)
+                    LOG("channel %u: Zink direct AHB presents active (%ux%u)", slot, c->width, c->height);
+                c->direct_active = true;
+                if (out_direct) *out_direct = true;
+            } else {
+                __atomic_store_n(&ctl->scanout_free[idx], seq, __ATOMIC_RELEASE);
+                c->direct_active = false;
+                LOG("channel %u: Zink direct present rejected; falling back", slot);
+            }
+            c->diag_show_ns += zink_now_ns() - t0;
         } else {
-            __atomic_store_n(&hwgpu_chan_ctl(chan)->scanout_free[idx], seq, __ATOMIC_RELEASE);
-            c->direct_active = false;
-            LOG("channel %u: Zink direct present rejected; falling back", slot);
+            /* All composer buffers are in use. Keep rendering on the private drawable and drop
+             * this scanout copy; the next released AHB will receive a newer complete frame. */
+            st_context_flush(c->st, 0, NULL, NULL, NULL);
+            struct pipe_fence_handle *fence = NULL;
+            c->st->pipe->flush(c->st->pipe, &fence, PIPE_FLUSH_END_OF_FRAME);
+            c->draw_fence[c->current_buf] = fence;
+            c->diag_no_buffer++;
+            if (out_direct) *out_direct = true;
+        }
+        if (++c->diag_frames == 240) {
+            LOG("channel %u: direct-present240 avg us flush=%llu copy=%llu submit=%llu fence_wait=%llu show=%llu no_buffer=%u fence_fd=%u/%u",
+                slot,
+                (unsigned long long)(c->diag_flush_ns / 240 / 1000),
+                (unsigned long long)(c->diag_copy_ns / 240 / 1000),
+                (unsigned long long)(c->diag_submit_ns / 240 / 1000),
+                (unsigned long long)(c->diag_fallback_wait_ns / 1000),
+                (unsigned long long)(c->diag_show_ns / 240 / 1000),
+                c->diag_no_buffer, c->diag_fence_fd_ok, c->diag_fence_fd_fail);
+            c->diag_frames = 0;
+            c->diag_no_buffer = c->diag_fence_fd_ok = c->diag_fence_fd_fail = 0;
+            c->diag_flush_ns = c->diag_copy_ns = c->diag_submit_ns = 0;
+            c->diag_fallback_wait_ns = c->diag_show_ns = 0;
+        }
+        if (c->direct_active || out_idx < 0) {
+            hwgpu_host_note_game_present(1);
+            select_next_draw_target(c, chan, drew_private);
+            goto after_present;
         }
     }
 
@@ -541,12 +655,24 @@ static bool drv_present(struct hwgl_driver *drv, void *ctx_ptr, void *chan,
         hwgpu_host_hide_game_buffer(slot);
         c->direct_active = false;
     }
-    if (d->p_glFlush) d->p_glFlush();
+    if (d->p_glFlush) {
+        d->p_glFlush();
+        c->flush_deferred = false;
+    }
     if (readback_rgba) {
         readback_default_fb(d, c->width, c->height, p->width, p->height, readback_rgba);
         hwgpu_host_note_game_present(1);
     }
     hwgpu_host_pace_vsync(slot, p->swap_interval > 0);
+    if (c->current_is_ahb) {
+        c->current_is_ahb = false;
+        if (c->draw_fence[c->current_buf] && d->screen->fence_finish)
+            d->screen->fence_finish(d->screen, c->st->pipe,
+                                    c->draw_fence[c->current_buf], OS_TIMEOUT_INFINITE);
+        if (c->draw_fence[c->current_buf])
+            d->screen->fence_reference(d->screen, &c->draw_fence[c->current_buf], NULL);
+        validate_draw_target(c);
+    }
 
 after_present:
     if (ok && p->width && p->height && (p->width != c->width || p->height != c->height))
@@ -556,7 +682,22 @@ after_present:
 
 static void drv_on_context_flush(struct hwgl_driver *drv, void *ctx_ptr) {
     (void)drv;
-    (void)ctx_ptr;
+    struct zink_ctx *c = (struct zink_ctx *)ctx_ptr;
+    if (!c || !c->flush_deferred || !c->st) return;
+    st_context_flush(c->st, 0, NULL, NULL, NULL);
+    struct pipe_fence_handle *fence = NULL;
+    c->st->pipe->flush(c->st->pipe, &fence, 0);
+    if (fence && c->drv->screen->fence_reference)
+        c->drv->screen->fence_reference(c->drv->screen, &fence, NULL);
+    c->flush_deferred = false;
+}
+
+static bool drv_defer_explicit_flush(struct hwgl_driver *drv, void *ctx_ptr) {
+    (void)drv;
+    struct zink_ctx *c = (struct zink_ctx *)ctx_ptr;
+    if (!c || !c->direct_active) return false;
+    c->flush_deferred = true;
+    return true;
 }
 
 static const struct hwgl_driver_ops kZinkOps = {
@@ -571,6 +712,7 @@ static const struct hwgl_driver_ops kZinkOps = {
     .direct_available = drv_direct_available,
     .present = drv_present,
     .on_context_flush = drv_on_context_flush,
+    .defer_explicit_flush = drv_defer_explicit_flush,
 };
 
 __attribute__((visibility("default")))

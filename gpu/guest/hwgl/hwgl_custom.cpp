@@ -10,6 +10,53 @@ namespace {
 static SRWLOCK g_warn_lock = SRWLOCK_INIT;
 static std::unordered_set<std::string> g_warned_unsup;
 
+struct HwGlModuleRange {
+    uintptr_t first;
+    uintptr_t last;
+};
+
+static HwGlModuleRange hwgl_module_range(const char *name) {
+    HMODULE module = GetModuleHandleA(name);
+    if (!module) return {};
+    const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(module);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return {};
+    const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(
+        reinterpret_cast<const uint8_t *>(module) + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || !nt->OptionalHeader.SizeOfImage) return {};
+    uintptr_t first = reinterpret_cast<uintptr_t>(module);
+    return {first, first + nt->OptionalHeader.SizeOfImage};
+}
+
+static bool hwgl_in_module(const void *address, const HwGlModuleRange &range) {
+    uintptr_t p = reinterpret_cast<uintptr_t>(address);
+    return range.first && p >= range.first && p < range.last;
+}
+
+/* Windows' OpenGL32 SwapBuffers wrapper calls the ICD's glFinish through GDI before
+ * DrvSwapBuffers. For a direct, uncapped present, the following ordered present is the
+ * completion boundary: the host executes all queued GL work before handing that frame to
+ * Vulkan/scanout. Keep explicit application glFinish calls synchronous by identifying the
+ * wrapper's OpenGL32 -> GDI stack, rather than weakening Finish globally. */
+static bool hwgl_is_swap_wrapper_finish(void) {
+    static const HwGlModuleRange gl32 = hwgl_module_range("opengl32.dll");
+    static const HwGlModuleRange gdi = hwgl_module_range("gdi32full.dll");
+    static const HwGlModuleRange gdi_legacy = hwgl_module_range("gdi32.dll");
+    if (!gl32.first || (!gdi.first && !gdi_legacy.first)) return false;
+
+    void *frames[10]{};
+    USHORT count = CaptureStackBackTrace(0, 10, frames, nullptr);
+    bool seen_gl32 = false;
+    for (USHORT i = 0; i < count; ++i) {
+        if (hwgl_in_module(frames[i], gl32)) {
+            seen_gl32 = true;
+        } else if (seen_gl32 && (hwgl_in_module(frames[i], gdi) ||
+                                 hwgl_in_module(frames[i], gdi_legacy))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void put_wire_upload(HwGlWriter &w, bool is_pbo, const void *ptr, uint64_t bytes) {
     if (is_pbo) {
         w.write(uint32_t(HWGL_PTR_OFFSET));
@@ -213,12 +260,14 @@ void hwgl_custom_Flush(void) {
     HwGlWriter w;
     hwgl_begin_call(w, ctx->ctx_id, HWGL_FN_Flush, 0);
     hwgl_send_async_call(ctx, w);
-    hwgl_flush_batch();
+    // A direct frame's following SwapBuffers flushes this batch together with its present.
+    if (!ctx->direct_present) hwgl_flush_batch();
 }
 
 void hwgl_custom_Finish(void) {
     HwGlContext *ctx = hwgl_current_ctx();
     if (!ctx) return;
+    if (ctx->direct_present && ctx->swap_interval == 0 && hwgl_is_swap_wrapper_finish()) return;
     HwGlWriter w;
     hwgl_begin_call(w, ctx->ctx_id, HWGL_FN_Finish, 1);
     uint64_t ret_bits = 0;

@@ -7,7 +7,7 @@ Class       = Display
 ClassGuid   = {4D36E968-E325-11CE-BFC1-08002BE10318}
 Provider    = %Mfg%
 CatalogFile = hwgpuw.cat
-DriverVer   = 11/28/2026,1.2.14245.29880
+DriverVer   = 11/28/2026,1.2.45885.64194
 PnpLockdown = 1
 
 [DestinationDirs]

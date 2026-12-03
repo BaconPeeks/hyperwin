@@ -520,7 +520,27 @@ static inline int hwgpu_window_fills_screen(HWND wnd)
     HWND root = wnd ? GetAncestor(wnd, GA_ROOT) : NULL;
     HWND fg = GetForegroundWindow();
     if (!fg || (fg != wnd && fg != root)) return 0;
-    return hwgpu_window_covers_screen(wnd);
+    /* Present is often called hundreds of times between window-manager changes. Checking every
+     * HWND above a fullscreen window (including DWM cloaking state) on each frame serialized the
+     * guest present path. The fullscreen watcher independently rechecks at 16 ms, so reuse this
+     * thread's result briefly while still checking focus on every call. */
+#ifdef __cplusplus
+    static thread_local HWND cached_root;
+    static thread_local ULONGLONG cached_at;
+    static thread_local int cached_covers;
+#else
+    static _Thread_local HWND cached_root;
+    static _Thread_local ULONGLONG cached_at;
+    static _Thread_local int cached_covers;
+#endif
+    const ULONGLONG now = GetTickCount64();
+    if (root && root == cached_root && now - cached_at < 8)
+        return cached_covers;
+    const int covers = hwgpu_window_covers_screen(wnd);
+    cached_root = root;
+    cached_at = now;
+    cached_covers = covers;
+    return covers;
 }
 
 /* A windowed program whose client area is showing: the phone may show its frames on a layer of their

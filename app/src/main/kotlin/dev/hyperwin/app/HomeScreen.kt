@@ -204,8 +204,8 @@ class HomeScreen(
         val fast = Ui.switchRow(ctx, "Use the fastest cores for games",
             "Pins Windows' frame thread to the fastest CPU core and DXVK/driver graphics workers to middle cores. Can help when the phone is limiting, but uses more power. Pauses while hot or in Battery mode. Works at once.",
             HwGpu.fastCores(ctx)) { on -> HwGpu.setFastCores(ctx, on) }.keepVisibleWhenCollapsed()
-        val fastSubmit = Ui.switchRow(ctx, "Pin DXVK submit thread to fastest core (experimental)",
-            "Separately pins only DXVK's GPU-submit worker to the fastest detected CPU core. May help CPU-limited games, but can use more power. Pauses while hot or in Battery mode. Off by default.",
+        val fastSubmit = Ui.switchRow(ctx, "Pin Vulkan/DXVK submit thread to fastest core (experimental)",
+            "Pins the host Vulkan service thread and DXVK's GPU-submit worker to the fastest detected CPU core. May help CPU-limited games, but can use more power. Pauses while hot or in Battery mode. Off by default.",
             HwGpu.fastSubmitCore(ctx)) { on -> HwGpu.setFastSubmitCore(ctx, on) }.keepVisibleWhenCollapsed()
         return Ui.section(ctx, "Display", row, vsync, cool, fast, fastSubmit)
     }

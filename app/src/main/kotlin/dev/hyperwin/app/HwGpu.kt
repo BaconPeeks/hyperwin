@@ -431,12 +431,12 @@ object HwGpu {
 
     const val FAST_SUBMIT_CORE = "fastSubmitCore"
 
-    /** Experimental: pins DXVK's vkQueueSubmit worker to the device's fastest CPU core. */
+    /** Experimental: pins native Vulkan's channel thread and DXVK's vkQueueSubmit worker to the fastest CPU core. */
     fun fastSubmitCore(ctx: Context) = prefs(ctx).getBoolean(FAST_SUBMIT_CORE, false)
 
     fun setFastSubmitCore(ctx: Context, on: Boolean) {
         prefs(ctx).edit().putBoolean(FAST_SUBMIT_CORE, on).apply()
-        games.send(GpuService.SET_SUBMIT_PIN, Bundle().apply { putBoolean("pin", on) })
+        for (r in renderers) r.send(GpuService.SET_SUBMIT_PIN, Bundle().apply { putBoolean("pin", on) })
     }
 
     @Volatile private var hudMode = 0
@@ -557,7 +557,7 @@ object HwGpu {
                     putBoolean("windowsLocked", windowsLocked)
                     putBoolean("vsync", vsync(c))
                     putBoolean("pin", games && fastCores(c))
-                    putBoolean("submitPin", games && fastSubmitCore(c))
+                    putBoolean("submitPin", fastSubmitCore(c))
                     putInt("hud", hudMode)
                 })
                 introduce()

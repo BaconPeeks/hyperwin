@@ -121,6 +121,11 @@ struct HwGlHostCtx {
     bool restore_ebo_after_draw = false;
     GLuint saved_ebo = 0;
     uint32_t next_sync = 1;
+    uint32_t diag_present_frames = 0;
+    uint32_t diag_flush_calls = 0;
+    uint32_t diag_finish_calls = 0;
+    uint32_t diag_client_wait_calls = 0;
+    uint32_t diag_wait_calls = 0;
     std::unordered_map<uint32_t, GLsync> syncs;
 
     HwGlHostCtx() {
@@ -643,12 +648,16 @@ static bool hwgl_host_custom_call(HwGlHostCtx *ctx, void *const *procs, uint32_t
         /* Flush / Finish / Error / Sync                                      */
         /* ------------------------------------------------------------------ */
         case HWGL_FN_Flush:
+            ctx->diag_flush_calls++;
             if (g_drv.drv && g_drv.drv->ops->on_context_flush)
                 g_drv.drv->ops->on_context_flush(g_drv.drv, ctx->drv_ctx);
-            if (fn_ptr) reinterpret_cast<void (APIENTRY *)(void)>(fn_ptr)();
+            if (fn_ptr && !(g_drv.drv && g_drv.drv->ops->defer_explicit_flush &&
+                            g_drv.drv->ops->defer_explicit_flush(g_drv.drv, ctx->drv_ctx)))
+                reinterpret_cast<void (APIENTRY *)(void)>(fn_ptr)();
             return true;
 
         case HWGL_FN_Finish:
+            ctx->diag_finish_calls++;
             if (g_drv.drv && g_drv.drv->ops->on_context_flush)
                 g_drv.drv->ops->on_context_flush(g_drv.drv, ctx->drv_ctx);
             if (fn_ptr) reinterpret_cast<void (APIENTRY *)(void)>(fn_ptr)();
@@ -691,10 +700,13 @@ static bool hwgl_host_custom_call(HwGlHostCtx *ctx, void *const *procs, uint32_t
         }
 
         case HWGL_FN_ClientWaitSync: {
+            ctx->diag_client_wait_calls++;
             uint32_t sid = 0, flags = 0;
             uint64_t timeout = 0;
             if (!r.read(sid) || !r.read(flags) || !r.read(timeout)) return false;
             want_reply = true;
+            if (g_drv.drv && g_drv.drv->ops->on_context_flush)
+                g_drv.drv->ops->on_context_flush(g_drv.drv, ctx->drv_ctx);
             GLsync s = ctx->lookup_sync(sid);
             if (fn_ptr && s) {
                 ret_bits = reinterpret_cast<GLenum (APIENTRY *)(GLsync, GLbitfield, GLuint64)>(fn_ptr)(
@@ -706,9 +718,12 @@ static bool hwgl_host_custom_call(HwGlHostCtx *ctx, void *const *procs, uint32_t
         }
 
         case HWGL_FN_WaitSync: {
+            ctx->diag_wait_calls++;
             uint32_t sid = 0, flags = 0;
             uint64_t timeout = 0;
             if (!r.read(sid) || !r.read(flags) || !r.read(timeout)) return false;
+            if (g_drv.drv && g_drv.drv->ops->on_context_flush)
+                g_drv.drv->ops->on_context_flush(g_drv.drv, ctx->drv_ctx);
             GLsync s = ctx->lookup_sync(sid);
             if (fn_ptr && s) {
                 reinterpret_cast<void (APIENTRY *)(GLsync, GLbitfield, GLuint64)>(fn_ptr)(s, flags, timeout);
@@ -3017,12 +3032,20 @@ static bool dispatch_single_msg(ChannelState &cs, const hwgl_msg &hdr, const uin
             if (msg_len < sizeof(hwgl_present)) return false;
             hwgl_present req{};
             memcpy(&req, msg, sizeof(req));
+            const bool want_reply = (hdr.flags & HWGL_FLAG_SYNC) != 0;
             HwGlHostCtx *hc = cs.ensure_current(req.ctx_id);
             hwgl_present_reply rep{};
             if (!hc) {
                 rep.status = -1;
-                return send_msg(cs.chan, cs.generation, HWGL_OP_PRESENT, hdr.seq, -1, 0u,
-                                &rep, sizeof(rep), nullptr, 0u);
+                return want_reply ? send_msg(cs.chan, cs.generation, HWGL_OP_PRESENT, hdr.seq, -1, 0u,
+                                             &rep, sizeof(rep), nullptr, 0u) : true;
+            }
+            if (++hc->diag_present_frames >= 240) {
+                LOGI("channel %u: calls/240 presents glFlush=%u glFinish=%u clientWaitSync=%u waitSync=%u",
+                     cs.slot, hc->diag_flush_calls, hc->diag_finish_calls,
+                     hc->diag_client_wait_calls, hc->diag_wait_calls);
+                hc->diag_present_frames = hc->diag_flush_calls = hc->diag_finish_calls = 0;
+                hc->diag_client_wait_calls = hc->diag_wait_calls = 0;
             }
             struct hwgl_present_info pi{};
             pi.x = req.x;
@@ -3043,6 +3066,12 @@ static bool dispatch_single_msg(ChannelState &cs, const hwgl_msg &hdr, const uin
                     return false;
             }
             if (!was_direct) {
+                // An asynchronous present is only valid for a direct surface. Never fall back to
+                // a large readback whose reply the guest intentionally will not wait for.
+                if (!want_reply) {
+                    LOGW("async present was not direct (channel %u)", cs.slot);
+                    return true;
+                }
                 pi.flags &= ~uint32_t(HWGL_PRESENT_DIRECT_WINDOW);
                 pi.flags |= HWGL_PRESENT_READBACK;
                 uint64_t rbytes = uint64_t(pi.width) * pi.height * 4ull;
@@ -3060,8 +3089,8 @@ static bool dispatch_single_msg(ChannelState &cs, const hwgl_msg &hdr, const uin
             rep.width = pi.width;
             rep.height = pi.height;
             rep.data_bytes = uint32_t(readback.size());
-            return send_msg(cs.chan, cs.generation, HWGL_OP_PRESENT, hdr.seq, 0, 0u,
-                            &rep, sizeof(rep), readback.data(), readback.size());
+            return want_reply ? send_msg(cs.chan, cs.generation, HWGL_OP_PRESENT, hdr.seq, 0, 0u,
+                                         &rep, sizeof(rep), readback.data(), readback.size()) : true;
         }
 
         case HWGL_OP_BATCH: {

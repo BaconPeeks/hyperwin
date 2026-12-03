@@ -10,7 +10,7 @@ Class       = Display
 ClassGuid   = {4D36E968-E325-11CE-BFC1-08002BE10318}
 Provider    = %Mfg%
 CatalogFile = hwtriton.cat
-DriverVer   = 11/26/2026,0.1.60764.21683
+DriverVer   = 11/26/2026,0.1.12339.28334
 PnpLockdown = 1
 
 [DestinationDirs]

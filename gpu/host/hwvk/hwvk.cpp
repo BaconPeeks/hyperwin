@@ -13,6 +13,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/prctl.h>
+#include <pthread.h>
 
 #include <algorithm>
 #include <atomic>
@@ -188,6 +190,8 @@ struct SwapchainImg {
     uint32_t client_img_id = 0;
     VkFence fence = VK_NULL_HANDLE;
     bool in_flight = false;
+    uint32_t render_fence_id = 0;
+    uint32_t render_fence_gen = 0;
 };
 
 struct Swapchain {
@@ -204,8 +208,23 @@ struct ActiveFence {
     VkDevice dev;
     PFN_vkGetFenceStatus getStatus;
     VkFence vk;
+    uint32_t id;
     uint32_t slot;
     uint32_t gen;
+    uint64_t submit_ns;
+};
+
+struct PendingPresent {
+    uint32_t dev_id = 0;
+    uint32_t swap_id = 0;
+    uint32_t image_idx = 0;
+    void* ahb = nullptr;
+    uint32_t width = 0, height = 0;
+    int32_t x = 0, y = 0;
+    uint32_t cw = 0, ch = 0;
+    uint32_t slot = 0, generation = 0;
+    uint32_t render_fence_id = 0, render_fence_gen = 0;
+    bool fullscreen = false, vsync = false;
 };
 
 struct Dev {
@@ -470,9 +489,14 @@ struct Chan {
     uint64_t fence_off = 0;
     uint64_t fence_size = 0;
     std::vector<ActiveFence> active_fences;
+    std::vector<PendingPresent> pending_presents;
+    std::unordered_map<uint32_t, uint32_t> completed_fence_gens;
     uint64_t stat_submits = 0, stat_presents = 0, stat_fences = 0, stat_mem_wr = 0, stat_mem_rd = 0;
     uint64_t stat_mem_wr_bytes = 0, stat_mem_rd_bytes = 0;
     uint64_t stat_submit_ns = 0, stat_present_ns = 0, stat_fence_ns = 0, stat_mem_wr_ns = 0, stat_mem_rd_ns = 0;
+    uint64_t stat_submit_driver_ns = 0, stat_submit_poll_ns = 0;
+    uint64_t stat_present_wait_ns = 0, stat_present_submit_ns = 0;
+    uint64_t stat_active_fence_ns = 0, stat_active_fence_count = 0;
 
     VkInstance inst = VK_NULL_HANDLE;
     VkPhysicalDevice pd = VK_NULL_HANDLE;
@@ -496,6 +520,9 @@ struct Chan {
     std::unordered_map<uint32_t, std::unique_ptr<Dev>> devs;
 
     ~Chan() {
+        for (auto& p : pending_presents)
+            if (p.ahb) AHardwareBuffer_release(static_cast<AHardwareBuffer*>(p.ahb));
+        pending_presents.clear();
         if (presented) hwgpu_host_hide_game_buffer(slot);
         devs.clear();
         if (stage_ptr) hwgpu_host_heap_free(stage_ptr);
@@ -515,12 +542,110 @@ struct Chan {
         for (size_t i = 0; i < active_fences.size(); ) {
             const auto& af = active_fences[i];
             if (af.getStatus(af.dev, af.vk) == VK_SUCCESS) {
+                stat_active_fence_ns += now_ns() - af.submit_ns;
+                ++stat_active_fence_count;
+                completed_fence_gens[af.id] = af.gen;
                 set_fence_slot(af.slot, af.gen);
                 active_fences[i] = active_fences.back();
                 active_fences.pop_back();
             } else {
                 i++;
             }
+        }
+    }
+
+    void deliver_present(size_t index) {
+        PendingPresent p = pending_presents[index];
+        pending_presents.erase(pending_presents.begin() + index);
+        Dev* d = find_dev(p.dev_id);
+        if (d) {
+            auto it = d->swaps.find(p.swap_id);
+            if (it != d->swaps.end()) {
+                it->second->last_show_ns = now_ns();
+                if (p.image_idx < it->second->imgs.size()) {
+                    SwapchainImg& si = it->second->imgs[p.image_idx];
+                    if (!p.render_fence_id ||
+                        (si.render_fence_id == p.render_fence_id && si.render_fence_gen == p.render_fence_gen))
+                        si.in_flight = false;
+                }
+            }
+        }
+        if (p.fullscreen)
+            hwgpu_host_show_game_buffer(p.slot, p.generation, p.ahb, p.width, p.height, int(p.vsync));
+        else
+            hwgpu_host_show_window_buffer(p.slot, p.ahb, p.width, p.height, p.x, p.y,
+                                          p.cw ? p.cw : p.width, p.ch ? p.ch : p.height, nullptr, int(p.vsync));
+        if (p.ahb) AHardwareBuffer_release(static_cast<AHardwareBuffer*>(p.ahb));
+    }
+
+    void poll_pending_presents() {
+        for (size_t i = 0; i < pending_presents.size();) {
+            const PendingPresent& p = pending_presents[i];
+            Dev* d = find_dev(p.dev_id);
+            VkResult ready = VK_ERROR_DEVICE_LOST;
+            if (d) {
+                auto it = d->swaps.find(p.swap_id);
+                if (it != d->swaps.end() && p.image_idx < it->second->imgs.size()) {
+                    SwapchainImg& si = it->second->imgs[p.image_idx];
+                    if (p.render_fence_id) {
+                        auto done = completed_fence_gens.find(p.render_fence_id);
+                        ready = done != completed_fence_gens.end() && done->second == p.render_fence_gen
+                                    ? VK_SUCCESS : VK_NOT_READY;
+                    } else {
+                        ready = d->GetFenceStatus(d->vk, si.fence);
+                    }
+                }
+            }
+            if (ready == VK_SUCCESS) deliver_present(i);
+            else if (ready != VK_NOT_READY) {
+                if (pending_presents[i].ahb)
+                    AHardwareBuffer_release(static_cast<AHardwareBuffer*>(pending_presents[i].ahb));
+                pending_presents.erase(pending_presents.begin() + i);
+            } else i++;
+        }
+    }
+
+    void deliver_image_present(uint32_t dev_id, uint32_t swap_id, uint32_t image_idx) {
+        for (size_t i = 0; i < pending_presents.size(); ++i) {
+            const auto& p = pending_presents[i];
+            if (p.dev_id != dev_id || p.swap_id != swap_id || p.image_idx != image_idx) continue;
+            Dev* d = find_dev(dev_id);
+            if (d) {
+                bool ready = false;
+                if (p.render_fence_id) {
+                    auto done = completed_fence_gens.find(p.render_fence_id);
+                    ready = done != completed_fence_gens.end() && done->second == p.render_fence_gen;
+                } else {
+                    ready = d->GetFenceStatus(d->vk, d->swaps[swap_id]->imgs[image_idx].fence) == VK_SUCCESS;
+                }
+                if (ready) deliver_present(i);
+            }
+            return;
+        }
+    }
+
+    void drain_swapchain_presents(uint32_t dev_id, uint32_t swap_id) {
+        Dev* d = find_dev(dev_id);
+        if (d) {
+            auto it = d->swaps.find(swap_id);
+            if (it != d->swaps.end()) {
+                bool wait_idle = false;
+                for (const auto& si : it->second->imgs) wait_idle |= si.in_flight && si.render_fence_id;
+                if (wait_idle && d->DeviceWaitIdle) {
+                    d->DeviceWaitIdle(d->vk);
+                    poll_active_fences();
+                }
+                for (auto& si : it->second->imgs) {
+                    if (!si.in_flight) continue;
+                    if (!si.render_fence_id)
+                        d->WaitForFences(d->vk, 1, &si.fence, VK_TRUE, UINT64_MAX);
+                }
+            }
+        }
+        for (size_t i = 0; i < pending_presents.size();) {
+            if (pending_presents[i].dev_id == dev_id && pending_presents[i].swap_id == swap_id)
+                deliver_present(i);
+            else i++;
         }
     }
 
@@ -1540,9 +1665,11 @@ static bool handle_queue_present(Chan& c, const uint8_t* payload, size_t len) {
     Reader r(payload, len);
     uint32_t dev_id = 0, q_id = 0, swap_id = 0, idx = 0, cw = 0, ch = 0, fs = 0, vsync = 0, ws_n = 0, pad = 0;
     int32_t x = 0, y = 0;
+    uint32_t render_fence_id = 0, render_fence_gen = 0;
     if (!r.read(dev_id) || !r.read(q_id) || !r.read(swap_id) || !r.read(idx) ||
         !r.read(x) || !r.read(y) || !r.read(cw) || !r.read(ch) ||
-        !r.read(fs) || !r.read(vsync) || !r.read(ws_n) || !r.read(pad)) return false;
+        !r.read(fs) || !r.read(vsync) || !r.read(render_fence_id) || !r.read(render_fence_gen) ||
+        !r.read(ws_n) || !r.read(pad)) return false;
 
     Dev* d = c.find_dev(dev_id);
     if (!d) return true;
@@ -1562,9 +1689,30 @@ static bool handle_queue_present(Chan& c, const uint8_t* payload, size_t len) {
     SwapchainImg& si = sc->imgs[idx];
     uint64_t pt0 = now_ns();
     if (si.in_flight) {
-        d->WaitForFences(d->vk, 1, &si.fence, VK_TRUE, 2000000000ull);
-        d->ResetFences(d->vk, 1, &si.fence);
+        const uint64_t wait_t0 = now_ns();
+        VkResult wr = VK_SUCCESS;
+        if (si.render_fence_id) {
+            auto done = c.completed_fence_gens.find(si.render_fence_id);
+            if (done == c.completed_fence_gens.end() || done->second != si.render_fence_gen) {
+                auto fit = d->fences.find(si.render_fence_id);
+                c.poll_active_fences();
+                done = c.completed_fence_gens.find(si.render_fence_id);
+                if (done == c.completed_fence_gens.end() || done->second != si.render_fence_gen) {
+                    if (fit == d->fences.end()) return true;
+                    wr = d->WaitForFences(d->vk, 1, &fit->second, VK_TRUE, 2000000000ull);
+                    if (wr == VK_SUCCESS) c.completed_fence_gens[si.render_fence_id] = si.render_fence_gen;
+                }
+            }
+        } else {
+            wr = d->WaitForFences(d->vk, 1, &si.fence, VK_TRUE, 2000000000ull);
+        }
+        c.stat_present_wait_ns += now_ns() - wait_t0;
+        if (wr != VK_SUCCESS) return true;
+        c.deliver_image_present(dev_id, swap_id, idx);
+        if (!si.render_fence_id) d->ResetFences(d->vk, 1, &si.fence);
         si.in_flight = false;
+        si.render_fence_id = 0;
+        si.render_fence_gen = 0;
     }
 
     const uint64_t now = now_ns();
@@ -1579,6 +1727,7 @@ static bool handle_queue_present(Chan& c, const uint8_t* payload, size_t len) {
         return true;
     }
 
+    const bool coalesced_render_fence = !sc->needs_blit && render_fence_id && render_fence_gen && !ws_n;
     if (sc->needs_blit && !coalesce_skip) {
         VkCommandBuffer cb = sc->blit_cb;
         d->ResetCommandBuffer(cb, 0);
@@ -1637,15 +1786,19 @@ static bool handle_queue_present(Chan& c, const uint8_t* payload, size_t len) {
         sub.pWaitDstStageMask = wait_stages.data();
         sub.commandBufferCount = 1;
         sub.pCommandBuffers = &cb;
+        const uint64_t submit_t0 = now_ns();
         d->QueueSubmit(q, 1, &sub, si.fence);
+        c.stat_present_submit_ns += now_ns() - submit_t0;
         si.in_flight = true;
-    } else if (ws_n || !coalesce_skip) {
+    } else if (!coalesced_render_fence && (ws_n || !coalesce_skip)) {
         VkSubmitInfo sub{};
         sub.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         sub.waitSemaphoreCount = ws_n;
         sub.pWaitSemaphores = wait_sems.data();
         sub.pWaitDstStageMask = wait_stages.data();
+        const uint64_t submit_t0 = now_ns();
         d->QueueSubmit(q, 1, &sub, si.fence);
+        c.stat_present_submit_ns += now_ns() - submit_t0;
         si.in_flight = true;
     }
 
@@ -1653,19 +1806,19 @@ static bool handle_queue_present(Chan& c, const uint8_t* payload, size_t len) {
     c.stat_presents++;
     hwgpu_host_note_game_present(20);
     if (!coalesce_skip) {
-        if (si.in_flight) {
-            d->WaitForFences(d->vk, 1, &si.fence, VK_TRUE, 2000000000ull);
-            d->ResetFences(d->vk, 1, &si.fence);
-            si.in_flight = false;
-        }
-        sc->last_show_ns = now;
-        if (fs) {
-            hwgpu_host_show_game_buffer(c.slot, c.gen, si.ahb, sc->width, sc->height, int(vsync));
-        } else {
-            hwgpu_host_show_window_buffer(c.slot, si.ahb, sc->width, sc->height, x, y, cw ? cw : sc->width, ch ? ch : sc->height, nullptr, int(vsync));
+        AHardwareBuffer_acquire(si.ahb);
+        c.pending_presents.push_back(PendingPresent{dev_id, swap_id, idx, si.ahb,
+            sc->width, sc->height, x, y, cw, ch, c.slot, c.gen,
+            coalesced_render_fence ? render_fence_id : 0u,
+            coalesced_render_fence ? render_fence_gen : 0u, fs != 0, vsync != 0});
+        if (coalesced_render_fence) {
+            si.in_flight = true;
+            si.render_fence_id = render_fence_id;
+            si.render_fence_gen = render_fence_gen;
         }
     }
     c.poll_active_fences();
+    c.poll_pending_presents();
     c.stat_present_ns += now_ns() - pt0;
     return true;
 }
@@ -3084,18 +3237,22 @@ static bool dispatch(Chan& c, const hwvk_msg& hdr, const uint8_t* payload, size_
                 uint64_t t0 = now_ns();
                 VkFence f = fence_id ? d->fences[fence_id] : VK_NULL_HANDLE;
                 VkResult vr = d->QueueSubmit(d->queues[q_id], sub_n, subs.data(), f);
+                c.stat_submit_driver_ns += now_ns() - t0;
                 if (vr != VK_SUCCESS) LOGW("vkQueueSubmit failed: %d", vr);
                 if (f && fence_gen && d->fence_slots.count(fence_id)) {
                     uint32_t fslot = d->fence_slots[fence_id];
                     if (fslot < 1024u) {
                         if (d->GetFenceStatus(d->vk, f) == VK_SUCCESS) {
+                            c.completed_fence_gens[fence_id] = fence_gen;
                             c.set_fence_slot(fslot, fence_gen);
                         } else {
-                            c.active_fences.push_back({d->vk, d->GetFenceStatus, f, fslot, fence_gen});
+                            c.active_fences.push_back({d->vk, d->GetFenceStatus, f, fence_id, fslot, fence_gen, now_ns()});
                         }
                     }
                 }
+                const uint64_t poll_t0 = now_ns();
                 c.poll_active_fences();
+                c.stat_submit_poll_ns += now_ns() - poll_t0;
                 c.stat_submits++;
                 c.stat_submit_ns += now_ns() - t0;
             }
@@ -3107,6 +3264,7 @@ static bool dispatch(Chan& c, const hwvk_msg& hdr, const uint8_t* payload, size_
         case HWVK_OP_DESTROY_SWAPCHAIN: {
             Reader r(payload, len); uint32_t dev_id, sid;
             if (r.read(dev_id) && r.read(sid)) if (Dev* d = c.find_dev(dev_id)) {
+                c.drain_swapchain_presents(dev_id, sid);
                 auto it = d->swaps.find(sid);
                 if (it != d->swaps.end()) { d->destroy_swapchain(it->second.get()); d->swaps.erase(it); }
             }
@@ -3126,6 +3284,10 @@ static bool dispatch(Chan& c, const hwvk_msg& hdr, const uint8_t* payload, size_
 
 extern "C" __attribute__((visibility("default")))
 void hwvk_serve(void* chan, uint32_t slot, uint32_t generation, const uint8_t* first, size_t first_len) {
+#ifdef __ANDROID__
+    pthread_setname_np(pthread_self(), "hwvk-submit");
+#endif
+    bool tight_slack = true;  // the host starts this thread with exact sleeps
     Chan c;
     c.chan = chan;
     c.slot = slot;
@@ -3159,8 +3321,29 @@ void hwvk_serve(void* chan, uint32_t slot, uint32_t generation, const uint8_t* f
             while (got < sizeof(hdr)) {
                 if (!hwgpu_alive(ctl, generation)) { alive = false; break; }
                 size_t n = hwgpu_read_some(hwgpu_tx(chan), HWGPU_TX_BYTES, &ctl->tx_head, &ctl->tx_tail, dst + got, sizeof(hdr) - got);
-                if (n) { got += n; misses = 0; continue; }
+                if (n) {
+                    got += n; misses = 0;
+#ifdef __ANDROID__
+                    if (!tight_slack) { prctl(PR_SET_TIMERSLACK, 1); tight_slack = true; }
+#endif
+                    continue;
+                }
                 if (!c.active_fences.empty()) c.poll_active_fences();
+                c.poll_pending_presents();
+                /* While a Vulkan submission is in flight, the guest may be polling the shared
+                 * fence page instead of sending WAIT_FOR_FENCES. Do not let the generic idle
+                 * backoff stretch this completion notification to several milliseconds: that
+                 * turns an asynchronous frame into a guest/host ring round-trip. Keep the short
+                 * poll only until the active fence and its queued present have drained. */
+                if (!c.active_fences.empty() || !c.pending_presents.empty()) {
+                    misses = 0;
+                    hwgpu_pause(5);
+                    continue;
+                }
+#ifdef __ANDROID__
+                /* A quiet channel sleeps loosely, like the serve loop, so it does not keep a core awake. */
+                if (misses >= 250 && tight_slack) { prctl(PR_SET_TIMERSLACK, 1000000); tight_slack = false; }
+#endif
                 hwgpu_backoff(&misses);
             }
             if (!alive) break;
@@ -3176,11 +3359,16 @@ void hwvk_serve(void* chan, uint32_t slot, uint32_t generation, const uint8_t* f
             LOGW("channel %u dispatch failed on op=0x%x", slot, hdr.op);
             break;
         }
+        c.poll_pending_presents();
     }
-    LOGI("channel %u closed: submits=%llu(%.1fms) presents=%llu(%.1fms) fences=%llu(%.1fms) mem_wr=%llu(%lluKB) mem_rd=%llu(%lluKB %.1fms)",
+    LOGI("channel %u closed: submits=%llu(%.1fms total %.1fms driver %.1fms poll) presents=%llu(%.1fms submit %.1fms imagewait %.1fms total) fences=%llu(%.1fms) active_fences=%llu(%.1fms %.1fus avg) mem_wr=%llu(%lluKB) mem_rd=%llu(%lluKB %.1fms)",
          slot, (unsigned long long)c.stat_submits, c.stat_submit_ns / 1e6,
-         (unsigned long long)c.stat_presents, c.stat_present_ns / 1e6,
+         c.stat_submit_driver_ns / 1e6, c.stat_submit_poll_ns / 1e6,
+         (unsigned long long)c.stat_presents, c.stat_present_submit_ns / 1e6,
+         c.stat_present_wait_ns / 1e6, c.stat_present_ns / 1e6,
          (unsigned long long)c.stat_fences, c.stat_fence_ns / 1e6,
+         (unsigned long long)c.stat_active_fence_count, c.stat_active_fence_ns / 1e6,
+         c.stat_active_fence_count ? (double(c.stat_active_fence_ns) / double(c.stat_active_fence_count)) / 1000.0 : 0.0,
          (unsigned long long)c.stat_mem_wr, (unsigned long long)(c.stat_mem_wr_bytes >> 10),
          (unsigned long long)c.stat_mem_rd, (unsigned long long)(c.stat_mem_rd_bytes >> 10),
          c.stat_mem_rd_ns / 1e6);

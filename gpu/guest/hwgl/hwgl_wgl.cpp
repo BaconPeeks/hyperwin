@@ -172,7 +172,7 @@ static bool flush_batch_locked() {
     return ok;
 }
 
-static void hwgl_dbg_log(const char *fmt, ...) {
+void hwgl_dbg_log(const char *fmt, ...) {
     char path[MAX_PATH]{};
     DWORD plen = GetEnvironmentVariableA("HWGL_LOG", path, sizeof(path));
     if (!plen || plen >= sizeof(path)) return;
@@ -617,6 +617,15 @@ bool hwgl_send_two_async(HwGlWriter &first, HwGlWriter &second) {
     return ok;
 }
 
+bool hwgl_send_async_present(HwGlWriter &req) {
+    AcquireSRWLockExclusive(&g_ch.lock);
+    auto *hdr = reinterpret_cast<hwgl_msg *>(req.data());
+    hdr->flags &= ~HWGL_FLAG_SYNC;
+    bool ok = send_async_locked(req.data(), req.size()) && flush_batch_locked();
+    ReleaseSRWLockExclusive(&g_ch.lock);
+    return ok;
+}
+
 bool hwgl_send_raw_sync(HwGlWriter &req, std::vector<uint8_t> &reply_buf) {
     AcquireSRWLockExclusive(&g_ch.lock);
     bool ok = send_sync_raw_locked(req.data(), req.size(), reply_buf);
@@ -859,10 +868,26 @@ BOOL hwgl_wgl_swap_buffers(HDC dc) {
         client_w == ctx->width && client_h == ctx->height) {
         RECT client{}, visible{}, covers[HWGPU_COVERS]{};
         int ncovers = 0;
-        g_hwgpu_take_covers = 1;
-        if (hwgpu_window_overlay_covers(wnd, &client, &visible, covers, &ncovers) &&
-            uint32_t(client.right - client.left) == ctx->width &&
-            uint32_t(client.bottom - client.top) == ctx->height) {
+        bool full_screen = hwgpu_window_fills_screen(wnd) != 0;
+        bool have_geometry = false;
+        if (full_screen) {
+            POINT origin{0, 0};
+            if (GetClientRect(wnd, &client) && ClientToScreen(wnd, &origin)) {
+                client.left = origin.x;
+                client.top = origin.y;
+                client.right += origin.x;
+                client.bottom += origin.y;
+                visible = {0, 0, LONG(ctx->width), LONG(ctx->height)};
+                have_geometry = uint32_t(client.right - client.left) == ctx->width &&
+                                uint32_t(client.bottom - client.top) == ctx->height;
+            }
+        } else {
+            g_hwgpu_take_covers = 1;
+            have_geometry = hwgpu_window_overlay_covers(wnd, &client, &visible, covers, &ncovers) &&
+                            uint32_t(client.right - client.left) == ctx->width &&
+                            uint32_t(client.bottom - client.top) == ctx->height;
+        }
+        if (have_geometry) {
             p->flags = HWGL_PRESENT_DIRECT_WINDOW;
             p->x = client.left;
             p->y = client.top;
@@ -884,6 +909,12 @@ BOOL hwgl_wgl_swap_buffers(HDC dc) {
         p->flags = HWGL_PRESENT_READBACK;
     }
     ctx->direct_present = direct;
+
+    if (direct) {
+        // Keep this frame's GL calls and present in one ordered ring submit. The host owns
+        // execution and scanout; waiting for its reply here only throttles guest submission.
+        return hwgl_send_async_present(req) ? TRUE : FALSE;
+    }
 
     std::vector<uint8_t> rbuf;
     if (!hwgl_send_raw_sync(req, rbuf) || rbuf.size() < sizeof(hwgl_present_reply)) return FALSE;

@@ -235,8 +235,7 @@ struct Dev {
     bool primary_scanout; /* fullscreen primary flip (scanout method 0) active on the phone's layer */
     bool overlay_on;      /* a windowed present on the phone's own layer (no readback), scanning_out is set too */
     ULONGLONG overlay_retry_at;     /* temporarily use composition after a refused overlay */
-    uint32_t overlay_n;
-    uint32_t fif_seq;     /* frames sent on the layer without an answer (HWD3D_FIF) */
+    uint32_t fif_seq;     /* frames sent on the layer without an answer (shared-page frame limit) */
     uint32_t fast_streak; /* consecutive fast windowed blt presents (<3ms) -> uncapped; skip notify_dwm */
     LARGE_INTEGER blt_last_end;
     struct Obj *cur_vs, *cur_layout;  /* bound by the runtime: the phone gets the matching vertex shader variant */
@@ -3224,20 +3223,6 @@ static DWORD reg_flag(const char *name)
     return v;
 }
 
-/* How many presents go by between two that wait for the phone's answer (default 1 = wait on every present,
- * since the host pipelines 1 frame on the GPU; avoids 3-frozen-frames + 1-jump stutter on uncapped GPU-bound scenes).
- * HKLM\\SOFTWARE\\HyperWin\\Gpu HWD3D_WAIT_EVERY, a power of two (1..64). */
-static uint32_t wait_every_mask()
-{
-    static uint32_t mask = 0xffffffffu;
-    if (mask == 0xffffffffu) {
-        DWORD v = 1, n = sizeof v;
-        if (RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\HyperWin\\Gpu", "HWD3D_WAIT_EVERY", RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, nullptr, &v, &n) != 0 || v < 1 || v > 64) v = 1;
-        mask = (v & (v - 1)) ? 0u : v - 1;
-    }
-    return mask;
-}
-
 static void hook_dwm_wait();
 
 template <class D> static void set_overlay_on(D *d, bool on)
@@ -3953,7 +3938,7 @@ static bool hwt_try_direct_overlay(Dev *d, Obj *src, bool app_vsync, bool flip_w
             return true;
         }
         put32(sb, app_vsync ? 0x80000000u : 0u);
-        if (app_vsync || !d->scanning_out || (++d->overlay_n & wait_every_mask()) == 0) {
+        if (app_vsync || !d->scanning_out) {
             struct rd sr;
             HRESULT shr = (HRESULT)call_wait(sb, &sr);
             call_end(&sr);
@@ -4009,7 +3994,7 @@ static bool hwt_try_direct_overlay(Dev *d, Obj *src, bool app_vsync, bool flip_w
                 return true;
             }
             put32(ob, app_vsync ? 0x80000000u : 0u);
-            if (app_vsync || !d->overlay_on || (++d->overlay_n & wait_every_mask()) == 0) {
+            if (app_vsync || !d->overlay_on) {
                 struct rd orr;
                 HRESULT ohr = (HRESULT)call_wait(ob, &orr);
                 call_end(&orr);
@@ -4116,8 +4101,8 @@ static HRESULT present_surface(Dev *d, Obj *src, void *dxgi_context, bool app_vs
         (src->swap_rb || fmt == DXGI_FORMAT_R8G8B8A8_UNORM || fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
          fmt == DXGI_FORMAT_B8G8R8A8_UNORM || fmt == DXGI_FORMAT_B8G8R8X8_UNORM || fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)) {
         /* Nothing covers the window: its frames stay on the phone, on a layer at the client rect. No
-         * read-back, no GDI, DWM has nothing new to compose. Every second frame waits for the answer, which
-         * keeps the guest no more than two frames ahead of the phone. */
+         * read-back, no GDI, DWM has nothing new to compose. The first frame confirms the overlay; subsequent
+         * uncapped frames enqueue without a host reply. */
         RECT cr = {}, vr = {};
         RECT covers[HWGPU_COVERS];
         int ncovers = 0;
@@ -4179,7 +4164,7 @@ static HRESULT present_surface(Dev *d, Obj *src, void *dxgi_context, bool app_vs
                 return S_OK;
             }
             put32(ob, app_vsync ? 0x80000000u : 0u);
-            if (app_vsync || !d->overlay_on || (++d->overlay_n & wait_every_mask()) == 0) {
+            if (app_vsync || !d->overlay_on) {
                 struct rd orr;
                 HRESULT ohr = (HRESULT)call_wait(ob, &orr);
                 call_end(&orr);
@@ -4207,7 +4192,7 @@ static HRESULT present_surface(Dev *d, Obj *src, void *dxgi_context, bool app_vs
         struct wbuf *sb = begin(d->hdev, 1, HWD3D_OP_SCANOUT);
         put32(sb, src->h);
         put32(sb, app_vsync ? 1u : 0u);
-        if (app_vsync || !d->scanning_out || (++d->overlay_n & wait_every_mask()) == 0) {
+        if (app_vsync || !d->scanning_out) {
             struct rd sr;
             HRESULT shr = (HRESULT)call_wait(sb, &sr);
             call_end(&sr);

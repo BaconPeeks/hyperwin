@@ -33,6 +33,8 @@ static inline uint32_t hwgl_align4(size_t n) {
     return uint32_t((n + 3u) & ~3u);
 }
 
+void hwgl_dbg_log(const char *fmt, ...);
+
 class HwGlReader {
 public:
     HwGlReader(const uint8_t *data, size_t len) : p_(data), left_(len) {}
@@ -239,6 +241,7 @@ void hwgl_flush_batch(void);
 void hwgl_send_async_call(HwGlContext *ctx, HwGlWriter &w);
 bool hwgl_send_sync_call(HwGlContext *ctx, HwGlWriter &w, uint64_t &ret_bits, std::vector<uint8_t> &out_buf);
 bool hwgl_send_two_async(HwGlWriter &first, HwGlWriter &second);
+bool hwgl_send_async_present(HwGlWriter &req);
 bool hwgl_send_raw_sync(HwGlWriter &req, std::vector<uint8_t> &reply_buf);
 bool hwgl_host_func_available(uint32_t func_id);
 bool hwgl_host_resolve_proc(const char *name, uint32_t &out_func_id);

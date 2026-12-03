@@ -62,6 +62,9 @@ struct hwgl_driver_ops {
     /* Optional hook invoked by HwGL server before reading/presenting or switching state
      * so drivers that accumulate internal batches (like Gladio immediate mode) can drain them. */
     void (*on_context_flush)(struct hwgl_driver *drv, void *ctx);
+
+    /* Direct presenters may defer glFlush until the next present operation. */
+    bool (*defer_explicit_flush)(struct hwgl_driver *drv, void *ctx);
 };
 
 struct hwgl_driver {

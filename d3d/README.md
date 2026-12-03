@@ -637,7 +637,7 @@ Target: the full AIO GUI, D3D11, windowed, vsync off, over 700 FPS, then Borderl
 - D3D9 pool queries: reads wait until the submission holding the end has finished (inside DXVK, `debug.hwd3d.qgate`); installed, no regression in `qtest9`; effect on Borderlands NOT measured.
 
 **Built, not tested (nothing of this is on the phone; the debug APK in `app/build/outputs/apk/debug/` was rebuilt with the current libraries and is NOT installed; the installed APK has an older host library whose query gate is inert, so install the new one before the Borderlands run; DXVK logs one line at start, `D3D9 query gate: on/off`):**
-- Frames in flight for the windowed layer (`HWD3D_FIF=1`): the frame is sent with a sequence number and no answer is waited for; the phone writes the number into the last slot of the query page; the program waits only when it is more than two frames ahead. Guest: `umd.cpp` (overlay branch), host: `hwd3d.cpp` (method 4). The last query slot is reserved for it. Needs: host + app rebuilt and installed, then AIO GUI and `--cube` before/after.
+- Frames in flight for direct scanout: uncapped frames are sent with a sequence number and no reply; the phone writes it into the last slot of the query page; the guest waits only when it is more than two frames ahead. Guest: `umd.cpp` and `umd9.inc`; host: `hwd3d.cpp` methods 1 and 4. The last query slot is reserved for it.
 
 **Designed, not built:**
 - Cover layers for the program's own windows above its 3D window (keeps the layering rule, lets `--cube` use the layer): the guest sends the rectangles of own windows above the frame, the app shows extra child layers with the desktop buffer cropped to each rectangle, above the game layer.
@@ -655,8 +655,7 @@ Target: the full AIO GUI, D3D11, windowed, vsync off, over 700 FPS, then Borderl
 | `HWD3D_DWM_HOOK` | `HKLM\SOFTWARE\HyperWin\Gpu` | off | patches `dwmapi` in the program: not allowed in a release |
 | `HWD3D_BLT_DST_LAYER` | same | off | layer frame + tell DWM (needs the gate) |
 | `HWD3D_OWN_OVERLAYS` | same | off | own windows above the 3D window do not stop the layer (breaks the layering rule) |
-| `HWD3D_FIF` | same | off | frames in flight (built, untested) |
-| `HWD3D_WAIT_EVERY` | same | 4 | presents between waits on the phone |
+| `HWD3D_NO_FIF` | same | off | disables the shared-page frame limit; uncapped direct presents otherwise avoid replies and wait only when more than two frames are ahead |
 | `HWD3D_PROFILE`, `HWD3D_UMDLOG`, `HWD3D_UMDCALLS` | same | PROFILE=1 and UMDLOG set on the test machine, UMDCALLS off (it halves FPS) | logs |
 | `debug.hwd3d.qgate` | phone property / env `HWD3D_QUERY_GATE` | on | D3D9 query gate |
 | `debug.hwd3d.prof`, `debug.hwd3d.bgracopy` | phone property | prof 1 on the test phone, bgracopy on | host profile, BGRA layer copy |
@@ -735,7 +734,7 @@ Result with NO patch of any kind (stock driver parts only), guest at 3 GB (`memo
 
 Earlier runs at 5.5 GB (phone MemAvailable 170 to 300 MB) gave 380 to 600 for the same thing: memory pressure, not the driver.
 So with vsync off the GUI now runs over 700 in the window. With vsync on it is held at 27 to 30, which is neither Windows' behaviour (it would be the display rate) nor Winlator's (user: 700+ with "Present Vsync", it does not throttle).
-What is left per frame at 700 FPS (1.4 ms): host overlay copy about 1.4 ms of it (`op 23 method 4`), then the guest's wait on every 4th answer (`HWD3D_WAIT_EVERY`, default 4, 2 = the earlier value; no measurable difference).
+What is left per frame at 700 FPS (1.4 ms): host overlay copy about 1.4 ms of it (`op 23 method 4`). Uncapped direct presents enqueue without per-frame replies; a shared-page sequence limits the guest to two frames ahead.
 
 Stopgap that is NOT to ship: a debug switch (`HKLM\SOFTWARE\HyperWin\Gpu` `HWD3D_DWM_HOOK` = 1, off by default, 64-bit only, `hook_dwm_wait` in umd.cpp) patches the first four instructions of `dwmapi!DwmpDxGetWindowSharedSurface` in the program to drop flag bit 0. It showed the vsync-on number would be 500+ without the wait (GUI on Present Vsync: 500 to 600 at 5.5 GB) and is kept only to compare numbers. Patching Windows' or a game's code is not allowed (anti-cheat); remove it once the wait is signalled by ordinary means.
 Tried and did not help: after each layer frame also hand the surface to Windows' own present with no destination (`pfnPresentCb`, S_OK every time): the wait still times out.
@@ -746,7 +745,6 @@ Not measured: fullscreen (the AIO build in the guest is v2.1.0 and ignores `--sw
 | What | Where | Default |
 |---|---|---|
 | `HWD3D_DWM_HOOK=1` patches `dwmapi!DwmpDxGetWindowSharedSurface` in the program (trampoline, 64-bit) | `hook_dwm_wait` and `hwd3d_dwm_tramp` in `gpu/guest/hwd3d/umd.cpp`, registry `HKLM\SOFTWARE\HyperWin\Gpu` | off |
-| `HWD3D_WAIT_EVERY` presents between waits on the phone | same file, `wait_every_mask` | 4 |
 | `HWD3D_UMDCALLS=1` logs every UMD call (slows a program 2x) | `ulog_call` | off |
 | `dbgrun.exe pid:<n>` attaches to a running program (used on dwm.exe); `guest/tools/dbg/dis.sh`, `pdbget.py` read Windows files with public symbols on the Mac | `guest/tools/` | tools only |
 
@@ -977,7 +975,7 @@ normal, boot sync installed the package and the second boot was silent.
 ### Reading window bitmaps: where it is parked (2026-11-23)
 
 With the bit on and presents that name the DWM surface as source and destination (`notify_dwm`), the driver's `DxgkDdiBuildPagingBuffer` is still never called for the window bitmaps (counters `P_Ops`, `P_Map`, `P_Unmap` stay 0; counted in globals because the paging buffer is built at dispatch level where the registry cannot be written). So VidMm never maps these pages for us. `pfnLockCb` on them fails with `E_INVALIDARG`. No way found to read the pixels without a kernel debugger; the vsync-on fix (bit on + `notify_dwm`, 31 to 55 FPS) therefore stays behind switches, bit off by default.
-Switches (all debug, all off by default): `PresCapsOr` (service Parameters), `HWD3D_BLT_DST_LAYER`, `HWD3D_DWM_HOOK`, `HWD3D_WAIT_EVERY`; the stopgap `gdi_refresh`/`gdi_sync` in `umd.cpp` is still there and only runs when DWM binds a window bitmap, i.e. only with the bit on.
+Switches (all debug, all off by default): `PresCapsOr` (service Parameters), `HWD3D_BLT_DST_LAYER`, `HWD3D_DWM_HOOK`, `HWD3D_NO_FIF`; the stopgap `gdi_refresh`/`gdi_sync` in `umd.cpp` is still there and only runs when DWM binds a window bitmap, i.e. only with the bit on.
 
 ### Speed plan, item 1: D3D9 query wait (2026-11-23, gate built in the Sarek tree, not on the phone)
 

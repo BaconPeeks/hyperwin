@@ -2370,19 +2370,73 @@ static VKAPI_ATTR VkResult VKAPI_CALL hw_vkResetFences(VkDevice device, uint32_t
 static VKAPI_ATTR VkResult VKAPI_CALL hw_vkWaitForFences(
     VkDevice device, uint32_t count, const VkFence* pF, VkBool32 waitAll, uint64_t timeout) {
     auto* dev = reinterpret_cast<HwDevice*>(device);
-    /* Fast path: check 4 KB shared fence page with ZERO ring round-trips! */
+    auto needs_coherent_pull = [&]() {
+        bool need_pull = false;
+        AcquireSRWLockShared(&dev->obj_lock);
+        for (HwMemory* m : dev->mapped_coherent) {
+            if (m->mapped && m->gpu_written) { need_pull = true; break; }
+        }
+        ReleaseSRWLockShared(&dev->obj_lock);
+        return need_pull;
+    };
+    /* Publish queue work before relying on the shared completion page. The host polls active
+     * fences while it waits for the next ring request, so the wait completes without a reply. */
+    flush_pending_submit(dev, false, false);
+    dev->inst->ch.flush();
+
+    /* Use the host-updated page for a single fence. Keep the synchronous path for timeout=0,
+     * multi-fence waits, and mapped readback. */
+    bool page_signaled = false;
+    HwFence* page_fence = nullptr;
     if (count == 1 && dev->inst->ch.fence_page) {
         auto* hf = to_fence(pF[0]);
-        if (hf->slot < 1024u && hf->expected_gen != 0 &&
-            __atomic_load_n(&dev->inst->ch.fence_page[hf->slot], __ATOMIC_ACQUIRE) == hf->expected_gen) {
-            bool need_pull = false;
-            AcquireSRWLockShared(&dev->obj_lock);
-            for (HwMemory* m : dev->mapped_coherent) if (m->mapped && m->gpu_written) { need_pull = true; break; }
-            ReleaseSRWLockShared(&dev->obj_lock);
-            if (!need_pull) return VK_SUCCESS;
+        if (hf->slot < 1024u && hf->expected_gen != 0) page_fence = hf;
+    }
+    auto page_is_signaled = [&]() {
+        return page_fence &&
+            __atomic_load_n(&dev->inst->ch.fence_page[page_fence->slot], __ATOMIC_ACQUIRE) ==
+                page_fence->expected_gen;
+    };
+    page_signaled = page_is_signaled();
+    if (page_fence) {
+        if (page_signaled) {
+            if (!needs_coherent_pull()) return VK_SUCCESS;
+        } else if (timeout != 0) {
+            const bool need_pull = needs_coherent_pull();
+            static const uint64_t qpc_frequency = []() -> uint64_t {
+                LARGE_INTEGER f{};
+                return QueryPerformanceFrequency(&f) && f.QuadPart > 0
+                           ? uint64_t(f.QuadPart) : 0u;
+            }();
+            if (!need_pull && qpc_frequency) {
+                LARGE_INTEGER start{};
+                if (QueryPerformanceCounter(&start)) {
+                    unsigned spins = 0;
+                    for (;;) {
+                        if (!hwgpu_alive(hwgpu_chan_ctl(dev->inst->ch.chan), dev->inst->ch.gen))
+                            return VK_ERROR_DEVICE_LOST;
+                        page_signaled = page_is_signaled();
+                        if (page_signaled) return VK_SUCCESS;
+                        if (timeout != UINT64_MAX) {
+                            LARGE_INTEGER now{};
+                            if (!QueryPerformanceCounter(&now)) break;
+                            const uint64_t ticks = uint64_t(now.QuadPart - start.QuadPart);
+                            const uint64_t elapsed_ns = (ticks / qpc_frequency) * 1000000000ull +
+                                ((ticks % qpc_frequency) * 1000000000ull) / qpc_frequency;
+                            if (elapsed_ns >= timeout) {
+                                timeout = 0;
+                                break;
+                            }
+                        }
+                        /* A short pause spin avoids repeated guest scheduler yields when a GPU
+                         * fence is nearly complete; then yield so unrelated guest work can run. */
+                        if (spins++ < 16384u) YieldProcessor();
+                        else hwgpu_pause(25);
+                    }
+                }
+            }
         }
     }
-    flush_pending_submit(dev, false, false);
     /* Piggyback a single shared-heap GPU readback sync onto WAIT_FOR_FENCES (1 round-trip instead of 2!) */
     HwMemory* piggy = nullptr;
     uint64_t piggy_off = 0, piggy_sz = 0;
@@ -3096,7 +3150,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL hw_vkCreateSwapchainKHR(
     sc->height = ci->imageExtent.height;
     sc->format = ci->imageFormat;
     sc->present_mode = ci->presentMode;
-    uint32_t count = std::max(ci->minImageCount, 3u);
+    hwvk_log("hwvk: swapchain %u %ux%u minImages=%u presentMode=%u\n",
+             sc->id, sc->width, sc->height, ci->minImageCount, uint32_t(ci->presentMode));
+    // Keep enough images in flight that the host can wait on a reused image's GPU fence without
+    // turning vkQueuePresent into a per-three-frame throttle. Surface capabilities advertise 8.
+    uint32_t count = std::max(ci->minImageCount, 5u);
 
     Writer w;
     hwvk_create_swapchain op{{}, dev->id, sc->id, sc->width, sc->height, uint32_t(sc->format),
@@ -3186,10 +3244,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL hw_vkQueuePresentKHR(VkQueue queue, const 
 
     /* Coalesce with pending vkQueueSubmit on same queue: strip matching semaphore! */
     uint32_t stripped_sem = 0;
+    uint32_t render_fence_id = 0;
+    uint32_t render_fence_gen = 0;
     if (dev->pending_submit.active && dev->pending_submit.queue_id == q->id &&
         dev->pending_submit.signal_sem_id && pi->waitSemaphoreCount == 1 &&
         raw_id(uint64_t(pi->pWaitSemaphores[0])) == dev->pending_submit.signal_sem_id) {
         stripped_sem = dev->pending_submit.signal_sem_id;
+        render_fence_id = dev->pending_submit.fence_id;
+        render_fence_gen = dev->pending_submit.fence_gen;
         flush_pending_submit(dev, true, false);
     } else {
         flush_pending_submit(dev, false, false);
@@ -3214,7 +3276,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL hw_vkQueuePresentKHR(VkQueue queue, const 
         uint32_t ws_n = (i == 0 && !stripped_sem) ? pi->waitSemaphoreCount : 0u;
 
         Writer w;
-        hwvk_queue_present op{{}, dev->id, q->id, sc->id, pi->pImageIndices[i], x, y, cw, ch, fs, vsync, ws_n, 0};
+        hwvk_queue_present op{{}, dev->id, q->id, sc->id, pi->pImageIndices[i], x, y, cw, ch, fs, vsync,
+                              render_fence_id, render_fence_gen, ws_n, 0};
         w.write(op);
         for (uint32_t j = 0; j < ws_n; j++) { uint32_t id = raw_id(uint64_t(pi->pWaitSemaphores[j])); w.write(id); }
         dev->inst->ch.send_async(HWVK_OP_QUEUE_PRESENT, w.buf.data(), w.buf.size());

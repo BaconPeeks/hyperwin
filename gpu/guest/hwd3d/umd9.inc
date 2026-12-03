@@ -160,7 +160,6 @@ struct Dev {
     bool scanning_out;
     bool overlay_on;
     ULONGLONG overlay_retry_at;
-    uint32_t overlay_n;
 #ifdef HWTRITON_UMD
     HANDLE kctx;                          /* the kernel context presents go through (triton/umd_triton.inc) */
     D3DKMT_HANDLE pq;                     /* the paging queue and its fence, for allocations' residency */
@@ -1738,7 +1737,7 @@ static HRESULT APIENTRY GetQueryData(HANDLE hd, const D3DDDIARG_GETQUERYDATA *a)
 
 /* ---- present ---- */
 
-static void d9_direct_frame(Dev *d, Res *s, const D3DDDIARG_PRESENT *a, UINT w, UINT h, uint32_t vsync_bit)
+static bool d9_direct_frame(Dev *d, Res *s, const D3DDDIARG_PRESENT *a, UINT w, UINT h, uint32_t vsync_bit)
 {
     HWND win = d->present_win;
     if (!win || d->present_w != w || d->present_h != h || !IsWindow(win) || !IsWindowVisible(win)) {
@@ -1752,7 +1751,7 @@ static void d9_direct_frame(Dev *d, Res *s, const D3DDDIARG_PRESENT *a, UINT w, 
         }
     }
     const bool show = g_chan && win && hwgpu_window_fills_screen(win) && hwgpu_primary_window_ok(win);
-    if (!show && !d->scanning_out) return;
+    if (!show && !d->scanning_out) return false;
     struct wbuf *sb = req(d->h, HWD3D9_PRESENT);
     if (show) {
         hwgpu_update_cursor_ex(hwgpu_chan_ctl(g_chan), win, send_cursor_shape, 2);
@@ -1766,6 +1765,7 @@ static void d9_direct_frame(Dev *d, Res *s, const D3DDDIARG_PRESENT *a, UINT w, 
     }
     d->scanning_out = show;
     send(sb);
+    return show;
 }
 
 /* The frame stays on the phone's GPU whenever the window is visible (fullscreen or windowed overlay).
@@ -1794,10 +1794,24 @@ static HRESULT APIENTRY Present(HANDLE hd, const D3DDDIARG_PRESENT *a)
     /* A shared surface (DWM composes it): its frame into the phone's shared buffer on the GPU, done, then Windows'
      * present, which DWM takes and which paces the program. No read-back. */
     if (s->share && !s->kalloc.empty() && d->cb.pfnPresentCb) {
-        struct wbuf *cb = req(d->h, HWD3D9_SHARE_COPY);
-        put32(cb, s->h);
-        put32(cb, 0);
-        HRESULT ch = wait_status(cb);
+        /* A DirectFlip fullscreen window is already drawn from the D3D9 surface into the phone's own scanout ring.
+         * Copying it again into DWM's shared allocation and waiting for that GPU copy only serializes Present. Keep
+         * the shared copy for composition and fallback, where DWM needs current pixels (covered/windowed/lost focus). */
+        const bool was_phone_direct = d->scanning_out;
+        /* A fullscreen D3D9 surface can be copied to the phone's game layer even when Windows
+         * keeps composing its shared surface. DirectFlip controls Windows' allocation contract;
+         * this phone-side path is independently safe while the window fills the screen. */
+        const bool direct_frame = d9_direct_frame(d, s, a, ss.w, ss.h, vsync_bit);
+        // Keep one synchronized DWM copy on the transition into direct scanout. If focus/coverage
+        // removes the phone layer before another Present, DWM still has a valid frame to reveal.
+        const bool phone_direct = direct_frame && was_phone_direct;
+        HRESULT ch = S_OK;
+        if (!phone_direct) {
+            struct wbuf *cb = req(d->h, HWD3D9_SHARE_COPY);
+            put32(cb, s->h);
+            put32(cb, 0);
+            ch = wait_status(cb);
+        }
         Res *dr = RS(a->hDstResource);
         D3DDDICB_PRESENT p = {};
         p.hSrcAllocation = s->kalloc[0];
@@ -1807,10 +1821,8 @@ static HRESULT APIENTRY Present(HANDLE hd, const D3DDDIARG_PRESENT *a)
         HRESULT hr = d->cb.pfnPresentCb(d->rt, &p);
         static LONG failed;
         if ((FAILED(ch) || FAILED(hr)) && InterlockedIncrement(&failed) <= 8)
-            ulog("hwd3d_umd: Direct3D 9 shared present: copy 0x%08lx, Windows 0x%08lx\n", (unsigned long)ch, (unsigned long)hr);
-        /* DirectFlip (gpu/DIRECT-FLIP.md): Windows may stop drawing a full-screen program, so the phone has to be handed
-         * the frame as well, on the games layer, while the program's window fills the screen and has the focus. */
-        if (direct_flip_on()) d9_direct_frame(d, s, a, ss.w, ss.h, vsync_bit);
+            ulog("hwd3d_umd: Direct3D 9 shared present: copy 0x%08lx, Windows 0x%08lx, phone-direct %u\n",
+                 (unsigned long)ch, (unsigned long)hr, phone_direct ? 1u : 0u);
         return hr;
     }
     if (a->Flags.Flip && !s->kalloc.empty() && d->cb.pfnPresentCb) {
@@ -1819,7 +1831,9 @@ static HRESULT APIENTRY Present(HANDLE hd, const D3DDDIARG_PRESENT *a)
         struct wbuf *sb = req(d->h, HWD3D9_PRESENT);
         put32(sb, s->h);
         put32(sb, a->SrcSubResourceIndex | vsync_bit);
-        if (app_vsync || !d->scanning_out || (++d->overlay_n & wait_every_mask()) == 0) {
+        // Confirm the first direct-scanout frame and keep explicit vsync semantics. Once the
+        // path is established, uncapped frames only enqueue; the phone already owns the surface.
+        if (app_vsync || !d->scanning_out) {
             if (SUCCEEDED(wait_status(sb)) && !d->scanning_out) {
                 d->scanning_out = true;
                 ulog("hwd3d_umd: Direct3D 9 fullscreen flip on the screen (%ux%u)\n", ss.w, ss.h);
@@ -1921,7 +1935,7 @@ static HRESULT APIENTRY Present(HANDLE hd, const D3DDDIARG_PRESENT *a)
                 wait_fif_seq(seq, 2);
                 return S_OK;
             }
-            if (app_vsync || !d->overlay_on || (++d->overlay_n & wait_every_mask()) == 0) {
+            if (app_vsync || !d->overlay_on) {
                 if (SUCCEEDED(wait_status(ob))) {
                     if (!d->overlay_on) ulog("hwd3d_umd: Direct3D 9 windowed present on its own layer (%ux%u)\n", ss.w, ss.h);
                     set_overlay_on(d, true);
@@ -1960,7 +1974,7 @@ static HRESULT APIENTRY Present(HANDLE hd, const D3DDDIARG_PRESENT *a)
             wait_fif_seq(seq, 2);
             return S_OK;
         }
-        if (app_vsync || !d->scanning_out || (++d->overlay_n & wait_every_mask()) == 0) {
+        if (app_vsync || !d->scanning_out) {
             if (SUCCEEDED(wait_status(sb))) {
                 if (!d->scanning_out) {
                     d->scanning_out = true;

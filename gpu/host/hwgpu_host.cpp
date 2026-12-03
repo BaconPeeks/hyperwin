@@ -285,8 +285,22 @@ struct Scan {
     ASurfaceControl* layer = nullptr;
     ASurfaceControl* cursor_layer = nullptr;
     ASurfaceControl* overlay_layer = nullptr;  // a windowed program's frames, over the desktop at its client rect
+    AHardwareBuffer* last_overlay_ahb = nullptr;  // retained so a hidden window can be requeued after unlock
+    AHardwareBuffer* last_game_ahb = nullptr;  // retained so fullscreen scanout can be requeued after unlock
+    int last_game_slot = -1;
+    uint32_t last_game_generation = 0, last_game_w = 0, last_game_h = 0;
     bool overlay_visible = false;
     bool overlay_rate_boosted = false;
+    // A windowed DXGI/D3D9 surface has no DWM redirection bitmap of its own. Keep the last
+    // compositor buffer hidden through the lock screen, then restore it on unlock if the guest
+    // has not produced a replacement frame yet.
+    bool restore_overlay_after_lock = false;
+    int locked_overlay_slot = -1;
+    uint32_t locked_overlay_generation = 0;
+    int32_t locked_overlay_hole[4] = {};
+    bool restore_game_after_lock = false;
+    int locked_game_slot = -1;
+    uint32_t locked_game_generation = 0;
     uint64_t last_overlay_apply_ns = 0;
     int32_t last_overlay_geom[10] = {};
     int32_t hole[4] = {0, 0, 0, 0};  // the windowed program's visible rect, guest screen pixels: cut out of the desktop
@@ -322,6 +336,10 @@ ASurfaceControl* g_under_layer = nullptr;
 
 // Games process: tells the desktop process (through the app) where the desktop must be see-through,
 // when that changed. g_scan.lock held.
+// The games process's last hole request, kept while locked: the two processes see the unlock in
+// either order, so a hole sent just before this process unlocks is replayed, not lost.
+static int32_t g_pending_hole[5];
+
 void tell_hole_locked() {
     if (g_role != 1 || !g_hole_cb) return;
     static int32_t last[5] = {-1, 0, 0, 0, 0};
@@ -335,7 +353,17 @@ void tell_hole_locked() {
 void update_cursor_locked(int slot);
 
 void hide_overlay_locked(int slot) {
-    if (slot >= 0 && g_overlay_slot.load(std::memory_order_relaxed) != slot) return;
+    const bool owns_locked_overlay = slot >= 0 && g_scan.restore_overlay_after_lock &&
+                                     g_scan.locked_overlay_slot == slot;
+    if (slot >= 0 && g_scan.restore_overlay_after_lock && g_scan.locked_overlay_slot == slot) {
+        g_scan.restore_overlay_after_lock = false;
+        g_scan.locked_overlay_slot = -1;
+    }
+    if (slot >= 0 && g_overlay_slot.load(std::memory_order_relaxed) != slot && !owns_locked_overlay) return;
+    if (slot >= 0 && g_scan.last_overlay_ahb) {
+        AHardwareBuffer_release(g_scan.last_overlay_ahb);
+        g_scan.last_overlay_ahb = nullptr;
+    }
     g_overlay_slot.store(-1, std::memory_order_release);
     update_cursor_locked(-1);   // the window's pointer goes with its layer, or it stays on screen, frozen
     if (g_scan.overlay_visible) LOG("hole: hide overlay, slot %d", slot);
@@ -691,6 +719,17 @@ void forget_shown_locked() {
 void scan_hide(int slot) {
     std::lock_guard<std::mutex> l(g_scan.lock);
     int active_game = g_game_scanout_slot.load(std::memory_order_relaxed);
+#ifdef __ANDROID__
+    // A slot-specific hide means that game has left direct scanout (for example, it became
+    // windowed or exited). Keep the retained AHB only for the lock-screen hide (slot == -1).
+    if (slot >= 0 && g_scan.last_game_slot == slot) {
+        if (g_scan.last_game_ahb) AHardwareBuffer_release(g_scan.last_game_ahb);
+        g_scan.last_game_ahb = nullptr;
+        g_scan.last_game_slot = -1;
+        g_scan.restore_game_after_lock = false;
+        g_scan.locked_game_slot = -1;
+    }
+#endif
     if (slot >= 0 && active_game != slot &&
         !(g_scan.has_shown && int(g_scan.shown.slot) == slot) &&
         !(g_scan.has_queued && int(g_scan.queued.slot) == slot))
@@ -1588,6 +1627,9 @@ bool start_plugin(hwd3d_serve_fn serve, uint32_t i, uint32_t gen, const uint8_t*
     g_hwd3d_threads++;
     std::thread([serve, i, gen, head = std::move(head)] {
         void* chan = chan_base(i);
+        // A new thread inherits the serve loop's timer slack, 1 ms while that loop idles. A renderer's short
+        // pauses then ran a millisecond late: a Vulkan frame's fence reached Windows that much later.
+        prctl(PR_SET_TIMERSLACK, 1);
         serve(chan, i, gen, head.data(), head.size());
         hwgpu_ctl* c = hwgpu_chan_ctl(chan);
         if (!g_slots[i].handed && hwgpu_alive(c, gen)) __atomic_store_n(&c->host_state, HWGPU_HOST_IDLE, __ATOMIC_RELEASE);
@@ -2347,8 +2389,21 @@ int hwgpu_host_set_layer(void* layer, int view_width, int view_height) {
         ASurfaceControl_release(g_scan.overlay_layer);
         g_scan.overlay_layer = nullptr;
     }
+    if (g_scan.last_overlay_ahb) {
+        AHardwareBuffer_release(g_scan.last_overlay_ahb);
+        g_scan.last_overlay_ahb = nullptr;
+    }
+    if (g_scan.last_game_ahb) {
+        AHardwareBuffer_release(g_scan.last_game_ahb);
+        g_scan.last_game_ahb = nullptr;
+    }
+    g_scan.last_game_slot = -1;
     g_scan.overlay_visible = false;
     g_scan.overlay_rate_boosted = false;
+    g_scan.restore_overlay_after_lock = false;
+    g_scan.locked_overlay_slot = -1;
+    g_scan.restore_game_after_lock = false;
+    g_scan.locked_game_slot = -1;
     g_overlay_slot.store(-1, std::memory_order_release);
     g_scan.cursor_visible = false;
     g_scan.cursor_buffer_dirty = true;
@@ -2390,7 +2445,7 @@ void hwgpu_host_set_d3d_layer(void* layer, void* window) {
     if (g_d3d_window) ANativeWindow_release(g_d3d_window);
     g_d3d_layer = static_cast<ASurfaceControl*>(layer);
     g_d3d_window = static_cast<ANativeWindow*>(window);
-    if (g_d3d_layer && g_d3d_shown) {
+    if (g_d3d_layer && g_d3d_shown && !g_session_locked.load(std::memory_order_acquire)) {
         ASurfaceTransaction* t = ASurfaceTransaction_create();
         ASurfaceTransaction_setVisibility(t, g_d3d_layer, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
         ASurfaceTransaction_apply(t);
@@ -2426,8 +2481,9 @@ void hwgpu_host_d3d_show(int on) {
 #ifdef __ANDROID__
     if (!g_d3d_layer) return;
     ASurfaceTransaction* t = ASurfaceTransaction_create();
-    ASurfaceTransaction_setVisibility(t, g_d3d_layer, on ? ASURFACE_TRANSACTION_VISIBILITY_SHOW
-                                                         : ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+    const bool show = on != 0 && !g_session_locked.load(std::memory_order_acquire);
+    ASurfaceTransaction_setVisibility(t, g_d3d_layer, show ? ASURFACE_TRANSACTION_VISIBILITY_SHOW
+                                                            : ASURFACE_TRANSACTION_VISIBILITY_HIDE);
     ASurfaceTransaction_apply(t);
     ASurfaceTransaction_delete(t);
 #endif
@@ -2583,6 +2639,49 @@ void hwgpu_host_set_session_locked(int locked) {
     if (value) {
         {
             std::lock_guard<std::mutex> l(g_scan.lock);
+            if (g_role == 0) {
+                // The desktop surface is the secure Windows lock-screen image. Never leave it
+                // translucent because a windowed game's hole notification raced with the lock.
+                g_remote_hole = false;
+                memset(g_scan.hole, 0, sizeof g_scan.hole);
+                if (g_scan.layer && g_scan.visible) {
+                    ASurfaceTransaction* t = ASurfaceTransaction_create();
+                    ASurfaceTransaction_setBufferTransparency(t, g_scan.layer,
+                                                              ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+                    ASurfaceTransaction_apply(t);
+                    ASurfaceTransaction_delete(t);
+                }
+            }
+            g_scan.restore_overlay_after_lock = false;
+            g_scan.locked_overlay_slot = -1;
+            g_scan.restore_game_after_lock = false;
+            g_scan.locked_game_slot = -1;
+            if (g_role == 1 && g_scan.visible && g_scan.layer && g_window) {
+                const int slot = g_game_scanout_slot.load(std::memory_order_relaxed);
+                if (slot >= 0 && slot < int(HWGPU_CHANNELS) && g_scan.last_game_ahb &&
+                    g_scan.last_game_slot == slot) {
+                    hwgpu_ctl* c = hwgpu_chan_ctl(chan_base(uint32_t(slot)));
+                    const uint32_t generation = __atomic_load_n(&c->generation, __ATOMIC_ACQUIRE);
+                    if (__atomic_load_n(&c->guest_state, __ATOMIC_ACQUIRE) == HWGPU_CONNECTED &&
+                        generation == g_scan.last_game_generation) {
+                        g_scan.restore_game_after_lock = true;
+                        g_scan.locked_game_slot = slot;
+                        g_scan.locked_game_generation = generation;
+                    }
+                }
+            }
+            if (g_role == 1 && g_scan.overlay_visible && g_scan.overlay_layer && g_window) {
+                const int slot = g_overlay_slot.load(std::memory_order_relaxed);
+                if (slot >= 0 && slot < int(HWGPU_CHANNELS)) {
+                    hwgpu_ctl* c = hwgpu_chan_ctl(chan_base(uint32_t(slot)));
+                    if (__atomic_load_n(&c->guest_state, __ATOMIC_ACQUIRE) == HWGPU_CONNECTED) {
+                        g_scan.restore_overlay_after_lock = true;
+                        g_scan.locked_overlay_slot = slot;
+                        g_scan.locked_overlay_generation = __atomic_load_n(&c->generation, __ATOMIC_ACQUIRE);
+                        memcpy(g_scan.locked_overlay_hole, g_scan.hole, sizeof g_scan.hole);
+                    }
+                }
+            }
             hide_overlay_locked(-1);
         }
         // Keep the DWM desktop surface (role 0): Windows replaces its contents with the secure
@@ -2610,8 +2709,84 @@ void hwgpu_host_set_session_locked(int locked) {
         }
         LOG("Windows session locked: guest GPU layers hidden");
     } else {
-        LOG("Windows session unlocked: waiting for fresh guest frames");
-        // Do not reveal buffers retained from before the lock. New guest frames restore layers.
+        LOG("Windows session unlocked: restoring retained live GPU surfaces");
+        if (g_role == 0) {
+            int32_t h[5];
+            {
+                std::lock_guard<std::mutex> l(g_scan.lock);
+                memcpy(h, g_pending_hole, sizeof h);
+            }
+            if (h[0]) hwgpu_host_set_hole(1, h[1], h[2], h[3], h[4]);
+        }
+        if (g_role == 1) {
+            std::lock_guard<std::mutex> l(g_scan.lock);
+            const int slot = g_scan.locked_overlay_slot;
+            if (g_scan.restore_overlay_after_lock && slot >= 0 && slot < int(HWGPU_CHANNELS) &&
+                g_scan.overlay_layer && g_window) {
+                hwgpu_ctl* c = hwgpu_chan_ctl(chan_base(uint32_t(slot)));
+                const bool same_guest =
+                    __atomic_load_n(&c->guest_state, __ATOMIC_ACQUIRE) == HWGPU_CONNECTED &&
+                    __atomic_load_n(&c->generation, __ATOMIC_ACQUIRE) == g_scan.locked_overlay_generation;
+                if (same_guest && g_scan.last_overlay_ahb) {
+                    ASurfaceTransaction* t = ASurfaceTransaction_create();
+                    ASurfaceTransaction_setBuffer(t, g_scan.overlay_layer, g_scan.last_overlay_ahb, -1);
+                    ASurfaceTransaction_setBufferTransparency(t, g_scan.overlay_layer,
+                                                              ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+                    ASurfaceTransaction_setVisibility(t, g_scan.overlay_layer, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+                    if (g_scan.active_hz > 0.0f) {
+                        ASurfaceTransaction_setFrameRateWithChangeStrategy(
+                            t, g_scan.overlay_layer, g_scan.active_hz, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT,
+                            ANATIVEWINDOW_CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+                        g_scan.overlay_rate_boosted = true;
+                    }
+                    ASurfaceTransaction_apply(t);
+                    ASurfaceTransaction_delete(t);
+                    g_scan.overlay_visible = true;
+                    g_overlay_slot.store(slot, std::memory_order_release);
+                    memcpy(g_scan.hole, g_scan.locked_overlay_hole, sizeof g_scan.hole);
+                    tell_hole_locked();
+                    LOG("Windows session unlocked: requeued retained window buffer for channel %d until its next frame", slot);
+                } else if (same_guest) {
+                    LOG("Windows session unlocked: no retained window buffer for channel %d", slot);
+                }
+            }
+            g_scan.restore_overlay_after_lock = false;
+            g_scan.locked_overlay_slot = -1;
+            const int game_slot = g_scan.locked_game_slot;
+            if (g_scan.restore_game_after_lock && game_slot >= 0 && game_slot < int(HWGPU_CHANNELS) &&
+                g_scan.layer && g_window) {
+                hwgpu_ctl* c = hwgpu_chan_ctl(chan_base(uint32_t(game_slot)));
+                const bool same_guest =
+                    __atomic_load_n(&c->guest_state, __ATOMIC_ACQUIRE) == HWGPU_CONNECTED &&
+                    __atomic_load_n(&c->generation, __ATOMIC_ACQUIRE) == g_scan.locked_game_generation &&
+                    g_scan.last_game_ahb && g_scan.last_game_slot == game_slot &&
+                    g_scan.last_game_generation == g_scan.locked_game_generation;
+                if (same_guest) {
+                    AHardwareBuffer_acquire(g_scan.last_game_ahb);
+                    Frame frame{};
+                    frame.ahb = g_scan.last_game_ahb;
+                    frame.slot = uint32_t(game_slot);
+                    frame.generation = g_scan.locked_game_generation;
+                    frame.index = HWGPU_SCANOUT_BUFFERS;
+                    frame.width = g_scan.last_game_w;
+                    frame.height = g_scan.last_game_h;
+                    frame.vsync = false;
+                    g_game_scanout_slot.store(game_slot, std::memory_order_release);
+                    if (g_set_buffer_with_release || !g_scan.inflight) {
+                        apply_locked(frame);
+                    } else {
+                        if (g_scan.has_queued) release_frame(g_scan.queued);
+                        g_scan.queued = frame;
+                        g_scan.has_queued = true;
+                    }
+                    LOG("Windows session unlocked: restored retained fullscreen buffer for channel %d", game_slot);
+                } else {
+                    LOG("Windows session unlocked: fullscreen channel %d changed; waiting for a fresh frame", game_slot);
+                }
+            }
+            g_scan.restore_game_after_lock = false;
+            g_scan.locked_game_slot = -1;
+        }
         std::lock_guard<std::mutex> l(g_d3d_lock);
         if (g_d3d_layer && g_d3d_shown) {
             ASurfaceTransaction* t = ASurfaceTransaction_create();
@@ -2698,6 +2873,7 @@ void hwgpu_host_note_game_present(uint32_t api) {
 void hwgpu_host_show_game_buffer(uint32_t slot, uint32_t generation, void* ahb, uint32_t width, uint32_t height, int vsync) {
 #ifdef __ANDROID__
     if (!ahb || slot >= HWGPU_CHANNELS) return;
+    if (g_session_locked.load(std::memory_order_acquire)) return;
     int view_w, view_h;
     {
         std::lock_guard<std::mutex> sl(g_scan.lock);
@@ -2717,6 +2893,15 @@ void hwgpu_host_show_game_buffer(uint32_t slot, uint32_t generation, void* ahb, 
     {
         std::lock_guard<std::mutex> sl(g_scan.lock);
         hide_overlay_locked(-1);
+        g_scan.restore_game_after_lock = false;
+        g_scan.locked_game_slot = -1;
+        AHardwareBuffer_acquire(static_cast<AHardwareBuffer*>(ahb));
+        if (g_scan.last_game_ahb) AHardwareBuffer_release(g_scan.last_game_ahb);
+        g_scan.last_game_ahb = static_cast<AHardwareBuffer*>(ahb);
+        g_scan.last_game_slot = int(slot);
+        g_scan.last_game_generation = generation;
+        g_scan.last_game_w = width;
+        g_scan.last_game_h = height;
     }
     if (g_window) {
         hwgpu_ctl* c = hwgpu_chan_ctl(chan_base(slot));
@@ -2790,6 +2975,9 @@ void hwgpu_host_show_window_buffer(uint32_t slot, void* ahb, uint32_t width, uin
     }
     std::lock_guard<std::mutex> sl(g_scan.lock);
     if (!g_scan.layer) return;
+    // A fresh frame supersedes the pre-lock buffer saved for unlock recovery.
+    g_scan.restore_overlay_after_lock = false;
+    g_scan.locked_overlay_slot = -1;
     if (!g_scan.overlay_layer)
         g_scan.overlay_layer = ASurfaceControl_create(g_under_layer ? g_under_layer : g_scan.layer, "hyperwin-window");
     if (!g_scan.overlay_layer) return;
@@ -2811,6 +2999,9 @@ void hwgpu_host_show_window_buffer(uint32_t slot, void* ahb, uint32_t width, uin
     memcpy(g_scan.last_overlay_geom, geom, sizeof geom);
     g_scan.last_overlay_apply_ns = now;
     ASurfaceTransaction* t = ASurfaceTransaction_create();
+    AHardwareBuffer_acquire(static_cast<AHardwareBuffer*>(ahb));
+    if (g_scan.last_overlay_ahb) AHardwareBuffer_release(g_scan.last_overlay_ahb);
+    g_scan.last_overlay_ahb = static_cast<AHardwareBuffer*>(ahb);
     ASurfaceTransaction_setBuffer(t, g_scan.overlay_layer, static_cast<AHardwareBuffer*>(ahb), fence.fd);
     fence.fd = -1;   // the transaction's now
     ASurfaceTransaction_setBufferTransparency(t, g_scan.overlay_layer, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
@@ -3047,6 +3238,7 @@ int hwgpu_host_window_covers(int32_t (*out)[4]) {
 int hwgpu_host_window_hole(int32_t* out) {
 #ifdef __ANDROID__
     std::lock_guard<std::mutex> sl(g_scan.lock);
+    if (g_session_locked.load(std::memory_order_acquire)) return 0;
     if (!(g_scan.overlay_visible || g_remote_hole) || g_scan.hole[2] <= g_scan.hole[0] || g_scan.hole[3] <= g_scan.hole[1]) return 0;
     memcpy(out, g_scan.hole, sizeof g_scan.hole);
     return 1;
@@ -3213,6 +3405,13 @@ void hwgpu_host_games_died(void) {
 void hwgpu_host_set_hole(int on, int32_t left, int32_t top, int32_t right, int32_t bottom) {
     {
         std::lock_guard<std::mutex> sl(g_scan.lock);
+        const int32_t req[5] = {on != 0, left, top, right, bottom};
+        memcpy(g_pending_hole, req, sizeof req);
+    }
+    // Hold a window geometry update while the secure desktop is active.
+    if (g_session_locked.load(std::memory_order_acquire)) on = 0;
+    {
+        std::lock_guard<std::mutex> sl(g_scan.lock);
         static int32_t told[5];
         const int32_t now[5] = {on != 0, left, top, right, bottom};
         if (memcmp(told, now, sizeof now)) {
@@ -3248,6 +3447,19 @@ void hwgpu_host_set_under_layer(void* layer) {
         g_scan.overlay_layer = nullptr;
         g_scan.overlay_visible = false;
     }
+    g_scan.restore_overlay_after_lock = false;
+    g_scan.locked_overlay_slot = -1;
+    if (g_scan.last_overlay_ahb) {
+        AHardwareBuffer_release(g_scan.last_overlay_ahb);
+        g_scan.last_overlay_ahb = nullptr;
+    }
+    if (g_scan.last_game_ahb) {
+        AHardwareBuffer_release(g_scan.last_game_ahb);
+        g_scan.last_game_ahb = nullptr;
+    }
+    g_scan.last_game_slot = -1;
+    g_scan.restore_game_after_lock = false;
+    g_scan.locked_game_slot = -1;
     if (g_under_layer) ASurfaceControl_release(g_under_layer);
     g_under_layer = static_cast<ASurfaceControl*>(layer);
 #else
