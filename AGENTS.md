@@ -1,3 +1,6 @@
+Always clean up scratch files and temporary files after running your code to avoid clutter and wasting storage space. This practice helps maintain an organized workspace and ensures that your system runs efficiently.
+
+
 # T3 Code device commands
 
 - `agent-device` is not guaranteed to be on `PATH`. Always give and run the full executable path returned by `device_open`.
