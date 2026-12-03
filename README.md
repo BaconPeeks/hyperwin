@@ -24,11 +24,11 @@ The last picture shows the virtual gamepad on top of a demo.
 
 ## How it works
 
-Windows ARM64 in an Android AVF virtual machine. The desktop can stay on Windows' own software compositor. Games reach the phone GPU through the virtio-gpu device AVF already creates when `GpuConfig` is set to gfxstream Vulkan. That is the same device SweetCider probed (`1af4:1050`, gfxstream-vulkan capset).
+Windows ARM64 in an Android AVF virtual machine. Windows' GPU drivers send Direct3D, Vulkan and OpenGL to the phone over HyperWin's own protocol on shared memory. On the phone, DXVK, vkd3d-proton and Zink turn that into Vulkan for the phone's own GPU driver. gfxstream is no longer used for drawing.
 
 Replacing `d3d11.dll` or `xinput1_4.dll`, the way Wine and Winlator do, is a bootstrap only. Anti-cheat looks for those hooks. The path that keeps the system DLLs is:
 
-- **Vulkan.** Windows' own `vulkan-1.dll` loads a Khronos ICD. The ICD has to speak virtio-gpu gfxstream. `guest/icd/vulkan_gfxstream.dll` is the registry slot for that driver. It does not drive the device yet, so `vkCreateInstance` returns `VK_ERROR_INCOMPATIBLE_DRIVER` and the loader skips it.
+- **Vulkan.** Windows' own `vulkan-1.dll` loads HyperWin's Vulkan driver, which forwards to the phone over the same protocol.
 - **Picture and sound.** A 128 MiB shared window, the same idea as SweetCider's ashmem mapping. Frames are 1280×720 BGRA, double buffered. Audio is 48 kHz stereo S16 in a 1 MiB ring. The header is `HYPRWIN1` in [include/hw_abi.h](include/hw_abi.h).
 - **Pads.** The latest pad is in that header. On AVF the guest also listens on vsock port 5601 and the app connects with `VirtualMachine.connectVsock`. A virtual HID pad is the version anti-cheat will accept. [guest/bootstrap/xinput.c](guest/bootstrap/xinput.c) is the fallback DLL, not the default install.
 - **TPM.** A small TPM 2.0 engine (startup, random, capabilities, PCR read/extend) serves a mailbox in the window. The 32-byte seed is wrapped by an Android Keystore AES-GCM key (`TpmSeed`). The commands run in the app. Keystore holds the wrapping key. This is not a TPM inside TrustZone, and Windows' inbox `tpm.sys` still needs an ACPI CRB front end before BitLocker will see it.
@@ -54,14 +54,14 @@ The Android app is `dev.hyperwin.app`. It stages the answer file, builds the gfx
 ## Thanks
 
 - [AIO Graphics Test](https://github.com/The412Banner/AIO-Graphics-Test) by The412Banner ([@The412Banner](https://github.com/The412Banner)). The demos in the screenshots come from it, and it is how this project checks Direct3D, Vulkan and OpenGL.
-- [Triton](https://blog.getutm.app/2026/introducing-triton-directx-11-driver-for-qemu/) by the UTM project ([utmapp/viogpu-wddm](https://github.com/utmapp/viogpu-wddm)). The next Windows GPU driver here, still in the works, is built on it. Its kernel part is their kernel driver, which builds on Red Hat's virtio-win work, moved from the virtio GPU card onto this project's shared memory. The Direct3D part, the command format and the phone side are this project's own.
+- [Triton](https://blog.getutm.app/2026/introducing-triton-directx-11-driver-for-qemu/) by the UTM project ([utmapp/viogpu-wddm](https://github.com/utmapp/viogpu-wddm)). HyperWin's Windows GPU driver borrows its handshake with Windows: their kernel driver, which builds on Red Hat's virtio-win work, moved from the virtio GPU card onto this project's shared memory. The drawing is not Triton's. It runs on the phone through DXVK, Zink and the phone's Vulkan driver, over HyperWin's own protocol.
+- [gfxstream](https://github.com/google/gfxstream) by Google. Earlier versions carried Vulkan to the phone with it. HyperWin's own protocol has replaced it.
 - [Winlator](https://github.com/brunodev85/winlator) by brunodev85 ([@brunodev85](https://github.com/brunodev85)). It inspired this app. The touch controls and their profile files follow Winlator's format. The Vortek fixes come from its renderer, and it is the reference this project compares against when something goes wrong.
 
 HyperWin also ships code from these projects. Each one's license is in the app under Settings, About, Open source licenses.
 
 - [DXVK](https://github.com/doitsujin/dxvk) and [DXVK-Sarek](https://github.com/pythonlover02/DXVK-Sarek). They draw Direct3D 8 to 11 on the phone.
 - [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton). Direct3D 12.
-- [gfxstream](https://github.com/google/gfxstream) by Google. It carries Vulkan from Windows to the phone's GPU.
 - [Mesa](https://www.mesa3d.org). The Vulkan driver inside Windows, and OpenGL through Zink.
 - [Gladio](https://github.com/brunodev85/gladio) and the GL renderer of [Winlator](https://github.com/brunodev85/winlator) by brunodev85. The experimental Gladio OpenGL renderer, which runs OpenGL on the phone's GLES driver.
 - [Vortek](https://github.com/brunodev85/winlator) from Winlator by brunodev85. A Vulkan driver choice for games.
