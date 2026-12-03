@@ -1,0 +1,7 @@
+Add inside gpu-install.cmd's :sendto block (before its "exit /b 0"):
+
+(echo @call %G%\physx\use.cmd on %%*^& timeout /t 5 ^>nul)> "%~1\GPU - PhysX effects (pxvk).cmd"
+(echo @call %G%\physx\use.cmd off %%*^& timeout /t 5 ^>nul)> "%~1\GPU - PhysX effects off.cmd"
+
+The assets must put physx/assets/gpu/physx/use.cmd and the DLLs from physx/build/guest (nvcuda.dll,
+nvapi.dll, cudart32_65.dll) into guest/gpu/physx, which arrives in C:\HyperWin\gpu\physx.

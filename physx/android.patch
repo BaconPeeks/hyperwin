@@ -1,0 +1,596 @@
+diff --git a/src/ptx/compiler.cpp b/src/ptx/compiler.cpp
+index fb86cad..c541611 100644
+--- a/src/ptx/compiler.cpp
++++ b/src/ptx/compiler.cpp
+@@ -1,6 +1,7 @@
+ #include "compiler.h"
+ 
+ #include "cfg.h"
++#include "replace.h"
+ #include "spirv_builder.h"
+ 
+ #include <algorithm>
+@@ -263,7 +264,7 @@ private:
+             if (!s.inst.has("ftz")) all_ftz = false;
+         }
+         native_ftz_ = options_.native_ftz && any_float && all_ftz;
+-        emulate_ftz_ = !native_ftz_ && !options_.no_ftz_emulation;
++        emulate_ftz_ = (!native_ftz_ || options_.ftz_inputs_only) && !options_.no_ftz_emulation;
+         preserve_denorm_ = !native_ftz_ && any_float && options_.preserve_denorm;
+     }
+ 
+@@ -1491,7 +1492,7 @@ private:
+ 
+     void fout(const Instruction &in, std::uint32_t value)
+     {
+-        if (in.has("ftz") && emulate_ftz_) value = flush(value);
++        if (in.has("ftz") && emulate_ftz_ && !native_ftz_) value = flush(value);
+         write(in.operands[0], value, Type{'f', 32}, in.line);
+     }
+ 
+@@ -2705,6 +2706,12 @@ CompiledKernel compile_kernel(const Module &module, const std::string &entry,
+     const Function *function = module.find(entry);
+     if (function == nullptr || !function->is_entry || !function->has_body)
+         throw Error("no kernel entry named " + entry, 1);
++    // HyperWin: our own program for a kernel that cannot be translated as written (replace.cpp).
++    if (const std::optional<Module> ours = replacement(*function)) {
++        CompiledKernel kernel = KernelCompiler(*ours, *ours->find(entry), options).run();
++        kernel.info.replaced = true;
++        return kernel;
++    }
+     const std::optional<Function> demoted = demote_f64_comparisons(*function);
+     return KernelCompiler(module, demoted ? *demoted : *function, options).run();
+ }
+diff --git a/src/ptx/compiler.h b/src/ptx/compiler.h
+index 351026d..3b7d71f 100644
+--- a/src/ptx/compiler.h
++++ b/src/ptx/compiler.h
+@@ -47,6 +47,9 @@ struct CompileOptions {
+     // on drivers without native flush-to-zero (NVIDIA), but subnormals then
+     // survive where the native driver flushes them, so results are not exact.
+     bool no_ftz_emulation = false;
++    // HyperWin: with native_ftz, for drivers whose DenormFlushToZero flushes results but not inputs
++    // (Mali): declare the mode and flush only the inputs that can be subnormal.
++    bool ftz_inputs_only = false;
+     // Device supports the DenormPreserve execution mode for fp32. Kernels not
+     // using native flush-to-zero request it, so float instructions without
+     // .ftz keep denormals as CUDA does (drivers may flush by default).
+@@ -120,6 +123,7 @@ struct CompileOptions {
+ 
+ struct KernelInfo {
+     std::string name;
++    bool replaced = false; // HyperWin: our own program stands in for this kernel (replace.cpp)
+     std::uint32_t param_bytes = 0;
+     std::vector<std::pair<std::uint32_t, std::uint32_t>> params; // offset, size per parameter
+     std::uint32_t texture_table_offset = 0;
+diff --git a/src/runtime/cuda_abi.h b/src/runtime/cuda_abi.h
+index a19642e..84ecdaa 100644
+--- a/src/runtime/cuda_abi.h
++++ b/src/runtime/cuda_abi.h
+@@ -4,8 +4,12 @@
+ #include <stddef.h>
+ #include <stdint.h>
+ 
++#ifdef _WIN32
+ #ifdef _WIN32
+ #define PXVK_CUDAAPI __stdcall
++#else
++#define PXVK_CUDAAPI
++#endif
+ #define PXVK_EXPORT extern "C" __declspec(dllexport)
+ #else
+ #define PXVK_CUDAAPI
+diff --git a/src/runtime/nvapi.cpp b/src/runtime/nvapi.cpp
+index 6169507..9a5e17b 100644
+--- a/src/runtime/nvapi.cpp
++++ b/src/runtime/nvapi.cpp
+@@ -155,10 +155,40 @@ int __cdecl private_cuda_enum_compute_capable_gpus(ComputeTopologyV2 *topology)
+         reinterpret_cast<std::uint32_t *>(topology));
+ }
+ 
+-} // namespace
++// HyperWin: every other id answers NVAPI_NOT_SUPPORTED. NVAPI's functions are cdecl and return a status,
++// so one function that takes nothing stands in for any of them: the caller cleans up its own arguments.
++// Callers are told apart only by what they ask, never by who they are.
++constexpr int kNvapiNotSupported = -104;
++int __cdecl not_supported()
++{
++    return kNvapiNotSupported;
++}
+ 
+-extern "C" __declspec(dllexport) void *__cdecl nvapi_QueryInterface(
+-    std::uint32_t interface_id)
++// Each id a program asks for, once, in %TEMP%\hwphysx.log: what a game wants from NVAPI is not known
++// until it has run.
++void note_id(std::uint32_t id, bool answered)
++{
++    static std::uint32_t seen[128];
++    static LONG count;
++    for (LONG i = 0; i < count && i < 128; ++i)
++        if (seen[i] == id) return;
++    const LONG at = InterlockedIncrement(&count) - 1;
++    if (at >= 128) return;
++    seen[at] = id;
++    char exe[MAX_PATH] = "?", path[MAX_PATH], line[MAX_PATH + 96];
++    GetModuleFileNameA(nullptr, exe, sizeof exe);
++    const DWORD n = GetTempPathA(MAX_PATH - 16, path);
++    if (!n || n > MAX_PATH - 16) return;
++    lstrcatA(path, "hwphysx.log");
++    wsprintfA(line, "hwphysx nvapi: %s asked 0x%08x, %s\r\n", exe, id, answered ? "answered" : "not supported");
++    const HANDLE file = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, 0, nullptr);
++    if (file == INVALID_HANDLE_VALUE) return;
++    DWORD done;
++    WriteFile(file, line, lstrlenA(line), &done, nullptr);
++    CloseHandle(file);
++}
++
++void *interface_for(std::uint32_t interface_id)
+ {
+     switch (interface_id) {
+     case 0x0150e828: // NvAPI_Initialize
+@@ -180,3 +210,13 @@ extern "C" __declspec(dllexport) void *__cdecl nvapi_QueryInterface(
+     default: return nullptr;
+     }
+ }
++
++} // namespace
++
++extern "C" __declspec(dllexport) void *__cdecl nvapi_QueryInterface(
++    std::uint32_t interface_id)
++{
++    void *function = interface_for(interface_id);
++    note_id(interface_id, function != nullptr);
++    return function ? function : reinterpret_cast<void *>(not_supported);
++}
+diff --git a/src/runtime/runtime.cpp b/src/runtime/runtime.cpp
+index bb2c274..6db50a9 100644
+--- a/src/runtime/runtime.cpp
++++ b/src/runtime/runtime.cpp
+@@ -18,6 +18,7 @@
+ #include "compiler.h"
+ #include "device.h"
+ #include "fatbin.h"
++#include "replace.h"
+ 
+ #include <algorithm>
+ #include <cstdarg>
+@@ -27,10 +28,13 @@
+ #include <memory>
+ #include <mutex>
+ #include <set>
++#include <thread>
+ #include <string>
+ #include <vector>
+ 
++#ifdef _WIN32
+ static_assert(sizeof(void *) == 4, "pxvk runtime requires a 32-bit build");
++#endif
+ 
+ namespace {
+ 
+@@ -93,6 +97,9 @@ private:
+     {
+         opened_ = true;
+         const std::string path = env("PXVK_LOG");
++#ifndef _WIN32
++        if (path.empty()) { file_ = stderr; return; }
++#endif
+         if (path.empty()) return;
+         const std::size_t slash = path.find_last_of("\\/");
+         if (slash != std::string::npos) make_directories(path.substr(0, slash));
+@@ -207,6 +214,16 @@ struct State {
+     // Periodic statistics.
+     std::uint64_t launches = 0;
+     DWORD last_stats = 0;
++
++    // HyperWin: the launch shapes seen, per module content hash, kept beside the pipeline cache so the
++    // next run makes those pipelines when the module loads instead of at the first launch.
++    struct Shape {
++        std::string entry;
++        std::uint32_t block[3], shared;
++    };
++    std::map<std::uint64_t, std::vector<Shape>> shapes;
++    std::set<std::string> shape_lines;
++    std::string shapes_path;
+ };
+ 
+ State &state()
+@@ -264,7 +281,12 @@ CUresult initialize(State &s)
+         return s.init_result;
+     }
+     const auto &caps = s.device.caps();
+-    s.options.native_ftz = caps.native_ftz;
++    // HyperWin: the driver's word is not enough (shim/loader.cpp).
++    const Ftz ftz = ftz_support(s.device);
++    s.options.native_ftz = ftz != Ftz::emulate;
++    s.options.ftz_inputs_only = ftz == Ftz::inputs_only;
++    s.log.write("flush-to-zero: %s", ftz == Ftz::native ? "the driver's" : ftz == Ftz::inputs_only
++                ? "the driver's for results, emulated for inputs" : "emulated");
+     s.options.no_ftz_emulation = env_flag("PXVK_NO_FTZ_EMULATION");
+     s.options.preserve_denorm = caps.preserve_denorm;
+     s.options.preserve_nan = caps.preserve_nan;
+@@ -288,8 +310,23 @@ CUresult initialize(State &s)
+     if (cache_dir.empty() && !env("LOCALAPPDATA").empty()) cache_dir = env("LOCALAPPDATA") + "\\pxvk";
+     if (!cache_dir.empty() && _stricmp(cache_dir.c_str(), "off") != 0) {
+         make_directories(cache_dir);
+-        s.pipeline_cache_path = cache_dir + "\\pipelines-" + caps.pipeline_cache_uuid + ".bin";
++        s.pipeline_cache_path = cache_dir + "/pipelines-" + caps.pipeline_cache_uuid + ".bin";
+         s.device.load_pipeline_cache(s.pipeline_cache_path);
++        s.shapes_path = cache_dir + "/shapes-" + caps.pipeline_cache_uuid + ".txt";
++        if (FILE *f = std::fopen(s.shapes_path.c_str(), "r")) {
++            char line[1024], entry[900];
++            while (std::fgets(line, sizeof line, f)) {
++                unsigned long long hash;
++                State::Shape shape;
++                if (std::sscanf(line, "%llx %899s %u %u %u %u", &hash, entry, &shape.block[0], &shape.block[1],
++                                &shape.block[2], &shape.shared) != 6)
++                    continue;
++                shape.entry = entry;
++                s.shapes[hash].push_back(shape);
++                s.shape_lines.insert(line);
++            }
++            std::fclose(f);
++        }
+     }
+     s.device.set_timing(s.profile);
+     s.log.write("init device=\"%s\" vendor=%04x subgroup=%u native_ftz=%d preserve_denorm=%d subgroup_control=%d warp_subgroup=%u preserve_nan=%d shared=%u heap_limit=%lluMiB heap_windows=%u warp_emulation=%d maximal_reconvergence=%d float_atomics=%d ftz_emulation=%d sms=%u nvapi=%s",
+@@ -397,6 +434,21 @@ const HostRegion *pinned(const State &s, const void *pointer, std::size_t bytes)
+ }
+ 
+ // ---- modules --------------------------------------------------------------
++CompiledVariant *variant(State &s, Function &f, int which);
++void prepare_pipelines(State &s, Module *m);
++
++void remember_shape(State &s, const Function &f, const std::uint32_t block[3], std::uint32_t shared)
++{
++    if (s.shapes_path.empty()) return;
++    char line[1024];
++    std::snprintf(line, sizeof line, "%016llx %s %u %u %u %u\n", static_cast<unsigned long long>(f.module->ptx_hash),
++                  f.name.c_str(), block[0], block[1], block[2], shared);
++    if (!s.shape_lines.insert(line).second) return;
++    if (FILE *out = std::fopen(s.shapes_path.c_str(), "a")) {
++        std::fputs(line, out);
++        std::fclose(out);
++    }
++}
+ CUresult load_ptx(State &s, const std::string &text, CUmodule *output)
+ {
+     auto module = std::make_unique<Module>();
+@@ -456,7 +508,9 @@ CUresult load_ptx(State &s, const std::string &text, CUmodule *output)
+     module->context = current_context();
+     *output = reinterpret_cast<CUmodule>(module.get());
+     s.live_modules.insert(module.get());
++    Module *loaded = module.get();
+     s.modules.push_back(std::move(module));
++    prepare_pipelines(s, loaded);
+     return CUDA_SUCCESS;
+ }
+ 
+@@ -571,7 +625,8 @@ CompiledVariant *variant(State &s, Function &f, int which)
+             }
+             s.log.write("compile %s variant=%d words=%u time=%lums%s%s%s", f.name.c_str(), which,
+                         static_cast<unsigned>(entry->kernel.spirv.size()), GetTickCount() - start,
+-                        entry->kernel.info.warp_emulated ? " warp_emulated" : "",
++                        entry->kernel.info.replaced ? " REPLACED by our own program (replace.cpp)"
++                        : entry->kernel.info.warp_emulated ? " warp_emulated" : "",
+                         entry->error.empty() ? "" : " error=", entry->error.c_str());
+         }
+         slot = entry.get();
+@@ -579,6 +634,59 @@ CompiledVariant *variant(State &s, Function &f, int which)
+     return slot->shader ? slot : nullptr;
+ }
+ 
++Function *named_function(State &s, Module *m, const std::string &name)
++{
++    auto found = m->functions.find(name);
++    if (found == m->functions.end()) {
++        const ptx::Function *decl = m->ast.find(name);
++        if (!decl || !decl->is_entry || !decl->has_body) return nullptr;
++        auto f = std::make_unique<Function>();
++        f->module = m;
++        f->name = name;
++        s.functions.insert(f.get());
++        found = m->functions.emplace(name, std::move(f)).first;
++    }
++    return found->second.get();
++}
++
++// HyperWin: makes the module's pipelines on a worker thread, one lock hold per pipeline, so the
++// application's own calls go on in between. Shapes: those of earlier runs; on a first run, only the
++// kernels that declare their block size.
++void prepare_pipelines(State &s, Module *m)
++{
++    std::vector<State::Shape> wanted;
++    const auto known = s.shapes.find(m->ptx_hash);
++    if (known != s.shapes.end()) {
++        wanted = known->second;
++    } else {
++        for (const auto &f : m->ast.functions) {
++            const std::uint32_t declared = f.reqntid[0] ? f.reqntid[0] : f.maxntid[0];
++            if (f.is_entry && f.has_body && declared)
++                wanted.push_back({f.name, {std::min(declared, s.device.caps().max_workgroup_invocations), 1, 1}, 0});
++        }
++    }
++    if (wanted.empty()) return;
++    std::thread([&s, m, wanted] {
++        unsigned made = 0;
++        const DWORD start = GetTickCount();
++        for (const State::Shape &w : wanted) {
++            std::lock_guard<std::recursive_mutex> lock(s.mutex);
++            if (!s.live_modules.count(m)) return;
++            Function *f = named_function(s, m, w.entry);
++            CompiledVariant *v = f ? variant(s, *f, 0) : nullptr;
++            if (!v) continue;
++            vk::DispatchShape shape;
++            for (int i = 0; i < 3; ++i) shape.block[i] = w.block[i];
++            shape.shared_bytes = std::max(w.shared, v->kernel.info.static_shared_bytes);
++            if (shape.shared_bytes > s.device.caps().max_shared_bytes && !(v = variant(s, *f, 1))) continue;
++            std::string error;
++            if (s.device.prepare(v->shader, shape, error)) ++made;
++        }
++        std::lock_guard<std::recursive_mutex> lock(s.mutex);
++        s.log.write("prepared %u pipelines in %lu ms", made, static_cast<unsigned long>(GetTickCount() - start));
++    }).detach();
++}
++
+ void log_stats(State &s)
+ {
+     const DWORD now = GetTickCount();
+@@ -1385,6 +1493,13 @@ PXVK_EXPORT CUresult PXVK_CUDAAPI cuMemHostAlloc(void **pointer, size_t bytes, u
+ PXVK_EXPORT CUresult PXVK_CUDAAPI cuMemAllocHost_v2(void **p, size_t b) { return cuMemHostAlloc(p, b, 0); }
+ PXVK_EXPORT CUresult PXVK_CUDAAPI cuMemAllocHost(void **p, size_t b) { return cuMemHostAlloc(p, b, 0); }
+ 
++// HyperWin: the phone-side server calls this before reading what the GPU wrote into pinned memory.
++PXVK_EXPORT void pxvk_invalidate_host(void *pointer)
++{
++    LOCK;
++    if (const HostRegion *region = pinned(s, pointer, 1)) s.device.invalidate_host(region->buffer);
++}
++
+ PXVK_EXPORT CUresult PXVK_CUDAAPI cuMemFreeHost(void *pointer)
+ {
+     if (!pointer) return CUDA_SUCCESS;
+@@ -1617,6 +1732,7 @@ PXVK_EXPORT CUresult PXVK_CUDAAPI cuLaunchKernel(CUfunction handle, unsigned int
+                     grid_z, block_x, block_y, block_z, shared_bytes, error.c_str());
+         return CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES;
+     }
++    remember_shape(s, *f, shape.block, shape.shared_bytes);
+     if (capture) capture_snapshot(s, capture, "after");
+     if (f->launches++ == 0)
+         s.log.write("first launch %s grid=%ux%ux%u block=%ux%ux%u shared=%u%s", f->name.c_str(), grid_x, grid_y, grid_z,
+diff --git a/src/vk/device.cpp b/src/vk/device.cpp
+index 639f5ad..61ccfc6 100644
+--- a/src/vk/device.cpp
++++ b/src/vk/device.cpp
+@@ -912,6 +912,23 @@ bool Device::initialize(int index, std::string &error)
+         c.max_heap_bytes = std::min<std::uint64_t>(c.max_heap_bytes, maintenance3.maxMemoryAllocationSize);
+     c.max_heap_bytes &= ~std::uint64_t{3}; // vkCmdFillBuffer sizes are multiples of 4
+ 
++    // HyperWin: what a GPU must offer, as Vulkan limits and features only. 512 invocations is what
++    // Vulkan phones commonly stop at; PhysX is told the same number (cuDeviceGetAttribute).
++    {
++        std::string lacks;
++        if (!features2.features.robustBufferAccess) lacks += " robustBufferAccess;";
++        if (c.max_workgroup_invocations < 512 || c.max_workgroup_size[0] < 512)
++            lacks += " 512-invocation workgroups (has " + std::to_string(c.max_workgroup_invocations) + ", size " +
++                     std::to_string(c.max_workgroup_size[0]) + ");";
++        if (c.max_heap_bytes < (256ull << 20))
++            lacks += " a 256 MiB CUDA heap (has " + std::to_string(c.max_heap_bytes >> 20) +
++                     " MiB; see maxStorageBufferRange and shaderStorageBufferArrayNonUniformIndexing);";
++        if (!lacks.empty()) {
++            error = "this GPU cannot run GPU PhysX, it lacks:" + lacks;
++            return false;
++        }
++    }
++
+     std::uint32_t family_count = 0;
+     vkGetPhysicalDeviceQueueFamilyProperties(d.physical, &family_count, nullptr);
+     std::vector<VkQueueFamilyProperties> families(family_count);
+@@ -1300,11 +1317,22 @@ HostBuffer *Device::allocate_host(std::size_t bytes, void **mapped, std::string
+ {
+     Impl &d = *impl_;
+     auto host = std::make_unique<HostBuffer>();
++#ifdef _WIN32
+     if (!d.create_buffer(std::max<std::size_t>(bytes, 16),
+                          VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                          VK_MEMORY_PROPERTY_HOST_CACHED_BIT, host->buffer, error))
+         return nullptr;
++#else
++    // HyperWin: on the phone only the GPU writes here and the CPU reads (the server's pinned mirrors), so
++    // cached memory, invalidated before reading: phones offer none that is cached and coherent, and
++    // uncached reads are slow.
++    if (!d.create_buffer(std::max<std::size_t>(bytes, 16),
++                         VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_HOST_CACHED_BIT, host->buffer, error,
++                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
++        return nullptr;
++#endif
+     *mapped = host->buffer.mapped;
+     return host.release();
+ }
+@@ -1404,12 +1432,18 @@ bool Device::dispatch(Shader *shader, const DispatchShape &shape, const void *la
+     for (int i = 0; i < 3; ++i) {
+         if (shape.block[i] == 0 || shape.block[i] > d.caps.max_workgroup_size[i] || shape.grid[i] == 0 ||
+             shape.grid[i] > d.caps.max_workgroup_count[i]) {
+-            error = "launch dimensions exceed device limits";
++            error = "block " + std::to_string(shape.block[0]) + "x" + std::to_string(shape.block[1]) + "x" +
++                    std::to_string(shape.block[2]) + " grid " + std::to_string(shape.grid[0]) + "x" +
++                    std::to_string(shape.grid[1]) + "x" + std::to_string(shape.grid[2]) +
++                    " exceeds this GPU's limits (maxComputeWorkGroupSize " +
++                    std::to_string(d.caps.max_workgroup_size[0]) + ", maxComputeWorkGroupInvocations " +
++                    std::to_string(d.caps.max_workgroup_invocations) + ")";
+             return false;
+         }
+     }
+     if (threads > d.caps.max_workgroup_invocations) {
+-        error = "block size exceeds maxComputeWorkGroupInvocations";
++        error = "block of " + std::to_string(threads) + " threads exceeds this GPU's maxComputeWorkGroupInvocations " +
++                std::to_string(d.caps.max_workgroup_invocations);
+         return false;
+     }
+     if (shader->shared_in_storage) {
+@@ -1464,6 +1498,13 @@ bool Device::dispatch(Shader *shader, const DispatchShape &shape, const void *la
+     return true;
+ }
+ 
++bool Device::prepare(Shader *shader, const DispatchShape &shape, std::string &error)
++{
++    return impl_->pipeline(*shader, shape, error) != VK_NULL_HANDLE;
++}
++
++void Device::invalidate_host(HostBuffer *buffer) { impl_->invalidate(buffer->buffer, buffer->buffer.size); }
++
+ bool Device::synchronize(std::string &error) { return impl_->submit_and_wait(error); }
+ 
+ void Device::load_pipeline_cache(const std::string &path)
+diff --git a/src/vk/device.h b/src/vk/device.h
+index 0f40463..5bc6ccb 100644
+--- a/src/vk/device.h
++++ b/src/vk/device.h
+@@ -154,6 +154,10 @@ public:
+     bool dispatch(Shader *shader, const DispatchShape &shape, const void *launch_block,
+                   std::size_t launch_block_bytes, std::string &error, const char *label = nullptr);
+ 
++    // Creates the pipeline a dispatch of this shape would use, without running it.
++    bool prepare(Shader *shader, const DispatchShape &shape, std::string &error);
++    // Phone side: makes GPU writes to a host buffer visible to the CPU, where its memory is not coherent.
++    void invalidate_host(HostBuffer *buffer);
+     bool synchronize(std::string &error);
+ 
+     // Persistent VkPipelineCache. load() must run before the first pipeline
+diff --git a/tools/opcheck/main.cpp b/tools/opcheck/main.cpp
+index 355d9a4..4ae7bbd 100644
+--- a/tools/opcheck/main.cpp
++++ b/tools/opcheck/main.cpp
+@@ -17,6 +17,7 @@
+ #include <windows.h>
+ 
+ #include "compiler.h"
++#include "replace.h"
+ #include "device.h"
+ 
+ #include <array>
+@@ -337,6 +338,60 @@ struct Variant {
+     F64_SETP(lt, hex), F64_SETP(le, hex), F64_SETP(gt, hex), F64_SETP(ge, hex), F64_SETP(ne, hex),      \
+         F64_SETP(ltu, hex), F64_SETP(gtu, hex)
+ 
++// HyperWin: CPU references for the float instructions PhysX 2.x uses most: the IEEE result of
++// flushed inputs, flushed. For the .approx forms and div.full this is the correctly rounded value,
++// which NVIDIA's hardware does not promise either; read their mismatches as ULP distances.
++float flushed(std::uint32_t w)
++{
++    if ((w & 0x7f800000u) == 0) w &= 0x80000000u;
++    float f;
++    std::memcpy(&f, &w, 4);
++    return f;
++}
++std::uint32_t flushed_word(float f)
++{
++    std::uint32_t w;
++    std::memcpy(&w, &f, 4);
++    if ((w & 0x7f800000u) == 0) w &= 0x80000000u;
++    return w;
++}
++template <float (*Op)(float, float, float)> Warp ftz_reference(const std::uint32_t *records)
++{
++    Warp w;
++    for (int lane = 0; lane < 32; ++lane) {
++        const std::uint32_t *in = records + lane * 4;
++        w[lane] = flushed_word(Op(flushed(in[0]), flushed(in[1]), flushed(in[2])));
++    }
++    return w;
++}
++// Normal inputs whose results are subnormal: the output side of .ftz.
++float tiny_normal(std::uint32_t w) { return flushed((w & 0x807fffffu) | 0x00800000u); }
++template <int Op> Warp subnormal_result(const std::uint32_t *records)
++{
++    Warp w;
++    for (int lane = 0; lane < 32; ++lane) {
++        const std::uint32_t *in = records + lane * 4;
++        const float tiny = flushed(0x03800000u); // 2^-120
++        const float r = Op == 0   ? flushed(in[0]) * tiny
++                        : Op == 1 ? std::fmaf(flushed(in[0]), tiny, 0.0f)
++                        : Op == 2 ? tiny_normal(in[0]) - tiny_normal(in[1])
++                                  : tiny_normal(in[0]) + tiny_normal(in[1]);
++        w[lane] = flushed_word(r);
++    }
++    return w;
++}
++
++float op_mul(float a, float b, float) { return a * b; }
++float op_add(float a, float b, float) { return a + b; }
++float op_sub(float a, float b, float) { return a - b; }
++float op_fma(float a, float b, float c) { return std::fmaf(a, b, c); }
++float op_div(float a, float b, float) { return a / b; }
++float op_min(float a, float b, float) { return std::isnan(a) ? b : std::isnan(b) ? a : std::fmin(a, b); }
++float op_max(float a, float b, float) { return std::isnan(a) ? b : std::isnan(b) ? a : std::fmax(a, b); }
++float op_rcp(float a, float, float) { return 1.0f / a; }
++float op_sqrt(float a, float, float) { return std::sqrt(a); }
++float op_rsqrt(float a, float, float) { return static_cast<float>(1.0 / std::sqrt(static_cast<double>(a))); }
++
+ const Variant kVariants[] = {
+     {"add.ftz.f32 {d}, {a}, {b};", 'f', "ff"},
+     {"sub.ftz.f32 {d}, {a}, {b};", 'f', "ff"},
+@@ -472,6 +527,20 @@ const Variant kVariants[] = {
+     // supported) and with a plain neg (emulated .ftz plus DenormPreserve).
+     {"cvt.rn.f32.u32 %f7, {b}; add.ftz.f32 {d}, {a}, %f7;", 'f', "fi"},
+     {"neg.f32 %f7, {b}; add.ftz.f32 {d}, {a}, %f7;", 'f', "ff"},
++    {"mul.ftz.f32 {d}, {a}, {b};", 'f', "ff", ftz_reference<op_mul>},
++    {"add.ftz.f32 {d}, {a}, {b};", 'f', "ff", ftz_reference<op_add>},
++    {"sub.ftz.f32 {d}, {a}, {b};", 'f', "ff", ftz_reference<op_sub>},
++    {"fma.rn.ftz.f32 {d}, {a}, {b}, {c};", 'f', "fff", ftz_reference<op_fma>},
++    {"min.ftz.f32 {d}, {a}, {b};", 'f', "ff", ftz_reference<op_min>},
++    {"max.ftz.f32 {d}, {a}, {b};", 'f', "ff", ftz_reference<op_max>},
++    {"div.full.ftz.f32 {d}, {a}, {b};", 'f', "ff", ftz_reference<op_div>},
++    {"rcp.approx.ftz.f32 {d}, {a};", 'f', "f", ftz_reference<op_rcp>},
++    {"sqrt.approx.ftz.f32 {d}, {a};", 'f', "f", ftz_reference<op_sqrt>},
++    {"rsqrt.approx.ftz.f32 {d}, {a};", 'f', "f", ftz_reference<op_rsqrt>},
++    {"mul.ftz.f32 {d}, {a}, 0f03800000;", 'f', "f", subnormal_result<0>},
++    {"fma.rn.ftz.f32 {d}, {a}, 0f03800000, 0f00000000;", 'f', "f", subnormal_result<1>},
++    {"and.b32 %i4, {a}, 0x807fffff; or.b32 %i4, %i4, 0x00800000; and.b32 %i5, {b}, 0x807fffff; or.b32 %i5, %i5, 0x00800000; mov.b32 %f6, %i4; mov.b32 %f7, %i5; sub.ftz.f32 {d}, %f6, %f7;", 'f', "ii", subnormal_result<2>},
++    {"and.b32 %i4, {a}, 0x807fffff; or.b32 %i4, %i4, 0x00800000; and.b32 %i5, {b}, 0x807fffff; or.b32 %i5, %i5, 0x00800000; mov.b32 %f6, %i4; mov.b32 %f7, %i5; add.ftz.f32 {d}, %f6, %f7;", 'f', "ii", subnormal_result<3>},
+     // Warp shuffles (PhysX 3, APEX, GRB). Every thread has its own a, b and c,
+     // so a match also shows that lanes correspond to %tid.x. Forms from the
+     // runtimes' inline assembly follow: blocks with their own registers.
+@@ -653,7 +722,19 @@ int main(int argc, char **argv)
+     }
+     std::printf("device: %s (warp subgroup %u)\n", device.caps().name.c_str(), device.caps().warp_subgroup_size);
+     pxvk::ptx::CompileOptions options;
+-    options.native_ftz = device.caps().native_ftz;
++    // HyperWin: compile as the runtime does (shim/loader.cpp); PXVK_FTZ=native|inputs|emulate forces a
++    // mode. The float references above are the permanent check that .ftz inputs and results are flushed.
++    {
++        pxvk::Ftz ftz = pxvk::ftz_support(device);
++        const char *mode = std::getenv("PXVK_FTZ");
++        if (mode)
++            ftz = !std::strcmp(mode, "native") ? pxvk::Ftz::native
++                  : !std::strcmp(mode, "inputs") ? pxvk::Ftz::inputs_only : pxvk::Ftz::emulate;
++        options.native_ftz = ftz != pxvk::Ftz::emulate;
++        options.ftz_inputs_only = ftz == pxvk::Ftz::inputs_only;
++        std::printf("flush-to-zero: %s%s\n", ftz == pxvk::Ftz::native ? "driver" : ftz == pxvk::Ftz::inputs_only
++                    ? "driver results, emulated inputs" : "emulated", mode ? " (forced)" : "");
++    }
+     options.preserve_denorm = device.caps().preserve_denorm;
+     options.preserve_nan = device.caps().preserve_nan;
+     options.float_atomic_add = device.caps().float_atomic_add;
+diff --git a/tools/ptxc/main.cpp b/tools/ptxc/main.cpp
+index 32b0f5f..00a20ee 100644
+--- a/tools/ptxc/main.cpp
++++ b/tools/ptxc/main.cpp
+@@ -26,6 +26,7 @@ int main(int argc, char **argv)
+         if (arg == "-o" && i + 1 < argc) out_dir = argv[++i];
+         else if (arg == "--entry" && i + 1 < argc) entries.push_back(argv[++i]);
+         else if (arg == "--native-ftz") options.native_ftz = true;
++        else if (arg == "--ftz-inputs-only") options.native_ftz = options.ftz_inputs_only = true;
+         else if (arg == "--emulate-warps") options.emulate_warps = true;
+         else if (arg == "--float-atomics") options.float_atomic_add = true;
+         else if (arg == "--shader-clock") options.shader_clock = true;
+@@ -69,6 +70,7 @@ int main(int argc, char **argv)
+                         k.uses_dynamic_shared ? "+dyn" : "", k.local_bytes, k.symbols.size(),
+                         k.textures.size(), k.uses_barrier ? " barrier" : "",
+                         k.warp_synchronous ? " warp-sync" : "", k.uses_int64 ? " int64" : "");
++            if (k.replaced) std::fprintf(stderr, "%s: replaced by our own program\n", entry.c_str());
+         } catch (const std::exception &e) {
+             std::printf("FAIL %s: %s\n", entry.c_str(), e.what());
+             ++failures;

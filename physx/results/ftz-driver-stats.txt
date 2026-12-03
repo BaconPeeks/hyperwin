@@ -1,0 +1,11 @@
+Mali driver's own estimated cycles per BL2 pipeline, ratio to the driver's flush mode alone (median / worst).
+'bound' is the larger of arithmetic and load/store cycles. Static estimates, not timings.
+class                                        n   inputs: arith        bound     full: arith        bound
+cloth                                       57    1.19 / 1.29   1.00 / 1.09    1.31 / 2.06   1.00 / 1.05
+cloth self-collision                         9    1.19 / 1.47   1.00 / 1.00    1.11 / 2.16   1.00 / 1.00
+fluid (hash, density, force, particles)      7    1.11 / 1.51   1.00 / 1.00    1.13 / 1.43   1.00 / 1.00
+fluid collision                              8    1.24 / 1.34   1.04 / 1.23    1.56 / 1.98   1.04 / 1.31
+other                                        2    1.00 / 1.00   1.00 / 1.00    1.00 / 1.00   1.00 / 1.00
+sort and scan                               80    1.00 / 1.00   1.00 / 1.00    1.00 / 1.00   1.00 / 1.00
+ALL                                        163    1.00 / 1.51   1.00 / 1.23    1.00 / 2.16   1.00 / 1.31
+pipelines compared: 163

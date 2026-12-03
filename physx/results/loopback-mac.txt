@@ -1,0 +1,33 @@
+device properties                                            ok
+  "pxvk (Apple M4)", 1024 threads per block
+device memory                                                ok
+pinned memory                                                ok
+copy up                                                      ok
+texture bind                                                 ok
+copy to a kernel variable                                    ok
+launch                                                       ok
+pinned read-back and wait                                    ok
+results through texture, variable and parameters             ok
+read-back to ordinary memory                                 ok
+memset                                                       ok
+20 MiB up and down through the staging ring                  ok
+40 x 1 MiB uploads, last one intact                          ok
+events                                                       ok
+oversize launch refused at the call                          ok
+a bad one-way call is reported once, by the next wait        ok
+step model: 8 launches, 65536 bytes up, 65536 bytes down, 1 wait
+  per step: 11.0 messages, 1.0 answers, 784 bytes of messages out, 32 back, 65536 staged, 0.45 ms
+no error left over                                           ok
+ringtest: PASS
+step model: 47 launches, 65536 bytes up, 65536 bytes down, 1 wait
+  per step: 50.0 messages, 1.0 answers, 3904 bytes of messages out, 32 back, 65536 staged, 1.20 ms
+phonecheck-ring smoke:
+block 256 shared 1024: 0 of 16384 wrong, 2.1 ms
+block 512 shared 2048: 0 of 32768 wrong, 2.3 ms
+block 256 shared 40960: 0 of 16384 wrong, 1.7 ms
+warp scan, 20 runs: 0 of 327680 wrong, 7.5 ms
+oversize launch of 1280 threads: refused (result 701)
+smoke: PASS
+single-warp sort: 0 of 512 trials wrong, 303 ms
+opcheck with the native side going through the ring:
+exact 223, differing 0, refused (need 32 lanes) 23

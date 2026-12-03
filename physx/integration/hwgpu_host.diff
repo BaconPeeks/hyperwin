@@ -1,0 +1,41 @@
+--- a/gpu/host/hwgpu_host.cpp	2026-11-27 03:08:06
++++ b/gpu/host/hwgpu_host.cpp	2026-11-27 03:08:06
+@@ -1212,6 +1212,28 @@
+     return true;
+ }
+ 
++// libhwphysx.so (GPU PhysX's decoder, physx/), loaded on the first channel that speaks it.
++constexpr uint32_t kHwPhysxMagic = 0x58594850u;  // "PHYX", physx/wire/hwphysx_wire.h
++bool start_hwphysx(uint32_t i, uint32_t gen, const uint8_t* first, size_t len) {
++    static hwd3d_serve_fn serve = [] {
++        void* lib = dlopen("libhwphysx.so", RTLD_NOW | RTLD_LOCAL);
++        auto fn = lib ? reinterpret_cast<hwd3d_serve_fn>(dlsym(lib, "hwphysx_serve")) : nullptr;
++        if (!fn) LOG("no GPU PhysX: %s", dlerror());
++        return fn;
++    }();
++    if (!serve) return false;
++    std::vector<uint8_t> head(first, first + len);
++    g_hwd3d_threads++;
++    std::thread([i, gen, head = std::move(head)] {
++        void* chan = chan_base(i);
++        serve(chan, i, gen, head.data(), head.size());
++        hwgpu_ctl* c = hwgpu_chan_ctl(chan);
++        if (hwgpu_alive(c, gen)) __atomic_store_n(&c->host_state, HWGPU_HOST_IDLE, __ATOMIC_RELEASE);
++        g_hwd3d_threads--;
++    }).detach();
++    return true;
++}
++
+ // Serves one request on a channel when one has started arriving. Returns true when it did.
+ bool serve_one(uint32_t i) {
+     void* chan = chan_base(i);
+@@ -1258,6 +1280,9 @@
+         // Not sgpu: an HwD3D program (include/hw_d3d.h). Its channel gets a thread of its own.
+         ok = start_hwd3d(i, gen, prefix, sizeof(prefix));
+         if (ok) s.hwd3d = true;
++    } else if (ok && word1 == kHwPhysxMagic) {
++        ok = start_hwphysx(i, gen, prefix, sizeof(prefix));
++        if (ok) s.hwd3d = true;  // its own thread serves it, as an HwD3D channel's does
+     } else if (ok) {
+         memcpy(&len, prefix, sizeof(len));
+         ok = len >= sizeof(vgpu_hdr) && len <= kMaxMessage;

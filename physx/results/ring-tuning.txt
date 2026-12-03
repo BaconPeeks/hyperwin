@@ -1,0 +1,17 @@
+Phone, ms per step: median (min-max) of 5 runs, 100 steps each, configurations in turn.
+                          8 launches             47 launches
+direct            0.54 (0.53-0.76) n=5    3.02 (1.84-6.44) n=5
+untuned           1.75 (0.80-3.00) n=5    3.93 (3.60-8.15) n=5
+server-wait       1.61 (0.69-2.01) n=5    4.56 (2.59-8.10) n=5
+guest-spin        1.58 (1.50-2.01) n=5    4.31 (3.37-5.78) n=5
+batch             1.90 (0.72-3.22) n=5    5.04 (2.32-7.62) n=5
+all               0.77 (0.70-1.55) n=5    3.77 (3.56-4.11) n=5
+all-big           0.54 (0.41-1.45) n=5    2.47 (1.83-3.14) n=5
+
+One timed run each; medians over the steps, ms. start = guest begins the step; first = phone reads the first call.
+untuned:
+   8 launches (100 steps): step 1.548; guest encodes 0.030; start to first 0.099; phone handles calls 0.047; wait seen after guest sent it 0.123; GPU (submit to done) 1.257; answer seen 0.089
+  47 launches (100 steps): step 4.167; guest encodes 0.111; start to first 0.130; phone handles calls 0.183; wait seen after guest sent it 0.313; GPU (submit to done) 3.494; answer seen 0.126
+all tuned:
+   8 launches (100 steps): step 0.804; guest encodes 0.011; start to first 0.019; phone handles calls 0.040; wait seen after guest sent it 0.050; GPU (submit to done) 0.699; answer seen 0.002
+  47 launches (100 steps): step 3.215; guest encodes 0.041; start to first 0.118; phone handles calls 0.114; wait seen after guest sent it 0.222; GPU (submit to done) 2.704; answer seen 0.008

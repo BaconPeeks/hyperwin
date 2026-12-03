@@ -1,0 +1,5 @@
+624e318d2418b10a33aa2c50fdaf57b493e55255820b6facf7cd4dfd65899d0e  build/guest-globals/nvcuda.dll
+150f6ef1dea3d01c8f7453207d0fdd8a0fe34c6e44301f043fb90165e802bbfa  build/guest-globals/cudart32_65.dll
+a321b6213a02509b491d1a4a08b672fcb30a54f209c78ca44f3ab3da316dac04  build/guest-globals/nvapi.dll
+8df946b1680dededbe9d948ecac519708a99d2e2206c52bad152579220e1ea09  build/guest-globals/ringtest.exe
+dc46d9fbff78a022ee73b855bc95c90e4b7661165326c93fec636989a9afcdd8  assets-next/gpu/physx/use.cmd

@@ -1,0 +1,15 @@
+BL2 runtime (2.8.4.10): SPIR-V size with emulated .ftz against the driver's native mode
+  cloth                                       39 kernels  1.57x
+  cloth self-collision                         9 kernels  1.66x
+  fluid (hash, density, force, particles)      6 kernels  1.14x
+  fluid collision                              8 kernels  1.66x
+  other                                        1 kernels  1.00x
+  sort and scan                               42 kernels  1.00x
+
+Driver's mode with inputs emulated (what the phone now uses), same measure:
+  cloth                                      1.22x
+  cloth self-collision                       1.33x
+  fluid (hash, density, force, particles)    1.07x
+  fluid collision                            1.27x
+  other                                      1.00x
+  sort and scan                              1.00x

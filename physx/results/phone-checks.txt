@@ -1,0 +1,51 @@
+Pixel 6 Pro (Mali-G78, driver r54p3), 2026-11-27 02:42:56 to 02:43:14, off screen, /data/local/tmp/hwphysx removed.
+smoke: PASS. 512 threads reported. copy, barrier, 40 KiB storage-backed shared: 0 wrong. warp scan under
+  emulation: 0 of 327680 wrong. 768-thread launch refused, log names kernel, block, grid and limits.
+pipelines, BL2 runtime 2.8.4.10: 105 kernels, 162 pipelines, 6743 ms total, median 24 ms, p90 130 ms, worst
+  588 ms (KernelDeformableUberCollision). 1 kernel failed: radixSortSingleWarp (our compiler, not the driver).
+  No driver error from vkCreateComputePipelines.
+pipelines, 2.8.0: 70 kernels, 114 pipelines, 5069 ms total, worst 719 ms, 0 failed.
+pipeline cache (second process, same phone): BL2 6743 ms -> 31 ms; cache file 850 KB.
+opcheck vs CPU reference: 89 exact. 23 shfl/vote variants refused (need 32 lanes, expected). 9 float differ:
+  div.full 1637/16384 max 1 ULP; rcp.approx 329 max 1; rsqrt.approx 269 max 1  (1 ULP class)
+  mul 2085, sub 759, fma 1195, sqrt.approx 4942, min 15, max 11: large differences; the printed examples are
+  subnormal inputs (min/max: 3 of 5). The driver's DenormFlushToZero does not flush subnormal INPUTS as
+  CUDA's .ftz does: 2^31 * subnormal gave nonzero.
+
+Second run, 2026-11-27 02:51:40 to 02:51:54, same conditions, folder removed. Build with the flush test (full
+emulation), replace.cpp and load-time pipelines.
+smoke: PASS; log "native flush-to-zero keeps subnormal inputs on this driver: emulating .ftz"; warp scan 0 wrong.
+single-warp sort (BL2 runtime's module, replaced by ours): 0 of 512 trials wrong, both runs. Run 2 with the
+  cache: "prepared 32 pipelines in 414 ms" at module load, before the first launch.
+opcheck: 92 exact; mul, sub, add, fma now exact; div.full, rcp, rsqrt, sqrt max 1 ULP; min 15 and max 11 of
+  16384 differ only on signalling NaN inputs (my reference was wrong there; reference fixed, not re-run).
+ftzcost: driver's mode 0.85 ms, emulated 17.21 ms = 20.3x on a loop of PhysX's float instruction mix.
+pipelines BL2 with emulation: 105/105 kernels, 163 pipelines, 6802 ms, median 19 ms, p90 153 ms, worst 654 ms.
+
+Third run, 2026-11-27 02:56:23 to 02:57:03, folder removed.
+start-up test: "driver flushes results only". opcheck: 98 exact, incl. four subnormal-result cases; only 1 ULP
+  div.full, rcp, rsqrt, sqrt differ. Same with PXVK_FTZ=inputs forced.
+ftzcost: driver's mode 0.63 ms; inputs emulated 0.66 ms (1.04x); emulated 8.65 ms (13.7x); with
+  DenormPreserve 8.31 ms (13.1x).
+Mali pipeline statistics per BL2 kernel: results/ftz-driver-stats.txt (static estimates, not timings).
+sort: 0 of 512 wrong; log says "REPLACED by our own program".
+
+Loopback on the phone, 2026-11-27 (batch 4 failed on a missing soname; batch 5, 03:13:57 to 03:14:13, passed).
+ringtest through the ring: PASS 3/3. smoke through the ring: PASS (768 refused, 512 limit). sort: 0 of 512
+  wrong. opcheck with its native side through the ring (batch 4): 223 exact, 0 differ, 23 refused.
+step times, median of 3 (range), ring / direct:   8 launches 2.21 (1.17-3.15) / 0.64 (0.56-1.09) ms
+                                                 47 launches 7.16 (3.75-9.94) / 3.40 (3.34-6.45) ms
+the launch call itself: 3-7 us through the ring. 11 / 50 messages, 1 answer per step.
+copy + wait, medians, ring / direct (ms): up        64 KiB 1.76/0.75, 1 MiB 3.17/1.45, 4 MiB 3.98/2.55
+                                          to pinned 64 KiB 2.41/0.98, 1 MiB 2.81/1.00, 4 MiB 3.42/1.25
+                                          ordinary  64 KiB 1.93/0.97, 1 MiB 2.97/1.31, 4 MiB 5.91/2.58
+
+Ring tuning, 2026-11-27 03:19:11 to 03:19:46 (batch 6), folder removed: results/ring-tuning.txt.
+
+Spin bound, 2026-11-27 03:22:59 to 03:23:45 (batch 7), folder removed: results/spin-bound.txt.
+
+Handover check of the spin200 set, 2026-11-27 03:25:50 to 03:26:09 (batch 9; batch 8 did nothing: my script
+slip), folder removed. The phone side was the app's own libhwphysx.so (a3e020bd...), loaded by name by
+host/loadtest.cpp with a stand-in libhwgpu.so. ringtest PASS (step 3.76 ms at 8 launches, 8.97 at 47); smoke
+PASS; sort 0 of 512 wrong; opcheck through the ring 223 exact, 0 differ, 23 refused. The four Windows files
+have not run anywhere.
