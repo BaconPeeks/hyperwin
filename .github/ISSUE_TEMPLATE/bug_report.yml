@@ -47,7 +47,7 @@ body:
     id: logs
     attributes:
       label: Logs (optional)
-      description: In HyperWin, open Advanced → Logs, tap Copy, and paste the logs here. Remove sensitive details such as passwords, tokens, email addresses, and private file paths before posting.
+      description: On HyperWin’s main screen, scroll down the settings pane to the Logs row near the bottom. Tap Logs, then Copy, and paste the output here. If you can’t reach the Logs row, leave this field blank. Remove sensitive details such as passwords, tokens, email addresses, and private file paths before posting.
       render: text
     validations:
       required: false
