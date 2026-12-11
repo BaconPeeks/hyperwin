@@ -1,0 +1,53 @@
+name: Bug report
+description: Report a problem you encountered while using HyperWin.
+body:
+  - type: input
+    id: phone
+    attributes:
+      label: Phone model
+      placeholder: Google Pixel 6 Pro
+    validations:
+      required: true
+  - type: input
+    id: android
+    attributes:
+      label: Android version
+      placeholder: "16"
+    validations:
+      required: true
+  - type: input
+    id: hyperwin
+    attributes:
+      label: HyperWin version
+      description: Enter the release version or, for a build from source, the commit.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: List the steps someone can follow on their phone, starting with the screen you were on.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What happened instead? Include any error message you saw.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs (optional)
+      description: In HyperWin, open Advanced → Logs, tap Copy, and paste the logs here. Remove sensitive details such as passwords, tokens, email addresses, and private file paths before posting.
+      render: text
+    validations:
+      required: false
